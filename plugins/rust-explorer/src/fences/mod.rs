@@ -827,10 +827,6 @@ pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
 }
 
 pub unsafe fn one_click_organize(h: HWND) {
-    let icons_txt = fs::read_to_string(crate::desk::pos_file()).unwrap_or_default();
-    let fences_conf = RT.with_borrow(|rt| model::serialize(&rt.store));
-    model::save_snapshot(&icons_txt, &fences_conf);
-
     let (user_dir, cached_rows) = RT.with_borrow(|rt| (rt.user_desktop.clone(), rt.desktop_rows.clone()));
     let all_rows = if !cached_rows.is_empty() {
         cached_rows
@@ -850,6 +846,16 @@ pub unsafe fn one_click_organize(h: HWND) {
         .filter_map(|&cat| buckets.remove(&cat).filter(|v| !v.is_empty()).map(|v| (cat, v)))
         .collect();
     if ordered_cats.is_empty() {
+        return;
+    }
+
+    // Leave the previous undo snapshot alone when there is nothing to organize.
+    let fences_conf = RT.with_borrow(|rt| model::serialize(&rt.store));
+    if let Err(err) = model::save_snapshot(&crate::desk::pos_file(), &model::snapshot_path(), &fences_conf) {
+        let msg = t!("Не удалось сохранить макет рабочего стола", "Could not back up the desktop layout",
+            ja: "デスクトップ配置を保存できませんでした", pt: "Não foi possível salvar o layout da área de trabalho",
+            zh: "无法备份桌面布局，已取消整理");
+        crate::warn(h, &format!("{msg}\n{err}"));
         return;
     }
 

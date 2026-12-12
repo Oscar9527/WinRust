@@ -60,41 +60,78 @@ pub fn layout_auto_organize(
     let sc = |v: i32| ((v as f32 * scale).round() as i32).max(1);
     let margin = sc(16);
     let gap = sc(12);
-    let usable_w = (work_w - margin * 2).max(sc(320));
-    let usable_h = (work_h - margin * 2).max(sc(220));
+    let usable_w = (work_w - margin * 2).max(160);
+    let usable_h = (work_h - margin * 2).max(90);
     let min_w = sc(280).min(usable_w);
     let max_w = sc(380).min(usable_w);
     let min_h = sc(170).min(usable_h);
     let max_h = sc(360).min(usable_h);
 
-    // Choose column count that fits nicely (typically 2-3 columns on 1080p+).
-    let max_cols = ((usable_w + gap) / (min_w + gap)).clamp(1, 4) as usize;
-    let cols = groups.len().min(max_cols).max(1);
-    let col_w = ((usable_w - gap * (cols as i32 - 1)) / cols as i32).clamp(min_w, max_w);
+    // Start with the normal-width columns. Add narrower columns only when
+    // needed to keep every group at least physically reachable vertically.
+    let normal_cols = ((usable_w + gap) / (min_w + gap)).clamp(1, 4) as usize;
+    let physical_cols = ((usable_w + gap) / (160 + gap)).clamp(1, 4) as usize;
+    let first_cols = groups.len().min(normal_cols).max(1);
+    let last_cols = groups.len().min(physical_cols).max(first_cols);
+    let cols = (first_cols..=last_cols)
+        .find(|&candidate| {
+            let max_groups_in_col = groups.len().div_ceil(candidate) as i32;
+            max_groups_in_col * 90 + gap * (max_groups_in_col - 1) <= usable_h
+        })
+        .unwrap_or(last_cols);
+    let available_col_w = (usable_w - gap * (cols as i32 - 1)) / cols as i32;
+    let col_w = available_col_w.min(max_w);
 
     let mut col_y = vec![margin; cols];
-    let mut out = Vec::with_capacity(groups.len());
+    let mut col_groups: Vec<Vec<(usize, i32)>> = vec![Vec::new(); cols];
 
-    for &(cat, count) in groups {
-        // Pick shortest column so layout stays balanced.
-        let col = col_y
+    for (group_index, &(_, count)) in groups.iter().enumerate() {
+        // Balance group counts first, then choose the shortest column.
+        let col = col_groups
             .iter()
             .enumerate()
-            .min_by_key(|&(_, y)| *y)
+            .min_by_key(|(i, placed)| (placed.len(), col_y[*i]))
             .map(|(i, _)| i)
             .unwrap_or(0);
-
-        let x = margin + col as i32 * (col_w + gap);
-        let y = col_y[col];
 
         let cols_in_box = (col_w / sc(86)).max(2) as usize;
         let rows_needed = count.max(1).div_ceil(cols_in_box) as i32;
         let desired_h = sc(38) + rows_needed * sc(88) + sc(16);
-        let avail_h = (margin + usable_h - y).max(min_h);
-        let h = desired_h.clamp(min_h, max_h).min(avail_h);
+        let preferred_h = desired_h.clamp(min_h, max_h);
+        col_groups[col].push((group_index, preferred_h));
+        col_y[col] += preferred_h + gap;
+    }
 
-        out.push((cat, x, y, col_w, h));
-        col_y[col] = y + h + gap;
+    // Keep the preferred sizes when they fit. If a column is too tall, shrink
+    // each box's extra height proportionally. Only use the physical
+    // 90px minimum when even normal minimum-height boxes cannot fit.
+    let mut out = vec![(groups[0].0, margin, margin, col_w, min_h); groups.len()];
+    for (col, placed) in col_groups.iter().enumerate() {
+        if placed.is_empty() {
+            continue;
+        }
+        let available_h = (usable_h - gap * (placed.len() as i32 - 1)).max(0);
+        let floor_h = if min_h * placed.len() as i32 <= available_h {
+            min_h
+        } else {
+            90.min(min_h)
+        };
+        let preferred_total: i32 = placed.iter().map(|(_, h)| *h).sum();
+        let content_budget = available_h.max(floor_h * placed.len() as i32);
+        let reducible = preferred_total - floor_h * placed.len() as i32;
+        let extra_budget = (content_budget - floor_h * placed.len() as i32).max(0);
+        let mut y = margin;
+
+        for &(group_index, preferred_h) in placed {
+            let h = if preferred_total <= content_budget || reducible <= 0 {
+                preferred_h
+            } else {
+                floor_h + ((preferred_h - floor_h) * extra_budget / reducible)
+            };
+            let x = margin + col as i32 * (col_w + gap);
+            out[group_index] = (groups[group_index].0, x, y, col_w, h);
+            y += h + gap;
+        }
     }
     out
 }
@@ -391,6 +428,32 @@ mod tests {
             for &(_, x2, y2, w2, h2) in &rects[i + 1..] {
                 let overlap = x < x2 + w2 && x + w > x2 && y < y2 + h2 && y + h > y2;
                 assert!(!overlap, "boxes overlap");
+            }
+        }
+    }
+
+    fn assert_layout_fits(rects: &[(RuleCat, i32, i32, i32, i32)], work_w: i32, work_h: i32) {
+        assert_eq!(rects.len(), 7);
+        for (i, &(_, x, y, w, h)) in rects.iter().enumerate() {
+            assert!(w >= 160 && h >= 90, "below physical minimum: {x},{y},{w},{h}");
+            assert!(x >= 0 && y >= 0 && x + w <= work_w && y + h <= work_h,
+                "out of bounds: {x},{y},{w},{h} in {work_w}x{work_h}");
+            for &(_, x2, y2, w2, h2) in &rects[i + 1..] {
+                let overlap = x < x2 + w2 && x + w > x2 && y < y2 + h2 && y + h > y2;
+                assert!(!overlap, "boxes overlap: {x},{y},{w},{h} and {x2},{y2},{w2},{h2}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_organize_fits_large_and_mixed_groups_at_high_dpi() {
+        let categories = super::super::model::ALL_CATS;
+        for (w, h, scale) in [(1366, 720, 1.25), (1920, 1040, 1.5), (1024, 680, 2.0), (800, 560, 2.0)] {
+            for counts in [[80; 7], [1, 64, 2, 55, 61, 1, 90]] {
+                let groups: Vec<_> = categories.into_iter().zip(counts).collect();
+                let rects = layout_auto_organize(&groups, w, h, scale);
+                assert!(rects.iter().map(|r| r.0).eq(categories));
+                assert_layout_fits(&rects, w, h);
             }
         }
     }

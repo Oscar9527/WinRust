@@ -290,9 +290,9 @@ impl FenceStore {
     pub fn alloc_id(&mut self) -> u32 {
         let mut id = self.next_id.max(1);
         while self.fences.iter().any(|f| f.id == id) {
-            id = id.saturating_add(1);
+            id = id.checked_add(1).unwrap_or(1);
         }
-        self.next_id = id.saturating_add(1);
+        self.next_id = id.checked_add(1).unwrap_or(1);
         id
     }
 
@@ -421,7 +421,7 @@ pub fn parse(text: &str) -> FenceStore {
                     FenceKind::Virtual => format!("Box {}", f.id),
                 };
             }
-            store.next_id = store.next_id.max(f.id.saturating_add(1));
+            store.next_id = store.next_id.max(f.id.checked_add(1).unwrap_or(1));
             store.fences.push(f);
         }
         *has_title = false;
@@ -569,9 +569,10 @@ pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     }
     let tmp = path.with_extension("conf.tmp");
     fs::write(&tmp, content)?;
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, content)?;
+    // Never truncate the last good snapshot if Windows refuses replacement.
+    if let Err(err) = fs::write(&tmp, content).and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(())
 }
@@ -585,9 +586,14 @@ pub fn save_store(store: &FenceStore) {
     let _ = atomic_write(&config_path(), &serialize(store));
 }
 
-pub fn save_snapshot(icons_txt: &str, fences_conf: &str) {
+pub fn save_snapshot(icons_path: &Path, dest: &Path, fences_conf: &str) -> std::io::Result<()> {
+    let icons_txt = match fs::read_to_string(icons_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let body = format!("{icons_txt}{SNAPSHOT_SEP}{fences_conf}");
-    let _ = atomic_write(&snapshot_path(), &body);
+    atomic_write(dest, &body)
 }
 
 pub fn load_snapshot() -> Option<(String, String)> {
@@ -692,6 +698,15 @@ portal_path=
     }
 
     #[test]
+    fn id_wrap_skips_zero_and_occupied_ids() {
+        let mut store = parse("[fence]\nid=1\n[fence]\nid=4294967295\n[fence]\nid=4294967295\n");
+        assert_eq!(store.fences[2].id, 2);
+        store.next_id = u32::MAX;
+        assert_eq!(store.alloc_id(), 3);
+        assert_eq!(store.next_id, 4);
+    }
+
+    #[test]
     fn snapshot_round_trip_in_temp_dir() {
         let dir = env::temp_dir().join(format!("rx-fence-snap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -699,7 +714,21 @@ portal_path=
         let icons = "0\t0\ta.txt\n88\t0\tb.txt\n";
         let conf = serialize(&FenceStore::default());
         let path = dir.join("snap.txt");
-        atomic_write(&path, &format!("{icons}{SNAPSHOT_SEP}{conf}")).unwrap();
+        let positions = dir.join("desktop-icons.txt");
+        save_snapshot(&positions, &path, &conf).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{SNAPSHOT_SEP}{conf}"));
+        fs::write(&positions, icons).unwrap();
+        save_snapshot(&positions, &path, &conf).unwrap();
+        // A reader may allow writes but deny replacement. Do not overwrite in place.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let reader = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&path).unwrap();
+        assert!(save_snapshot(&positions, &path, "changed").is_err());
+        drop(reader);
+        assert!(!path.with_extension("conf.tmp").exists());
+        fs::write(&positions, [0xff]).unwrap();
+        assert!(save_snapshot(&positions, &path, &conf).is_err());
+        // A failed read must leave the last usable snapshot intact.
         let text = fs::read_to_string(&path).unwrap();
         let (a, b) = text.split_once(SNAPSHOT_SEP).unwrap();
         assert_eq!(a, icons);
