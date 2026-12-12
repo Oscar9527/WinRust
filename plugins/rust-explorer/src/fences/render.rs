@@ -519,7 +519,7 @@ impl FenceGdiRes {
             return;
         }
         *self = Self::empty();
-        let (fam_ui, f_title) = make_font(ui, sc(13) as f32, true);
+        let (fam_ui, f_title) = make_font(ui, sc(14) as f32, true);
         let mut f_label: *mut GpFont = ptr::null_mut();
         if !fam_ui.is_null() {
             GdipCreateFont(fam_ui, font_px as f32, 0, UnitPixel, &mut f_label);
@@ -546,7 +546,9 @@ impl FenceGdiRes {
         GdipSetStringFormatLineAlign(fmt_center, StringAlignmentCenter);
 
         let mut fmt_label: *mut GpStringFormat = ptr::null_mut();
-        GdipCreateStringFormat(0, 0, &mut fmt_label);
+        // Use the full cell width without the default extra glyph padding.
+        GdipStringFormatGetGenericTypographic(&mut fmt_label);
+        GdipSetStringFormatFlags(fmt_label, StringFormatFlagsLineLimit | StringFormatFlagsNoFitBlackBox);
         GdipSetStringFormatAlign(fmt_label, StringAlignmentCenter);
         GdipSetStringFormatLineAlign(fmt_label, StringAlignmentNear);
         GdipSetStringFormatTrimming(fmt_label, StringTrimmingEllipsisCharacter);
@@ -683,6 +685,14 @@ unsafe fn make_font(face: &str, px: f32, bold: bool) -> (*mut GpFontFamily, *mut
     (fam, font)
 }
 
+unsafe fn draw_label(g: *mut GpGraphics, text: &str, font: *mut GpFont, fmt: *mut GpStringFormat, rect: RectF, ink: u32) {
+    // A faint vertical shadow keeps white labels legible over bright wallpaper.
+    if ink == style::rgb(255, 255, 255) {
+        draw_text_gdip(g, text, font, fmt, RectF { Y: rect.Y + 1.0, ..rect }, argb(0, 80));
+    }
+    draw_text_gdip(g, text, font, fmt, rect, argb(ink, 255));
+}
+
 unsafe fn draw_text_gdip(
     g: *mut GpGraphics,
     text: &str,
@@ -723,11 +733,18 @@ pub unsafe fn paint_fence(hwnd: HWND, st: &RenderState) -> bool {
     })
 }
 
+fn light_background(color: u32) -> bool {
+    let (r, g, b) = (color & 255, (color >> 8) & 255, (color >> 16) & 255);
+    299 * r + 587 * g + 114 * b >= 140_000
+}
+
 unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res: &FenceGdiRes) -> bool {
     let g = surf.g;
     let p = pal();
-    let light_theme = style::style().light() && st.bg_color == p.bg;
-    let text_col = if light_theme { p.text } else { style::rgb(245, 245, 247) };
+    let light_theme = light_background(st.bg_color);
+    let ink = |bg| if light_background(bg) { style::rgb(21, 27, 36) } else { style::rgb(255, 255, 255) };
+    let text_col = ink(st.bg_color);
+    let title_col = ink(st.title_bg_color);
     let rad = if style::style().square() { 0.0 } else { sc(14) as f32 };
     let w = st.w as f32;
     let h = st.h as f32;
@@ -776,6 +793,12 @@ unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res:
 
     // Reused cached fonts & string formats.
     let (f_title, f_label, f_ico) = (res.f_title, res.f_label, res.f_ico);
+    // Measure once per paint, including the selected font's line spacing.
+    let mut line_height = 0.0;
+    if !res.f_label.is_null() {
+        GdipGetFontHeight(res.f_label, g, &mut line_height);
+    }
+    let two_lines = (2.0 * line_height).ceil().max((st.font_px * 2) as f32);
     let (fmt_left, fmt_right, fmt_center, fmt_label) = (res.fmt_left, res.fmt_right, res.fmt_center, res.fmt_label);
 
     // Title bar portal icon + text + buttons.
@@ -821,21 +844,6 @@ unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res:
     }
 
     let title_w = (right_x - sc(4) - title_left).max(10) as f32;
-    if !light_theme {
-        draw_text_gdip(
-            g,
-            &st.title,
-            f_title,
-            fmt_left,
-            RectF {
-                X: title_left as f32 + 1.0,
-                Y: 1.0,
-                Width: title_w,
-                Height: title_h,
-            },
-            argb(0, 140),
-        );
-    }
     draw_text_gdip(
         g,
         &st.title,
@@ -847,7 +855,7 @@ unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res:
             Width: title_w,
             Height: title_h,
         },
-        argb(text_col, 245),
+        argb(title_col, 255),
     );
 
     for (id, glyph, r) in btns {
@@ -865,9 +873,9 @@ unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res:
         let col = if id == BTN_LOCK && st.locked {
             argb(p.accent, 245)
         } else if st.hover_btn == id {
-            argb(text_col, 245)
+            argb(title_col, 255)
         } else {
-            argb(p.dim, 220)
+            argb(title_col, 190)
         };
         draw_text_gdip(
             g,
@@ -941,26 +949,12 @@ unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res:
                     let lbl_y = (iy + st.icon_px + sc(4)) as f32;
                     let lbl_h = (r.bottom as f32 - lbl_y - sc(2) as f32).max(sc(16) as f32);
                     let lbl_rect = RectF {
-                        X: (r.left + sc(2)) as f32,
+                        X: r.left as f32,
                         Y: lbl_y,
-                        Width: (rw - sc(4) as f32).max(10.0),
-                        Height: lbl_h,
+                        Width: rw,
+                        Height: lbl_h.min(two_lines),
                     };
-                    if !light_theme || st.opacity < 55 {
-                        draw_text_gdip(
-                            g,
-                            &item.label,
-                            f_label,
-                            fmt_label,
-                            RectF {
-                                X: lbl_rect.X + 1.0,
-                                Y: lbl_rect.Y + 1.0,
-                                ..lbl_rect
-                            },
-                            argb(0, 175),
-                        );
-                    }
-                    draw_text_gdip(g, &item.label, f_label, fmt_label, lbl_rect, argb(text_col, 245));
+                    draw_label(g, &item.label, f_label, fmt_label, lbl_rect, text_col);
                 }
                 ViewMode::List => {
                     let ix = r.left + sc(6);
@@ -978,21 +972,7 @@ unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res:
                         Width: lbl_w,
                         Height: rh,
                     };
-                    if !light_theme || st.opacity < 55 {
-                        draw_text_gdip(
-                            g,
-                            &item.label,
-                            f_label,
-                            fmt_left,
-                            RectF {
-                                X: lbl_rect.X + 1.0,
-                                Y: lbl_rect.Y + 1.0,
-                                ..lbl_rect
-                            },
-                            argb(0, 165),
-                        );
-                    }
-                    draw_text_gdip(g, &item.label, f_label, fmt_left, lbl_rect, argb(text_col, 245));
+                    draw_label(g, &item.label, f_label, fmt_left, lbl_rect, text_col);
                     if show_size {
                         let size_rect = RectF {
                             X: (r.right - sc(64)) as f32,
@@ -1000,7 +980,7 @@ unsafe fn paint_fence_into(hwnd: HWND, st: &RenderState, surf: &DibSurface, res:
                             Width: sc(56) as f32,
                             Height: rh,
                         };
-                        let size_col = if light_theme { argb(p.dim, 220) } else { argb(text_col, 150) };
+                        let size_col = argb(text_col, 200);
                         draw_text_gdip(g, &item.size_text, f_label, fmt_right, size_rect, size_col);
                     }
                 }
@@ -1086,6 +1066,25 @@ pub unsafe fn paint_guides(hwnd: HWND, ox: i32, oy: i32, w: i32, h: i32, guides:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dark_labels_have_no_duplicate_shadow_on_transparent_surfaces() {
+        unsafe {
+            crate::ui::gdiplus_start();
+            let mut res = FenceGdiRes::empty();
+            res.ensure(100, 13);
+            let surf = DibSurface::new(96, 48).unwrap();
+            let rect = RectF { X: 4.0, Y: 2.0, Width: 82.0, Height: 42.0 };
+            let ink = style::rgb(21, 27, 36);
+            let pixels = || std::slice::from_raw_parts(surf.bits, 96 * 48 * 4).to_vec();
+            draw_label(surf.g, "Adobe 文件", res.f_label, res.fmt_label, rect, ink);
+            let actual = pixels();
+            assert!(actual.iter().any(|&v| v != 0));
+            GdipGraphicsClear(surf.g, 0);
+            draw_text_gdip(surf.g, "Adobe 文件", res.f_label, res.fmt_label, rect, argb(ink, 255));
+            assert_eq!(actual, pixels());
+        }
+    }
 
     #[test]
     fn hicon_to_pargb_preserves_transparent_background() {

@@ -5867,8 +5867,8 @@ unsafe fn bar_fonts() -> [HFONT; 4] {
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
     let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
     let fonts = [
-        font(&face, (12 * pct / 100).max(10), 500),
-        font(&face, (11 * pct / 100).max(9), 400),
+        font(&face, ((13 * pct + 50) / 100).max(10), 500),
+        font(&face, ((12 * pct + 50) / 100).max(9), 400),
         font(&gface, icon_px, 400),
         font(&face, (13 * pct / 100).max(11), 600),
     ];

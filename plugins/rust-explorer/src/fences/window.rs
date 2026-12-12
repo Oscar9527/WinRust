@@ -95,9 +95,9 @@ impl FenceMetrics {
         let s = |v: i32| ((v as f32 * dpi_scale).round() as i32).max(1);
         let title_h = s(32);
         let sc_i = icon_scale as i32;
+        let font_px = s((13 * sc_i + 50) / 100).clamp(s(13), s(16));
         if view == ViewMode::List {
             let icon_px = s((18 * sc_i + 50) / 100).clamp(s(16), s(28));
-            let font_px = s((12 * sc_i + 50) / 100).clamp(s(11), s(16));
             let pad_x = s(8);
             let pad_y = s(6);
             let gap_x = 0;
@@ -126,9 +126,8 @@ impl FenceMetrics {
             };
         }
         let icon_px = s((32 * sc_i + 50) / 100).max(16);
-        let font_px = s((12 * sc_i + 50) / 100).max(10);
         let cell_w = s((82 * sc_i + 50) / 100).max(s(64));
-        let cell_h = s((86 * sc_i + 50) / 100).max(s(68));
+        let cell_h = s((86 * sc_i + 50) / 100).max(icon_px + s(12) + 3 * font_px);
         let pad_x = s(10);
         let pad_y = s(8);
         let gap_x = s(4);
@@ -2471,6 +2470,23 @@ mod tests {
             hit_test(20, 220, 320, 240, m.title_h, false, false, false, false, &rects, 1.0),
             HitPart::ContentEmpty
         );
+    }
+
+    #[test]
+    fn labels_remain_readable_at_small_icon_sizes_and_display_scales() {
+        for dpi in [1.0, 1.25, 1.5, 2.0] {
+            let w = (380.0_f32 * dpi).round() as i32;
+            for scale in [75, 85, 100, 125] {
+                let m = FenceMetrics::compute(w, 8, scale, dpi, ViewMode::Icons);
+                let list = FenceMetrics::compute(w, 8, scale, dpi, ViewMode::List);
+                assert_eq!(m.font_px, list.font_px);
+                assert!(m.font_px >= (13.0 * dpi).round() as i32);
+                assert!(m.cell_h >= m.icon_px + 3 * m.font_px + (12.0 * dpi).round() as i32);
+                if scale == 100 {
+                    assert_eq!(m.cols, 4);
+                }
+            }
+        }
     }
 
     #[test]
