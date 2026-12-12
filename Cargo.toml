@@ -64,6 +64,15 @@ strip = true
 [profile.release.package.rs-du]
 opt-level = 3 # MFT parsing: speed over size, as before the workspace
 
+[profile.release.package.topbar]
+opt-level = 3
+
+[profile.release.package.rust-explorer]
+opt-level = 3
+
+[profile.release.package.winrust-common]
+opt-level = 3
+
 [[test]]
 name = "explorer-service-settings"
 path = "src/install/explorer/dword_snapshot.rs"

@@ -1012,6 +1012,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             place_ime(h);
             DefWindowProcW(h, m, wp, lp)
         }
+        WM_IME_NOTIFY if matches!(wp, 0x0003 | 0x0005) => {
+            place_ime(h);
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_ICONS => {
             let done = std::mem::take(&mut *ICONS_DONE.lock().unwrap());
             st(|s| {
@@ -1663,6 +1667,18 @@ static ICONS_DONE: std::sync::Mutex<Vec<(String, isize)>> = std::sync::Mutex::ne
 /// then open under the typed text instead of at the card's corner, hidden by it (#138).
 unsafe fn place_ime(h: HWND) {
     use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static IN_IME: AtomicBool = AtomicBool::new(false);
+    if IN_IME.swap(true, Relaxed) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_IME.store(false, Relaxed);
+        }
+    }
+    let _guard = Guard;
     let (scale, font, text) = st(|s| (s.scale, s.fonts[F_INPUT], s.text.clone()));
     let p = |v: i32| (v as f32 * scale).round() as i32;
     let mut rc: RECT = zeroed();

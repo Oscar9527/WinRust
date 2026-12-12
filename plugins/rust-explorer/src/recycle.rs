@@ -323,6 +323,7 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
                 SelectObject(dc, of);
                 DeleteObject(big as _);
             }
+            ui::paint_marquee(list, dc);
             CDRF_DODEFAULT as isize
         }
         CDDS_ITEMPREPAINT => {
@@ -339,10 +340,14 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
             let b = CreateSolidBrush(ui::listbg());
             FillRect(dc, &rc(0, r.top, cr.right, r.bottom), b);
             DeleteObject(b as _);
+            let cw: Vec<i32> = (0..4).map(|k| put(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
+            let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
+            let pill_left = (x[0] + ui::sc(ui::LEFT_GUTTER)).max(ui::sc(6));
+            let pill_right = (x[3] + cw[3] - ui::sc(4)).min(cr.right - ui::sc(6)).max(pill_left);
             let sel = put(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
             let hot = ui::row_hot() == i as isize;
             let focus = GetFocus() == list;
-            let pill = rc(ui::sc(6), r.top + ui::sc(2), cr.right - ui::sc(6), r.bottom - ui::sc(2));
+            let pill = rc(pill_left, r.top + ui::sc(2), pill_right, r.bottom - ui::sc(2));
             let bg = match (sel, focus) {
                 (true, true) => mix(ui::listbg(), pal.accent, if hot { 0.26 } else { 0.20 }),
                 (true, false) => mix(ui::listbg(), pal.text, 0.10),
@@ -351,15 +356,14 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
             };
             if bg != ui::listbg() { ui::fill(dc, pill, bg, ui::sc(10)); }
             if sel { ui::fill(dc, rc(pill.left, pill.top + ui::sc(8), pill.left + ui::sc(3), pill.bottom - ui::sc(8)), if focus { pal.accent } else { pal.dim }, ui::sc(3)); }
-            let cw: Vec<i32> = (0..4).map(|k| put(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
-            let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
             let himl = put(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + ui::sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
+            let icon_x = x[0] + ui::sc(26);
+            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, icon_x, (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_body as _);
-            ui::text(dc, &name, rc(x[0] + ui::sc(16) + iw + ui::sc(12), r.top, x[1] - ui::sc(8), r.bottom), pal.text, DT_LEFT);
+            ui::text(dc, &name, rc(icon_x + iw + ui::sc(10), r.top, x[1] - ui::sc(8), r.bottom), pal.text, DT_LEFT);
             SelectObject(dc, f_small as _);
             let dim = if sel { mix(pal.dim, pal.text, 0.45) } else { pal.dim };
             ui::text(dc, &from, rc(x[1] + ui::sc(10), r.top, x[2] - ui::sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);

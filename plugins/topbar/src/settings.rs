@@ -11,11 +11,12 @@ const NAV_H: i32 = 40;
 const TOP: i32 = 76; // the first row under the section title
 const ROW: i32 = 44;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Side(usize),
     Row(usize),
     Chip(usize, usize),
+    Slider(usize, i32, i32),
 }
 
 enum Kind {
@@ -23,6 +24,7 @@ enum Kind {
     Radio(bool),
     Toggle(bool),
     Choice(Vec<String>, Option<usize>), // chips at the right end, the current one lit
+    Slider(i32, i32, i32),            // min, max, cur
     Action,
     Danger,
 }
@@ -70,6 +72,16 @@ fn choice<T: Copy + PartialEq + 'static>(label: &str, opts: &[(T, String)], cur:
         }
     })
 }
+fn slider(label: &str, min: i32, max: i32, cur: i32, f: impl Fn(i32) + 'static) -> Row {
+    Row::new(label, Kind::Slider(min, max, cur.clamp(min, max)), move |v| f((v as i32).clamp(min, max)))
+}
+fn slider_value_at(x: i32, left: i32, right: i32, min: i32, max: i32) -> i32 {
+    if right <= left || max <= min {
+        return min;
+    }
+    let frac = ((x - left) as f32 / (right - left) as f32).clamp(0.0, 1.0);
+    (min as f32 + frac * (max - min) as f32).round() as i32
+}
 fn flip(o: Opt) {
     crate::set_opt(o, (crate::opt(o) == 0) as u32);
 }
@@ -83,6 +95,7 @@ thread_local! {
     static HOVER: Cell<Option<Hit>> = const { Cell::new(None) };
     static SCROLL: Cell<i32> = const { Cell::new(0) }; // logical px
     static ARMED: Cell<bool> = const { Cell::new(false) }; // a confirm row was clicked once
+    static DRAG_SLIDER: Cell<Option<(usize, i32, i32)>> = const { Cell::new(None) };
     static HITS: RefCell<Vec<(RECT, Hit)>> = const { RefCell::new(Vec::new()) }; // what the last paint drew where
 }
 
@@ -109,6 +122,8 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常"),
         Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端"),
         Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠"),
+        Glass => t!("Стекло (macOS)", "macOS Glass", ja: "macOS グラス", pt: "Vidro macOS", zh: "苹果毛玻璃"),
+        Clear => t!("Прозрачный", "Transparent", ja: "透明", pt: "Transparente", zh: "全透明"),
         Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺"),
         Road => t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路"),
         Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石"),
@@ -140,19 +155,38 @@ pub(crate) unsafe fn relook(moved: bool) {
     let bar = BAR.load(Relaxed) as HWND;
     place(bar);
     if moved {
+        fs_update(bar);
         bar_anim(bar);
     }
-    apply_opacity(bar);
+    apply_bar_backdrop(bar);
     InvalidateRect(bar, null(), 0);
 }
 
 /// Bar transparency (the window is layered; 100 % = opaque).
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
-    SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
+    let pct = if clear() {
+        i18n::style::bar_opacity().min(65)
+    } else if glass() {
+        i18n::style::bar_opacity().min(80)
+    } else {
+        i18n::style::bar_opacity()
+    };
+    SetLayeredWindowAttributes(hwnd, 0, (255 * pct as u32 / 100) as u8, LWA_ALPHA);
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
     format!("{v} %")
+}
+
+fn ui_font_label(face: &str) -> String {
+    match face {
+        "" => t!("Авто", "Auto", ja: "自動", pt: "Automático", zh: "自动").to_string(),
+        "PingFang SC" | "苹方-简" => t!("PingFang SC", "PingFang SC", ja: "PingFang SC", pt: "PingFang SC", zh: "苹果苹方").to_string(),
+        "Noto Sans SC" => t!("Noto Sans SC", "Noto Sans SC", ja: "Noto Sans SC", pt: "Noto Sans SC", zh: "思源黑体").to_string(),
+        "Microsoft YaHei UI" => t!("Microsoft YaHei UI", "Microsoft YaHei UI", ja: "Microsoft YaHei UI", pt: "Microsoft YaHei UI", zh: "微软雅黑").to_string(),
+        "DengXian" => t!("DengXian", "DengXian", ja: "DengXian", pt: "DengXian", zh: "等线").to_string(),
+        _ => face.to_string(),
+    }
 }
 
 /// The rows of section `s`, with what each one does.
@@ -164,7 +198,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             for (k, &s) in ALL.iter().enumerate() {
                 v.push(radio(style_name(s), s == style(), move || {
                     st::set_style(s);
-                    relook(false);
+                    relook(true);
                 }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
             }
             v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色")));
@@ -236,18 +270,47 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         }
         2 => {
             let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right].into_iter().map(|s| (s, side_name(s).to_string())).collect();
+            let dock_aligns = [
+                (1u32, t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "靠左").to_string()),
+                (0u32, t!("По центру", "Center", ja: "中央", pt: "Centro", zh: "居中").to_string()),
+                (2u32, t!("Справа", "Right", ja: "右", pt: "Direita", zh: "靠右").to_string()),
+            ];
+            let dock_gaps = [
+                (1u32, "0 px".to_string()),
+                (0u32, "2 px".to_string()),
+                (2u32, "4 px".to_string()),
+                (3u32, "8 px".to_string()),
+                (4u32, "12 px".to_string()),
+            ];
+            let autohide_modes = [
+                (st::AutoHide::Off, t!("Выкл", "Off", ja: "オフ", pt: "Desligado", zh: "关闭").to_string()),
+                (st::AutoHide::Smart, t!("Когда перекрыта окном", "When covered", ja: "ウィンドウに重なる時", pt: "Ao cobrir", zh: "窗口遮挡时").to_string()),
+                (st::AutoHide::Always, t!("Всегда скрывать", "Always", ja: "常に隠す", pt: "Sempre", zh: "始终自动隐藏").to_string()),
+            ];
             let delays: Vec<_> = [500u32, 1000, 2000, 5000].into_iter().map(|ms| (ms, tf!("{} с", "{} s", ja: "{} 秒", pt: "{} s", zh: "{} 秒", ms as f32 / 1000.0))).collect();
             let sizes: Vec<_> = (0..3u8).map(|n| (n, size_name(n).to_string())).collect();
             let icons: Vec<_> = [50u8, 60, 70, 80, 90, 100].into_iter().map(|v| (v, pct(v))).collect();
             let texts: Vec<_> = [85u32, 100, 110, 125].into_iter().map(|v| (v, pct(v))).collect();
+            let mut font_opts: Vec<(&'static str, String)> = vec![("", ui_font_label(""))];
+            for f in st::installed_ui_fonts() {
+                font_opts.push((f, ui_font_label(f)));
+            }
             vec![
                 head(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置")),
                 choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置"), &sides, st::side(), |s| {
                     st::set_side(s);
                     relook(true);
                 }),
-                toggle(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏"), st::autohide(), || {
-                    st::set_autohide(!st::autohide()); // the reserved strip comes or goes with it
+                choice(t!("Выравнивание дока", "Dock alignment", ja: "ドックの配置", pt: "Alinhamento do dock", zh: "Dock 水平位置"), &dock_aligns, crate::opt(Opt::DockAlign), |v| {
+                    crate::set_opt(Opt::DockAlign, v);
+                    relook(true);
+                }),
+                choice(t!("Отступ дока от края", "Dock edge distance", ja: "ドックの端からの余白", pt: "Distância da borda", zh: "Dock 边缘距离"), &dock_gaps, crate::opt(Opt::DockGap), |v| {
+                    crate::set_opt(Opt::DockGap, v);
+                    relook(true);
+                }),
+                choice(t!("Автоматически скрывать панель", "Auto-hide taskbar", ja: "タスクバーを自動的に隠す", pt: "Ocultar barra automaticamente", zh: "自动隐藏任务栏"), &autohide_modes, st::autohide_mode(), |m| {
+                    st::set_autohide_mode(m); // the reserved strip comes or goes with it
                     relook(true);
                 }),
                 choice(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "启用隐藏时，延迟"), &delays, match crate::opt(Opt::HideDelay) { 0 => 2000, v => v }, |ms| {
@@ -263,8 +326,21 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     reload_icons();
                     relook(false);
                 }),
+                slider(t!("Плотность значков", "Icon compactness", ja: "アイコンの間隔", pt: "Compactação dos ícones", zh: "图标紧凑度"), 0, 100, crate::icon_compact_pct(), |v| {
+                    let stored = if v == 50 { 0 } else { (v as u32) + 1 };
+                    if crate::opt(Opt::IconCompact) != stored {
+                        crate::set_opt(Opt::IconCompact, stored);
+                        relook(true);
+                    }
+                }),
                 choice(t!("Текст", "Text", ja: "文字", pt: "Texto", zh: "文字"), &texts, match crate::opt(Opt::FontPct) { 0 => 100, p => p }, |v| {
                     crate::set_opt(Opt::FontPct, if v == 100 { 0 } else { v });
+                    crate::evict_gp_font_cache();
+                    relook(false);
+                }),
+                choice(t!("Шрифт интерфейса", "UI font", ja: "UI フォント", pt: "Fonte da interface", zh: "界面字体"), &font_opts, st::ui_font_choice(), |face| {
+                    st::set_ui_font_choice(face);
+                    crate::evict_gp_font_cache();
                     relook(false);
                 }),
             ]
@@ -309,6 +385,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         }
         4 => vec![
             head(t!("Окна", "Windows", ja: "ウィンドウ", pt: "Janelas", zh: "窗口")),
+            toggle(
+                t!("Двойной клик по рабочему столу скрывает значки", "Double-click empty desktop to hide icons", ja: "デスクトップ空白のダブルクリックでアイコンを隠す", pt: "Duplo clique na área de trabalho oculta ícones", zh: "双击桌面空白处隐藏/显示图标"),
+                st::desk_dblclick_hide(),
+                || st::set_desk_dblclick_hide(!st::desk_dblclick_hide()),
+            ),
             toggle(t!("Прилипают к краям экрана и друг к другу", "Snap to screen edges and to each other", ja: "画面の端やほかのウィンドウに吸着", pt: "Grudam nas bordas da tela e umas nas outras", zh: "吸附到屏幕边缘和其他窗口"), crate::stick(), || crate::set_stick(!crate::stick())),
             Row::new(t!("Разложить открытые окна плиткой", "Tile the open windows", ja: "開いているウィンドウを並べて表示", pt: "Organizar as janelas abertas lado a lado", zh: "平铺打开的窗口"), Kind::Action, |_| {
                 DestroyWindow(WIN.get()); // an action on the windows: this one gets out of the way, as the menu did
@@ -462,7 +543,7 @@ unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
     let armed = ARMED.replace(false);
     if r.confirm && !armed {
         ARMED.set(true);
-    } else if opt.is_some() || !matches!(r.kind, Kind::Choice(..)) {
+    } else if opt.is_some() || !matches!(r.kind, Kind::Choice(..) | Kind::Slider(..)) {
         (r.act)(opt.unwrap_or(0));
     }
     if IsWindow(h) == 0 {
@@ -503,6 +584,13 @@ unsafe fn key(h: HWND, vk: u16) {
                     activate(h, i, Some(to));
                 }
             }
+            Some((i, Kind::Slider(min, max, cur))) => {
+                let step_v = if vk == VK_LEFT { -5 } else { 5 };
+                let to = (cur + step_v).clamp(*min, *max);
+                if to != *cur {
+                    activate(h, i, Some(to as usize));
+                }
+            }
             _ if vk == VK_LEFT => IN_SIDE.set(true),
             _ => {}
         },
@@ -522,8 +610,12 @@ unsafe fn key(h: HWND, vk: u16) {
     InvalidateRect(h, null(), 0);
 }
 
+fn hit_in(hits: &[(RECT, Hit)], x: i32, y: i32) -> Option<Hit> {
+    hits.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h)
+}
+
 unsafe fn hit(x: i32, y: i32) -> Option<Hit> {
-    HITS.with_borrow(|v| v.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h))
+    HITS.with_borrow(|v| hit_in(v, x, y))
 }
 
 unsafe fn paint(h: HWND) {
@@ -619,11 +711,12 @@ unsafe fn paint(h: HWND) {
         if focused {
             ring(inner, rr(12));
         }
-        if hov == Some(Hit::Row(i)) && !matches!(r.kind, Kind::Choice(..)) {
+        if hov == Some(Hit::Row(i)) && !matches!(r.kind, Kind::Choice(..) | Kind::Slider(..)) {
             fill(dc, if focused { RECT { left: inner.left + sc(2), top: inner.top + sc(2), right: inner.right - sc(2), bottom: inner.bottom - sc(2) } } else { inner }, hover_c, rr(10));
         }
         let (mut lx, mut rx) = (rc.left + sc(16), rc.right - sc(16));
         let cy = (rc.top + rc.bottom) / 2;
+        hits.push((rc, Hit::Row(i))); // chips below are pushed afterwards so hit() finds them first
         if let Some(c) = r.swatch {
             let d = sc(9);
             fill(dc, RECT { left: lx, top: cy - d, right: lx + 2 * d, bottom: cy + d }, line, 2 * d); // ring: the dot shows on any background
@@ -667,6 +760,27 @@ unsafe fn paint(h: HWND) {
                 }
                 rx -= ws.iter().sum::<i32>() + sc(4) * opts.len() as i32 + sc(12);
             }
+            Kind::Slider(min, max, cur) => {
+                SelectObject(dc, f_small);
+                let val_txt = pct(*cur);
+                let val_w = text_size(dc, f_small, "100 %").0.max(sc(42));
+                text(dc, &val_txt, RECT { left: rx - val_w, right: rx, ..rc }, p.text, DT_RIGHT);
+                let tr = rx - val_w - sc(12);
+                let tw = sc(164);
+                let tl = tr - tw;
+                let th = sc(6);
+                fill(dc, RECT { left: tl, top: cy - th / 2, right: tr, bottom: cy - th / 2 + th }, mix(card, p.text, 0.16), th);
+                let frac = if *max > *min { (*cur - *min) as f32 / (*max - *min) as f32 } else { 0.0 }.clamp(0.0, 1.0);
+                let kx = tl + (frac * tw as f32).round() as i32;
+                if kx > tl {
+                    fill(dc, RECT { left: tl, top: cy - th / 2, right: kx.max(tl + th), bottom: cy - th / 2 + th }, p.accent, th);
+                }
+                let kr = sc(8);
+                fill(dc, RECT { left: kx - kr, top: cy - kr, right: kx + kr, bottom: cy + kr }, p.accent, kr * 2);
+                fill(dc, RECT { left: kx - kr + sc(2), top: cy - kr + sc(2), right: kx + kr - sc(2), bottom: cy + kr - sc(2) }, on_accent(), kr * 2);
+                hits.push((RECT { left: tl - kr, top: rc.top + sc(4), right: tr + kr, bottom: rc.bottom - sc(4) }, Hit::Slider(i, tl, tr)));
+                rx = tl - sc(14);
+            }
             Kind::Action => {
                 SelectObject(dc, f_glyph);
                 text(dc, "\u{E76C}", RECT { left: rx - sc(16), right: rx, ..rc }, p.dim, DT_RIGHT);
@@ -685,11 +799,16 @@ unsafe fn paint(h: HWND) {
         }
         SelectObject(dc, f_body);
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
-        hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
-    hits.retain(|(r, h)| matches!(h, Hit::Side(_)) || r.bottom > top);
+    hits.retain_mut(|(r, h)| {
+        if matches!(h, Hit::Side(_)) {
+            return true;
+        }
+        r.top = r.top.max(top);
+        r.bottom > r.top
+    });
     HITS.set(hits);
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -715,6 +834,13 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             mm.ptMinTrackSize = POINT { x: sc(620), y: sc(420) };
         }
         WM_MOUSEMOVE => {
+            if let Some((row_i, tl, tr)) = DRAG_SLIDER.get() {
+                if let Some(Row { kind: Kind::Slider(min, max, _), .. }) = rows(SEC.get()).into_iter().nth(row_i) {
+                    let v = slider_value_at(x, tl, tr, min, max);
+                    activate(h, row_i, Some(v as usize));
+                }
+                return 0;
+            }
             let mut te = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut te);
             let now = hit(x, y);
@@ -742,8 +868,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     (IN_SIDE.set(false), FOCUS.set(Some(i)));
                     activate(h, i, Some(k));
                 }
+                Some(Hit::Slider(i, tl, tr)) => {
+                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    DRAG_SLIDER.set(Some((i, tl, tr)));
+                    SetCapture(h);
+                    if let Some(Row { kind: Kind::Slider(min, max, _), .. }) = rows(SEC.get()).into_iter().nth(i) {
+                        let v = slider_value_at(x, tl, tr, min, max);
+                        activate(h, i, Some(v as usize));
+                    }
+                }
                 None => {}
             }
+        }
+        WM_LBUTTONUP => {
+            if DRAG_SLIDER.take().is_some() {
+                ReleaseCapture();
+            }
+        }
+        WM_CAPTURECHANGED => {
+            DRAG_SLIDER.set(None);
         }
         WM_MOUSEWHEEL => {
             let d = (wp >> 16) as i16 as i32;
@@ -793,10 +936,29 @@ mod tests {
     }
 
     #[test]
+    fn hit_in_prefers_chip_over_containing_row() {
+        let row_r = RECT { left: 248, top: 120, right: 800, bottom: 164 };
+        let chip_r = RECT { left: 560, top: 128, right: 680, bottom: 156 };
+        let hits = vec![(row_r, Hit::Row(2)), (chip_r, Hit::Chip(2, 1))];
+        assert_eq!(hit_in(&hits, 600, 140), Some(Hit::Chip(2, 1)));
+        assert_eq!(hit_in(&hits, 300, 140), Some(Hit::Row(2)));
+        assert_eq!(hit_in(&hits, 100, 140), None);
+    }
+
+    #[test]
     fn every_section_has_a_title_and_rows() {
         assert_eq!(title(), "Настройки панели");
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    #[test]
+    fn slider_value_clamps_and_interpolates() {
+        assert_eq!(slider_value_at(50, 100, 260, 0, 100), 0);
+        assert_eq!(slider_value_at(100, 100, 260, 0, 100), 0);
+        assert_eq!(slider_value_at(180, 100, 260, 0, 100), 50);
+        assert_eq!(slider_value_at(260, 100, 260, 0, 100), 100);
+        assert_eq!(slider_value_at(320, 100, 260, 0, 100), 100);
     }
 }

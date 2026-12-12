@@ -54,7 +54,9 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
         let pos = t.iter().position(|x| x.hwnd == h && x.uid == uid && x.guid == guid);
         match (op, pos) {
             (2, Some(i)) => {
-                DestroyIcon(t.remove(i).icon);
+                let ic = t.remove(i).icon;
+                crate::evict_icon_cache(ic);
+                DestroyIcon(ic);
             }
             (4, Some(i)) => t[i].ver = u(808),
             (0 | 1, _) => {
@@ -79,6 +81,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     let ic = CopyIcon(u(28) as i32 as isize as HICON);
                     if !ic.is_null() {
                         if !x.icon.is_null() {
+                            crate::evict_icon_cache(x.icon);
                             DestroyIcon(x.icon);
                         }
                         x.icon = ic;

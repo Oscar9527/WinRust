@@ -11,6 +11,8 @@ pub enum Style {
     Normal,
     Terminal, // monospace, green on black, square corners
     Dock,     // the bar is a floating pill in the middle
+    Glass,    // macOS-like translucent frosted glass floating dock
+    Clear,    // fully transparent dock & bar with crisp shadow-backed icons/text
     Tiling,   // a thin status strip at the top, windows side by side
     Road,     // "White road": light ivory, faint triangles in the background
     Ruby,     // deep ruby, a smooth glossy gradient
@@ -18,7 +20,7 @@ pub enum Style {
     Win7,     // BETA: Aero-like glass blue
 }
 
-pub const ALL: [Style; 8] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
+pub const ALL: [Style; 10] = [Style::Normal, Style::Terminal, Style::Dock, Style::Glass, Style::Clear, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
 
 impl Style {
     pub fn name(self) -> &'static str {
@@ -26,6 +28,8 @@ impl Style {
             Style::Normal => "normal",
             Style::Terminal => "terminal",
             Style::Dock => "dock",
+            Style::Glass => "glass",
+            Style::Clear => "clear",
             Style::Tiling => "tiling",
             Style::Road => "road",
             Style::Ruby => "ruby",
@@ -51,16 +55,12 @@ impl Style {
     }
     /// Dark text on a light background.
     pub fn light(self) -> bool {
-        matches!(self, Style::Road | Style::Win98)
+        matches!(self, Style::Road | Style::Win98 | Style::Glass | Style::Clear)
     }
 }
 
 static CUR: AtomicU8 = AtomicU8::new(u8::MAX); // index into ALL; MAX = not read yet
 static READ_AT: AtomicU64 = AtomicU64::new(0); // when the file was last read, ms since the epoch
-
-fn file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("style.txt"))
-}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -71,11 +71,57 @@ fn store(s: Style) {
     READ_AT.store(now_ms(), Relaxed);
 }
 
+fn cfg_dirs(name: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    let pd = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join(name));
+    let user = std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("WinRust").join(name));
+    (pd, user)
+}
+
+fn pick_newer_cfg(
+    pd: Option<(std::time::SystemTime, String)>,
+    user: Option<(std::time::SystemTime, String)>,
+) -> Option<String> {
+    match (pd, user) {
+        (Some((pt, pv)), Some((ut, uv))) => Some(if ut >= pt { uv } else { pv }),
+        (Some((_, pv)), None) => Some(pv),
+        (None, Some((_, uv))) => Some(uv),
+        (None, None) => None,
+    }
+}
+
+fn read_stamped_cfg(path: Option<PathBuf>) -> Option<(std::time::SystemTime, String)> {
+    let p = path?;
+    let val = std::fs::read_to_string(&p).ok()?;
+    let mtime = std::fs::metadata(&p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    Some((mtime, val))
+}
+
+fn read_cfg(name: &str) -> Option<String> {
+    let (pd, user) = cfg_dirs(name);
+    pick_newer_cfg(read_stamped_cfg(pd), read_stamped_cfg(user))
+}
+
+fn write_cfg(name: &str, val: &str) {
+    let (pd, user) = cfg_dirs(name);
+    for path in [pd, user].into_iter().flatten() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, val);
+    }
+}
+
 /// Reads the file again now (on the "style changed" broadcast).
 pub fn reload() {
     crate::reload_lang(); // the same broadcast also announces a language switch
+    FONT_AT.store(0, Relaxed);
+    HIDE_AT.store(0, Relaxed);
+    DESK_DBLCLICK_HIDE_AT.store(0, Relaxed);
     // WINRUST_STYLE overrides the file for this process only (to look at a style without switching every window)
-    let name = std::env::var("WINRUST_STYLE").ok().or_else(|| file().and_then(|f| std::fs::read_to_string(f).ok()));
+    let name = std::env::var("WINRUST_STYLE").ok().or_else(|| read_cfg("style.txt"));
     store(Style::parse(&name.unwrap_or_default()));
 }
 
@@ -90,36 +136,67 @@ pub fn style() -> Style {
 /// Switches this process, writes the choice and tells the other WinRust windows to repaint in it.
 pub fn set_style(s: Style) {
     store(s);
-    if let Some(f) = file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, s.name());
-    }
+    write_cfg("style.txt", s.name());
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }
 
-fn autohide_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("autohide.txt"))
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AutoHide {
+    Off,
+    Always,
+    Smart,
 }
 
-/// The bar hides when the pointer is away and comes back at the screen edge (off unless the file says 1). Re-read once a second.
-pub fn autohide() -> bool {
-    if now_ms().saturating_sub(HIDE_AT.load(Relaxed)) > 1000 {
-        HIDE.store(autohide_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8, Relaxed);
+impl AutoHide {
+    pub fn parse(s: &str) -> Self {
+        let t = s.trim();
+        if t == "1" || t.eq_ignore_ascii_case("always") {
+            Self::Always
+        } else if t == "2" || t.eq_ignore_ascii_case("smart") {
+            Self::Smart
+        } else {
+            Self::Off
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::Always => "1",
+            Self::Smart => "2",
+        }
+    }
+}
+
+/// Current taskbar auto-hide mode, re-read at most once a second from ProgramData or APPDATA override.
+pub fn autohide_mode() -> AutoHide {
+    if HIDE.load(Relaxed) == u8::MAX || now_ms().saturating_sub(HIDE_AT.load(Relaxed)) > 1000 {
+        let m = read_cfg("autohide.txt").map_or(AutoHide::Off, |s| AutoHide::parse(&s));
+        HIDE.store(m as u8, Relaxed);
         HIDE_AT.store(now_ms(), Relaxed);
     }
-    HIDE.load(Relaxed) == 1
+    match HIDE.load(Relaxed) {
+        1 => AutoHide::Always,
+        2 => AutoHide::Smart,
+        _ => AutoHide::Off,
+    }
 }
 
-static HIDE: AtomicU8 = AtomicU8::new(0);
+/// The bar hides when the pointer is away and comes back at the screen edge (off unless mode is Always or Smart).
+pub fn autohide() -> bool {
+    autohide_mode() != AutoHide::Off
+}
+
+static HIDE: AtomicU8 = AtomicU8::new(u8::MAX);
 static HIDE_AT: AtomicU64 = AtomicU64::new(0);
 
-pub fn set_autohide(on: bool) {
-    HIDE.store(on as u8, Relaxed);
+pub fn set_autohide_mode(m: AutoHide) {
+    HIDE.store(m as u8, Relaxed);
     HIDE_AT.store(now_ms(), Relaxed);
-    if let Some(f) = autohide_file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, if on { "1" } else { "0" });
-    }
+    write_cfg("autohide.txt", m.as_str());
+}
+
+pub fn set_autohide(on: bool) {
+    set_autohide_mode(if on { AutoHide::Always } else { AutoHide::Off });
 }
 
 fn left_file() -> Option<PathBuf> {
@@ -271,13 +348,17 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 8] = [
+pub const PALS: [Pal; 10] = [
     // normal: graphite with the Apple system blue
     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
     // terminal: green on black
     Pal { bg: rgb(8, 11, 9), line: rgb(30, 48, 35), hover: rgb(16, 28, 20), active: rgb(22, 38, 27), accent: rgb(74, 222, 128), text: rgb(204, 232, 212), dim: rgb(98, 132, 108) },
     // dock: midnight ink with indigo
     Pal { bg: rgb(17, 18, 25), line: rgb(40, 42, 56), hover: rgb(29, 31, 42), active: rgb(37, 40, 54), accent: rgb(124, 134, 255), text: rgb(240, 241, 246), dim: rgb(138, 142, 160) },
+    // glass: macOS light frosted glass with crisp dark ink
+    Pal { bg: rgb(242, 245, 250), line: rgb(212, 220, 232), hover: rgb(228, 234, 244), active: rgb(216, 225, 238), accent: rgb(0, 122, 255), text: rgb(24, 28, 36), dim: rgb(96, 106, 122) },
+    // clear: fully transparent dock bar with bright light flyouts/settings
+    Pal { bg: rgb(246, 248, 252), line: rgb(216, 222, 234), hover: rgb(232, 237, 246), active: rgb(220, 228, 240), accent: rgb(0, 122, 255), text: rgb(26, 30, 38), dim: rgb(96, 106, 122) },
     // tiling: dark with amber
     Pal { bg: rgb(16, 17, 20), line: rgb(38, 40, 46), hover: rgb(27, 29, 34), active: rgb(35, 37, 43), accent: rgb(245, 182, 82), text: rgb(224, 226, 231), dim: rgb(120, 125, 138) },
     // white road: warm ivory with gold
@@ -505,7 +586,7 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 pub unsafe fn backdrop(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: windows_sys::Win32::Foundation::RECT, scale: f32) {
     use windows_sys::Win32::Graphics::GdiPlus::*;
     let ruby = style() == Style::Ruby;
-    if !style().light() && !ruby {
+    if style() != Style::Road && !ruby {
         return;
     }
     let mut g: *mut GpGraphics = std::ptr::null_mut();
@@ -582,10 +663,167 @@ fn font_file(name: &str) -> bool {
     std::env::var_os("WINDIR").is_some_and(|w| PathBuf::from(w).join("Fonts").join(name).is_file())
 }
 
-/// The proportional UI font: Windows 11's Segoe UI Variable where it is installed, else Segoe UI.
+const SANS_CANDIDATES: [&str; 10] = [
+    "PingFang SC",
+    "苹方-简",
+    "SF Pro SC",
+    "Hiragino Sans GB",
+    "HarmonyOS Sans SC",
+    "MiSans",
+    "Noto Sans SC",
+    "Microsoft YaHei UI",
+    "Segoe UI Variable Text",
+    "Segoe UI",
+];
+
+const UI_FONT_CHOICES: [&str; 11] = [
+    "PingFang SC",
+    "苹方-简",
+    "SF Pro SC",
+    "Hiragino Sans GB",
+    "HarmonyOS Sans SC",
+    "MiSans",
+    "Noto Sans SC",
+    "Microsoft YaHei UI",
+    "Segoe UI Variable Text",
+    "Segoe UI",
+    "DengXian",
+];
+
+fn pick_sans_face(installed: &[&str]) -> &'static str {
+    for &cand in &SANS_CANDIDATES {
+        if installed.iter().any(|name| name.eq_ignore_ascii_case(cand)) {
+            return cand;
+        }
+    }
+    "Segoe UI"
+}
+
+fn filter_installed_ui_fonts(installed: &[&str]) -> Vec<&'static str> {
+    UI_FONT_CHOICES
+        .iter()
+        .copied()
+        .filter(|&cand| installed.iter().any(|name| name.eq_ignore_ascii_case(cand)))
+        .collect()
+}
+
+fn resolve_ui_font_choice(raw: &str, installed: &[&str]) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return "";
+    }
+    for &cand in &UI_FONT_CHOICES {
+        if cand.eq_ignore_ascii_case(trimmed) && installed.iter().any(|n| n.eq_ignore_ascii_case(cand)) {
+            return cand;
+        }
+    }
+    ""
+}
+
+fn installed_font_names() -> &'static [String] {
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+    };
+    unsafe extern "system" fn collect_font(
+        lpelfe: *const LOGFONTW,
+        _lpntme: *const TEXTMETRICW,
+        _font_type: u32,
+        lparam: isize,
+    ) -> i32 {
+        if lpelfe.is_null() || lparam == 0 {
+            return 1;
+        }
+        let face = unsafe { &(*lpelfe).lfFaceName };
+        let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+        if len > 0 {
+            let name = String::from_utf16_lossy(&face[..len]);
+            if !name.starts_with('@') {
+                let list = unsafe { &mut *(lparam as *mut Vec<String>) };
+                if !list.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                    list.push(name);
+                }
+            }
+        }
+        1
+    }
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names: Vec<String> = Vec::new();
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            if !dc.is_null() {
+                let mut lf: LOGFONTW = std::mem::zeroed();
+                lf.lfCharSet = 1; // DEFAULT_CHARSET: enumerate every installed family (system + user fonts)
+                EnumFontFamiliesExW(dc, &lf, Some(collect_font), &mut names as *mut Vec<String> as isize, 0);
+                ReleaseDC(std::ptr::null_mut(), dc);
+            }
+        }
+        names
+    })
+}
+
+fn detect_installed_sans() -> &'static str {
+    let names = installed_font_names();
+    if names.is_empty() {
+        return if font_file("SegUIVar.ttf") { "Segoe UI Variable Text" } else { "Segoe UI" };
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    pick_sans_face(&refs)
+}
+
+static FONT_IDX: AtomicU8 = AtomicU8::new(u8::MAX);
+static FONT_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Lists installed clean UI fonts available on this machine, in priority order.
+pub fn installed_ui_fonts() -> Vec<&'static str> {
+    let names = installed_font_names();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    filter_installed_ui_fonts(&refs)
+}
+
+/// Returns the explicit user-selected UI font family, or `""` when automatic detection is active.
+pub fn ui_font_choice() -> &'static str {
+    if now_ms().saturating_sub(FONT_AT.load(Relaxed)) > 1000 {
+        let raw = read_cfg("font.txt").unwrap_or_default();
+        let names = installed_font_names();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let resolved = resolve_ui_font_choice(&raw, &refs);
+        let idx = if resolved.is_empty() {
+            u8::MAX
+        } else {
+            UI_FONT_CHOICES.iter().position(|&c| c == resolved).map_or(u8::MAX, |i| i as u8)
+        };
+        FONT_IDX.store(idx, Relaxed);
+        FONT_AT.store(now_ms(), Relaxed);
+    }
+    let idx = FONT_IDX.load(Relaxed);
+    UI_FONT_CHOICES.get(idx as usize).copied().unwrap_or("")
+}
+
+/// Persists the preferred UI font family (`""` or `"auto"` resets to automatic selection) and notifies all WinRust windows.
+pub fn set_ui_font_choice(face: &str) {
+    let names = installed_font_names();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let resolved = resolve_ui_font_choice(face, &refs);
+    let idx = if resolved.is_empty() {
+        u8::MAX
+    } else {
+        UI_FONT_CHOICES.iter().position(|&c| c == resolved).map_or(u8::MAX, |i| i as u8)
+    };
+    FONT_IDX.store(idx, Relaxed);
+    FONT_AT.store(now_ms(), Relaxed);
+    write_cfg("font.txt", if resolved.is_empty() { "auto" } else { resolved });
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// The proportional UI font: uses user override if valid & installed, else PingFang SC / modern CJK UI fonts, then YaHei / Segoe UI.
 pub fn sans_face() -> &'static str {
-    static F: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
-    F.get_or_init(|| if font_file("SegUIVar.ttf") { "Segoe UI Variable Text" } else { "Segoe UI" })
+    static AUTO: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    let custom = ui_font_choice();
+    if !custom.is_empty() {
+        return custom;
+    }
+    *AUTO.get_or_init(detect_installed_sans)
 }
 
 /// The UI font of the current style.
@@ -613,6 +851,9 @@ mod tests {
             assert_eq!(Style::parse(s.name()), s);
         }
         assert_eq!(Style::parse(" Tiling\r\n"), Style::Tiling);
+        assert_eq!(Style::parse("glass"), Style::Glass);
+        assert_eq!(Style::parse("clear"), Style::Clear);
+        assert!(Style::Glass.light() && Style::Clear.light());
         assert_eq!(Style::parse(""), Style::Normal);
         assert_eq!(Style::parse("neon"), Style::Normal);
         assert_eq!(PALS.len(), ALL.len());
@@ -659,6 +900,69 @@ mod tests {
         assert_eq!(valid_icon_size(100), Some(100));
         assert_eq!(valid_icon_size(55), None);
         assert_eq!(valid_icon_size(0), None);
+    }
+
+    #[test]
+    fn sans_face_prefers_pingfang_then_modern_cjk_fallbacks() {
+        assert_eq!(pick_sans_face(&["Microsoft YaHei UI", "Noto Sans SC", "PingFang SC"]), "PingFang SC");
+        assert_eq!(pick_sans_face(&["Segoe UI", "苹方-简", "Microsoft YaHei UI"]), "苹方-简");
+        assert_eq!(pick_sans_face(&["Microsoft YaHei UI", "Noto Sans SC"]), "Noto Sans SC");
+        assert_eq!(pick_sans_face(&["Microsoft YaHei UI", "Segoe UI"]), "Microsoft YaHei UI");
+        assert_eq!(pick_sans_face(&["Arial"]), "Segoe UI");
+        assert!(!sans_face().is_empty());
+    }
+
+    #[test]
+    fn font_choice_round_trip_and_filtering() {
+        let installed = ["Segoe UI", "Microsoft YaHei UI", "DengXian", "Noto Sans SC"];
+        assert_eq!(
+            filter_installed_ui_fonts(&installed),
+            vec!["Noto Sans SC", "Microsoft YaHei UI", "Segoe UI", "DengXian"]
+        );
+        assert_eq!(resolve_ui_font_choice("", &installed), "");
+        assert_eq!(resolve_ui_font_choice("auto\n", &installed), "");
+        assert_eq!(resolve_ui_font_choice("dengxian", &installed), "DengXian");
+        assert_eq!(resolve_ui_font_choice("Microsoft YaHei UI", &installed), "Microsoft YaHei UI");
+        assert_eq!(resolve_ui_font_choice("PingFang SC", &installed), "");
+        assert_eq!(resolve_ui_font_choice("UnknownFont", &installed), "");
+    }
+
+    #[test]
+    fn autohide_mode_parses_all_three_modes() {
+        assert_eq!(AutoHide::parse("0"), AutoHide::Off);
+        assert_eq!(AutoHide::parse("off"), AutoHide::Off);
+        assert_eq!(AutoHide::parse(""), AutoHide::Off);
+        assert_eq!(AutoHide::parse("1\n"), AutoHide::Always);
+        assert_eq!(AutoHide::parse("always"), AutoHide::Always);
+        assert_eq!(AutoHide::parse("2\r\n"), AutoHide::Smart);
+        assert_eq!(AutoHide::parse("Smart"), AutoHide::Smart);
+        assert_eq!(AutoHide::Off.as_str(), "0");
+        assert_eq!(AutoHide::Always.as_str(), "1");
+        assert_eq!(AutoHide::Smart.as_str(), "2");
+    }
+
+    #[test]
+    fn pick_newer_cfg_prefers_user_writable_override() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(200);
+        assert_eq!(pick_newer_cfg(Some((t1, "0".into())), Some((t2, "1".into()))).as_deref(), Some("1"));
+        assert_eq!(pick_newer_cfg(Some((t1, "0".into())), Some((t1, "2".into()))).as_deref(), Some("2"));
+        assert_eq!(pick_newer_cfg(Some((t2, "1".into())), Some((t1, "0".into()))).as_deref(), Some("1"));
+        assert_eq!(pick_newer_cfg(Some((t1, "0".into())), None).as_deref(), Some("0"));
+        assert_eq!(pick_newer_cfg(None, Some((t1, "2".into()))).as_deref(), Some("2"));
+        assert_eq!(pick_newer_cfg(None, None), None);
+    }
+
+    #[test]
+    fn parse_desk_dblclick_hide_defaults_to_off() {
+        assert!(!parse_desk_dblclick_hide(""));
+        assert!(!parse_desk_dblclick_hide("0"));
+        assert!(!parse_desk_dblclick_hide("false"));
+        assert!(!parse_desk_dblclick_hide("maybe"));
+        assert!(parse_desk_dblclick_hide("1"));
+        assert!(parse_desk_dblclick_hide(" 1 \n"));
+        assert!(parse_desk_dblclick_hide("TRUE"));
     }
 }
 
@@ -743,4 +1047,30 @@ pub fn set_alttab_per_monitor(on: bool) {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, if on { "1" } else { "0" });
     }
+}
+
+static DESK_DBLCLICK_HIDE: AtomicU8 = AtomicU8::new(0);
+static DESK_DBLCLICK_HIDE_AT: AtomicU64 = AtomicU64::new(0);
+
+pub fn parse_desk_dblclick_hide(s: &str) -> bool {
+    let t = s.trim();
+    t == "1" || t.eq_ignore_ascii_case("true")
+}
+
+/// Whether double-clicking empty desktop space hides/shows icons + boxes (off by default). Re-read once a second.
+pub fn desk_dblclick_hide() -> bool {
+    let at = DESK_DBLCLICK_HIDE_AT.load(Relaxed);
+    if at == 0 || now_ms().saturating_sub(at) > 1000 {
+        let on = read_cfg("desk-dblclick-hide.txt").is_some_and(|s| parse_desk_dblclick_hide(&s));
+        DESK_DBLCLICK_HIDE.store(on as u8, Relaxed);
+        DESK_DBLCLICK_HIDE_AT.store(now_ms(), Relaxed);
+    }
+    DESK_DBLCLICK_HIDE.load(Relaxed) == 1
+}
+
+pub fn set_desk_dblclick_hide(on: bool) {
+    DESK_DBLCLICK_HIDE.store(on as u8, Relaxed);
+    DESK_DBLCLICK_HIDE_AT.store(now_ms(), Relaxed);
+    write_cfg("desk-dblclick-hide.txt", if on { "1" } else { "0" });
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }

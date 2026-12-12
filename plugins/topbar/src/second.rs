@@ -108,6 +108,8 @@ pub(crate) unsafe fn update(main: HWND) {
             } else {
                 ShowWindow(w, SW_HIDE);
             }
+        } else if show && (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST as isize) == 0 {
+            SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 }

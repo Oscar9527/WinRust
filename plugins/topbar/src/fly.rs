@@ -10,6 +10,7 @@ use std::{
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Quick,
+    Audio,
     Wifi,
     Cal,
     Start,
@@ -21,6 +22,9 @@ enum Act {
     VolSlide,
     BrightSlide,
     Mute,
+    AudioMore,
+    AudioBack,
+    AudioPick(usize),
     WifiSwitch,
     Tile(u8),
     WifiMore,
@@ -39,7 +43,12 @@ enum Act {
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,   // the on-screen keyboard button in the Start search field
-    Store,      // the mod store banner, always at the top of Start
+    Store,      // the mod store link in Start
+    StartAllToggle, // switch between Win11 pinned grid and All apps list
+    StartRec(usize), // recommended / frequent app card in Start
+    StartUnpin(usize), // hover remove badge on Start pinned tile
+    StartPinToggle(usize), // inline pin/unpin button in All apps / search rows
+    StartAddFile, // "+ Add" button in Start Pinned header
 }
 
 /// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
@@ -109,9 +118,58 @@ fn phy_name(t: i32) -> &'static str {
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
-const ROWS: usize = 10;
-/// The app list starts under the store banner, or in its place (#352).
-fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
+const ROWS: usize = 11;
+const START_COLS: usize = 6;
+const START_ROWS: usize = 3;
+const START_PAGE: usize = START_COLS * START_ROWS;
+
+struct FlyDib {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+impl FlyDib {
+    const fn empty() -> Self {
+        Self { dc: null_mut(), bmp: null_mut(), old: null_mut(), bits: null_mut(), w: 0, h: 0 }
+    }
+    unsafe fn ensure(&mut self, wdc: HDC, w: i32, h: i32) -> Option<(HDC, *mut u32)> {
+        let (w, h) = (w.max(1), h.max(1));
+        if self.dc.is_null() || self.w != w || self.h != h {
+            *self = Self::empty();
+            let (dc, bmp, old, bits) = create_pargb_dib(wdc, w, h)?;
+            *self = Self { dc, bmp, old, bits, w, h };
+        }
+        Some((self.dc, self.bits))
+    }
+}
+impl Drop for FlyDib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.is_null() {
+                if !self.old.is_null() {
+                    SelectObject(self.dc, self.old);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp as _);
+                }
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+struct FlyBackdrop {
+    cap_x: i32,
+    cap_y: i32,
+    cap_w: i32,
+    cap_h: i32,
+    bw: i32,
+    bh: i32,
+    blur: Vec<u8>,
+}
 
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
@@ -128,15 +186,359 @@ thread_local! {
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
-    static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
+    static START_TILE_ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // 36px icons for Win11 Start tiles
+    static START_ALL: Cell<bool> = const { Cell::new(false) }; // false = Win11 pinned grid + recommended; true = all apps list
+    static START_GRAB: Cell<Option<(usize, (i32, i32), (i32, i32))>> = const { Cell::new(None) }; // Start grid drag: (index in pinned, down, cur)
+    static IN_DIALOG: Cell<bool> = const { Cell::new(false) }; // true while GetOpenFileNameW is open so WM_ACTIVATE keeps Start open
+    static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row/tile Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
     static MENU_X: Cell<i32> = const { Cell::new(0) };
     static CONFIRM: Cell<i32> = const { Cell::new(-1) };
-    static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
+    static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests (screen top-left of window)
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) }; // the closing flyout: window, start, position
+    static FLY_DIB: RefCell<FlyDib> = const { RefCell::new(FlyDib::empty()) };
+    static GHOST_DIB: RefCell<FlyDib> = const { RefCell::new(FlyDib::empty()) };
+    static FLY_BG: RefCell<Option<FlyBackdrop>> = const { RefCell::new(None) };
+    static FLY_BG_REV: Cell<u64> = const { Cell::new(0) };
+    static FLY_SHELL_CACHE: RefCell<FlyShellCache> = const { RefCell::new(FlyShellCache { key: 0, pixels: Vec::new() }) };
+    static FLY_FONTS: Cell<([HFONT; 8], u64)> = const { Cell::new(([null_mut(); 8], 0)) };
+    static FLY_ALPHA: Cell<u8> = const { Cell::new(0) };
+    static FLY_DARK_BG: Cell<bool> = const { Cell::new(false) };
+    static SEL_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static AUDIO_OUTS: RefCell<Vec<AudioOut>> = const { RefCell::new(Vec::new()) };
+    static GHOST_GLASS: Cell<bool> = const { Cell::new(false) };
+    static FORCE_GLASS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct FlyShellCache {
+    key: u64,
+    pixels: Vec<u32>,
+}
+
+fn fly_shell_cache_key(
+    win_w: i32,
+    win_h: i32,
+    pad: i32,
+    body_w: i32,
+    body_h: i32,
+    rad_bits: u32,
+    dark: bool,
+    clear_mode: bool,
+    fin: (i32, i32),
+    bg_rev: u64,
+) -> u64 {
+    key_of(([win_w, win_h, pad, body_w, body_h, fin.0, fin.1], (rad_bits, dark, clear_mode, bg_rev)))
+}
+
+unsafe fn fly_fonts() -> [HFONT; 8] {
+    let ui = ui_face();
+    let ico = winrust_common::style::icon_face();
+    let key = key_of((SCALE.get().to_bits(), ui, ico));
+    let (fonts, k) = FLY_FONTS.get();
+    if k == key && !fonts[0].is_null() {
+        return fonts;
+    }
+    evict_gp_font_cache();
+    for &f in &fonts {
+        if !f.is_null() {
+            DeleteObject(f);
+        }
+    }
+    let (face, gface) = (wide(ui), wide(ico));
+    let mk = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
+    let next = [
+        mk(&face, 13, 400),  // f_txt
+        mk(&face, 12, 400),  // f_small
+        mk(&gface, 16, 400), // f_glyph
+        mk(&face, 16, 700),  // f_title
+        mk(&face, 11, 400),  // f_tile_app
+        mk(&face, 13, 600),  // f_semi
+        mk(&gface, 11, 400), // f_gs
+        mk(&face, 13, 600),  // f_label
+    ];
+    FLY_FONTS.set((next, key));
+    next
+}
+
+fn fly_glass() -> bool {
+    FORCE_GLASS.get() || glass() || clear()
+}
+fn fly_pad() -> i32 {
+    if fly_glass() { sc(12) } else { 0 }
+}
+
+fn fly_dark() -> bool {
+    fly_glass() && FLY_DARK_BG.get()
+}
+fn fly_text() -> u32 {
+    if fly_dark() { rgb(248, 250, 255) } else if fly_glass() { rgb(20, 24, 34) } else { pal().text }
+}
+fn fly_dim() -> u32 {
+    if fly_dark() { rgb(204, 214, 230) } else if fly_glass() { rgb(78, 90, 112) } else { pal().dim }
+}
+fn fly_accent() -> u32 {
+    if fly_dark() { rgb(64, 167, 227) } else if fly_glass() { rgb(42, 171, 238) } else { pal().accent }
+}
+fn tile_tint(id: u8) -> u32 {
+    match id {
+        0 => rgb(42, 171, 238),
+        1 => rgb(52, 120, 246),
+        2 => rgb(255, 149, 0),
+        3 => rgb(48, 176, 199),
+        4 => rgb(52, 199, 89),
+        5 => rgb(175, 82, 222),
+        6 => rgb(48, 209, 88),
+        7 => rgb(108, 99, 255),
+        _ => rgb(90, 200, 250),
+    }
+}
+fn win_dims(k: Kind) -> (i32, i32) {
+    let pad = fly_pad();
+    (sc(size(k).0) + 2 * pad, sc(size(k).1) + 2 * pad)
+}
+
+fn shift(rc: RECT, d: i32) -> RECT {
+    RECT { left: rc.left + d, top: rc.top + d, right: rc.right + d, bottom: rc.bottom + d }
+}
+
+unsafe fn commit_fly_dib(hw: HWND, pos: Option<POINT>, dib: &FlyDib, alpha: u8) {
+    if dib.dc.is_null() || dib.w <= 0 || dib.h <= 0 {
+        return;
+    }
+    let mut pt = pos.unwrap_or_default();
+    let mut sz = SIZE { cx: dib.w, cy: dib.h };
+    let mut src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+    UpdateLayeredWindow(hw, null_mut(), if pos.is_some() { &mut pt } else { null_mut() }, &mut sz, dib.dc, &mut src, 0, &blend, ULW_ALPHA);
+}
+
+unsafe fn capture_fly_backdrop(fx: i32, fy: i32, fw: i32, fh: i32) {
+    if !fly_glass() || fw <= 0 || fh <= 0 {
+        FLY_BG.with_borrow_mut(|b| *b = None);
+        return;
+    }
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1));
+    let _ = with_blurred_wallpaper(sw, sh, |_, _, _| ());
+    let bw = (fw / 2).max(1) as usize;
+    let bh = (fh / 2).max(1) as usize;
+    let mut down = Vec::new();
+    {
+        let wall = WALL_RAW.lock().unwrap().clone();
+        fill_strip_from_wall(wall.as_deref(), fx, fy, fw, fh, bw, bh, &mut down);
+    }
+    if glass() {
+        let windows = collect_overlapping_windows(fx, fy, fw, fh);
+        let mut pdc: HDC = null_mut();
+        let mut pbmp: HBITMAP = null_mut();
+        let mut pold: HGDIOBJ = null_mut();
+        let mut pw_w = 0;
+        let mut pw_h = 0;
+        let mut pbits: *mut u32 = null_mut();
+        for (w, wr, fr) in windows.into_iter().take(3) {
+            let ww = wr.right - wr.left;
+            let wh = wr.bottom - wr.top;
+            if ww <= 0 || wh <= 0 || ww > 8192 || wh > 8192 {
+                continue;
+            }
+            if pdc.is_null() || pw_w != ww || pw_h != wh {
+                if !pdc.is_null() {
+                    SelectObject(pdc, pold);
+                    DeleteObject(pbmp as _);
+                    DeleteDC(pdc);
+                    pdc = null_mut();
+                }
+                if let Some((dc, bmp, old, bits)) = create_pargb_dib(null_mut(), ww, wh) {
+                    pdc = dc;
+                    pbmp = bmp;
+                    pold = old;
+                    pbits = bits;
+                    pw_w = ww;
+                    pw_h = wh;
+                } else {
+                    continue;
+                }
+            }
+            let y0 = (fr.top.max(fy) - wr.top).clamp(0, wh);
+            let y1 = (fr.bottom.min(fy + fh) - wr.top).clamp(y0, wh);
+            if y1 > y0 {
+                std::ptr::write_bytes(pbits.add((y0 * ww) as usize), 0, ((y1 - y0) * ww) as usize);
+            }
+            if windows_sys::Win32::Storage::Xps::PrintWindow(w, pdc, 2) == 0 {
+                continue;
+            }
+            let win_pxs = std::slice::from_raw_parts(pbits, (ww * wh) as usize);
+            let _ = composite_window_into_strip(win_pxs, ww, wh, wr.left, wr.top, fr, fx, fy, bw, bh, &mut down);
+        }
+        if !pdc.is_null() {
+            SelectObject(pdc, pold);
+            DeleteObject(pbmp as _);
+            DeleteDC(pdc);
+        }
+    }
+    let mut blur = Vec::new();
+    let mut tmp = Vec::new();
+    box_blur_rgba_into(&down, bw, bh, 14, &mut blur, &mut tmp);
+    boost_vibrancy_bgra(&mut blur, 1.35, 0.0);
+    let mut luma_sum = 0.0f64;
+    let mut luma_cnt = 0usize;
+    for px in blur.chunks_exact(4).step_by(4) {
+        luma_sum += 0.2126 * px[2] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[0] as f64;
+        luma_cnt += 1;
+    }
+    let avg_luma = if luma_cnt > 0 { luma_sum / luma_cnt as f64 } else { 200.0 };
+    FLY_DARK_BG.set(avg_luma < 145.0);
+    FLY_BG_REV.set(FLY_BG_REV.get().wrapping_add(1).max(1));
+    FLY_BG.with_borrow_mut(|slot| {
+        *slot = Some(FlyBackdrop {
+            cap_x: fx,
+            cap_y: fy,
+            cap_w: fw,
+            cap_h: fh,
+            bw: bw as i32,
+            bh: bh as i32,
+            blur,
+        });
+    });
+}
+
+unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32, body_w: i32, body_h: i32, rad: f32) {
+    if bits.is_null() || win_w <= 0 || win_h <= 0 || body_w <= 0 || body_h <= 0 {
+        return;
+    }
+    let pxs = std::slice::from_raw_parts_mut(bits, (win_w * win_h) as usize);
+    let dark = FLY_DARK_BG.get();
+    let clear_mode = clear();
+    let fin = FIN.get();
+    let bg_rev = FLY_BG_REV.get();
+    let shell_key = fly_shell_cache_key(win_w, win_h, pad, body_w, body_h, rad.to_bits(), dark, clear_mode, fin, bg_rev);
+    let cache_hit = FLY_SHELL_CACHE.with_borrow(|c| {
+        if c.key == shell_key && c.pixels.len() == pxs.len() {
+            pxs.copy_from_slice(&c.pixels);
+            true
+        } else {
+            false
+        }
+    });
+    if cache_hit {
+        return;
+    }
+    pxs.fill(0);
+    let (rx, ry, rw, rh) = (pad as f32, pad as f32, body_w as f32, body_h as f32);
+    let sh_off_y = sc(5) as f32;
+    let sh_sigma = (sc(7) as f32).max(2.5);
+    let sh_peak = if dark { 0.38 } else { 0.22 };
+    let body_alpha = match (clear_mode, dark) {
+        (true, true) => 0.72,
+        (false, true) => 0.80,
+        (true, false) => 0.74,
+        (false, false) => 0.82,
+    };
+    let refract_w = (sc(12) as f32).min(rad * 0.65);
+    let refract_shift = sc(5) as f32;
+    let wx = fin.0;
+    let wy = fin.1;
+
+    FLY_BG.with_borrow(|bg_slot| {
+        let bg = bg_slot.as_ref().filter(|b| !b.blur.is_empty());
+        for y in 0..win_h {
+            let py = y as f32 + 0.5;
+            let vt = ((py - ry) / rh).clamp(0.0, 1.0);
+            let frost_w = if dark {
+                0.26 * (1.0 - vt) + 0.36 * vt
+            } else {
+                0.38 * (1.0 - vt) + 0.48 * vt
+            };
+            let sheen = (1.0 - vt / 0.28).clamp(0.0, 1.0);
+            let sheen_add = if dark { 14.0 * sheen * sheen } else { 10.0 * sheen * sheen };
+            let row = (y * win_w) as usize;
+            for x in 0..win_w {
+                let px_c = x as f32 + 0.5;
+                let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, rad);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let sh_a = if d <= -sh_off_y {
+                    sh_peak
+                } else {
+                    let (d_sh, _, _) = sdf_rounded_rect(px_c, py - sh_off_y, rx, ry, rw, rh, rad);
+                    let sh_d = d_sh.max(0.0) / sh_sigma;
+                    if sh_d < 3.6 { sh_peak * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
+                };
+                if cov <= 0.0 && sh_a <= 0.002 {
+                    continue;
+                }
+                if cov <= 0.0 {
+                    pxs[row + x as usize] = pack_pargb(0.0, 0.0, 0.0, sh_a);
+                    continue;
+                }
+                let scr_x = wx as f32 + px_c;
+                let scr_y = wy as f32 + py;
+                let (sample, edge_lift) = if let Some(b) = bg {
+                    let sx_scale = b.bw as f32 / b.cap_w.max(1) as f32;
+                    let sy_scale = b.bh as f32 / b.cap_h.max(1) as f32;
+                    if d > -refract_w && d < 0.0 {
+                        let edge_t = (1.0 - (-d / refract_w)).clamp(0.0, 1.0);
+                        let bend = edge_t * edge_t;
+                        let shift = bend * refract_shift;
+                        let disp = bend * 0.9;
+                        let sx = scr_x - nx * shift;
+                        let sy = scr_y - ny * shift;
+                        let sr = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx - nx * disp - b.cap_x as f32) * sx_scale, (sy - ny * disp - b.cap_y as f32) * sy_scale)[0];
+                        let sg = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx - b.cap_x as f32) * sx_scale, (sy - b.cap_y as f32) * sy_scale)[1];
+                        let sb = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx + nx * disp - b.cap_x as f32) * sx_scale, (sy + ny * disp - b.cap_y as f32) * sy_scale)[2];
+                        ([sr, sg, sb], bend * if dark { 14.0 } else { 10.0 })
+                    } else {
+                        (
+                            sample_bgra_bilinear(&b.blur, b.bw, b.bh, (scr_x - b.cap_x as f32) * sx_scale, (scr_y - b.cap_y as f32) * sy_scale),
+                            0.0,
+                        )
+                    }
+                } else if dark {
+                    ([24.0f32, 34.0, 46.0], 0.0)
+                } else {
+                    ([240.0f32, 245.0, 252.0], 0.0)
+                };
+                let hash = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) & 0xFF;
+                let grain = (hash as f32 / 255.0 - 0.5) * 2.0;
+                let base_tint = if dark { [22.0f32, 31.0, 42.0] } else { [246.0f32, 249.0, 254.0] };
+                let mut r = sample[0] * (1.0 - frost_w) + base_tint[0] * frost_w + sheen_add + edge_lift + grain;
+                let mut g = sample[1] * (1.0 - frost_w) + base_tint[1] * frost_w + sheen_add + edge_lift + grain;
+                let mut bl = sample[2] * (1.0 - frost_w) + base_tint[2] * frost_w + sheen_add + edge_lift + grain;
+                // Directional liquid glass specular rim
+                let rim_band = (1.0 - (d + 0.85).abs() / 1.35).clamp(0.0, 1.0);
+                if rim_band > 0.0 {
+                    let ny_top = (-ny).max(0.0);
+                    let nx_abs = nx.abs();
+                    let ny_bot = ny.max(0.0);
+                    let dir_w = (0.28 + ny_top * ny_top.sqrt().sqrt() * 0.72 + nx_abs * nx_abs.sqrt() * 0.48 + ny_bot * ny_bot.sqrt() * 0.36).min(1.0);
+                    let spec = rim_band * dir_w * if dark { 0.42 } else { 0.78 };
+                    r += (255.0 - r) * spec;
+                    g += (255.0 - g) * spec;
+                    bl += (255.0 - bl) * spec;
+                    if d > -0.85 {
+                        let outer_dark = (1.0 - d.abs() / 0.85).clamp(0.0, 1.0) * if dark { 0.28 } else { 0.14 };
+                        r += (16.0 - r) * outer_dark;
+                        g += (22.0 - g) * outer_dark;
+                        bl += (34.0 - bl) * outer_dark;
+                    }
+                }
+                let fg_a = body_alpha * cov;
+                let out_a = fg_a + sh_a * (1.0 - fg_a);
+                pxs[row + x as usize] = if out_a <= 0.002 {
+                    0
+                } else {
+                    let s = fg_a / out_a;
+                    pack_pargb(r * s, g * s, bl * s, out_a)
+                };
+            }
+        }
+    });
+    FLY_SHELL_CACHE.with_borrow_mut(|c| {
+        c.key = shell_key;
+        c.pixels.clear();
+        c.pixels.extend_from_slice(pxs);
+    });
 }
 
 /// January..December in the UI language; Japanese and Chinese name the month by its number (see `month_title`).
@@ -319,16 +721,58 @@ fn score(name: &str, q: &str) -> Option<u8> {
     }
 }
 
-// ---------- apps pinned to the Start panel (empty at first; added from right-click menus) ----------
+// ---------- apps pinned to the Start panel (persisted in topbar-start.txt; seeded once on first run) ----------
 
-static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // paths of .lnk / .exe files, in the order they were added
+static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // paths of .lnk / .exe / shell: items, in exact display order
+static PINNED_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
 }
 
+/// Parses `topbar-start.txt`: returns `(initialized, items)` distinguishing an uninitialized empty file from `# pinned`.
+fn parse_pinned_text(s: &str) -> (bool, Vec<String>) {
+    let mut init = false;
+    let mut items = Vec::new();
+    for raw in s.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "# pinned" {
+            init = true;
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        init = true;
+        if !items.iter().any(|x: &String| x.eq_ignore_ascii_case(line)) {
+            items.push(line.to_string());
+        }
+    }
+    (init, items)
+}
+
+fn pinned_save(items: &[String]) {
+    PINNED_INIT.store(true, Relaxed);
+    let mut out = String::from("# pinned\n");
+    for item in items {
+        out.push_str(item);
+        out.push('\n');
+    }
+    let f = pin_file();
+    if let Some(par) = f.parent() {
+        let _ = std::fs::create_dir_all(par);
+    }
+    let _ = std::fs::write(f, out);
+}
+
 fn pinned_load() {
-    *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let content = std::fs::read_to_string(pin_file()).unwrap_or_default();
+    let (init, items) = parse_pinned_text(&content);
+    PINNED_INIT.store(init, Relaxed);
+    *PINNED.lock().unwrap() = items;
 }
 
 fn wstr(w: &[u16]) -> String {
@@ -337,6 +781,49 @@ fn wstr(w: &[u16]) -> String {
 
 pub fn start_pinned(path: &str) -> bool {
     PINNED.lock().unwrap().iter().any(|p| p.eq_ignore_ascii_case(path))
+}
+
+fn move_pinned_order(list: &mut Vec<String>, from: usize, to: usize) -> bool {
+    if from >= list.len() || to >= list.len() || from == to {
+        return false;
+    }
+    let item = list.remove(from);
+    list.insert(to, item);
+    true
+}
+
+fn start_pin_move(from: usize, to: usize) -> bool {
+    let mut p = PINNED.lock().unwrap();
+    if move_pinned_order(&mut p, from, to) {
+        pinned_save(&p);
+        true
+    } else {
+        false
+    }
+}
+
+fn start_pin_remove_at(idx: usize) -> bool {
+    let mut p = PINNED.lock().unwrap();
+    if idx < p.len() {
+        p.remove(idx);
+        pinned_save(&p);
+        true
+    } else {
+        false
+    }
+}
+
+fn start_pin_to_front(path: &str) -> bool {
+    let mut p = PINNED.lock().unwrap();
+    if let Some(pos) = p.iter().position(|x| x.eq_ignore_ascii_case(path)) {
+        if pos > 0 {
+            let item = p.remove(pos);
+            p.insert(0, item);
+            pinned_save(&p);
+            return true;
+        }
+    }
+    false
 }
 
 /// Files dropped on the open Start panel are added to it; the panel stays open and the new row pulses.
@@ -377,6 +864,13 @@ pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
 }
 
+pub(crate) unsafe fn invalidate_quick() {
+    let hw = FH.get();
+    if FLY.get() == Some(Kind::Quick) && !hw.is_null() {
+        InvalidateRect(hw, null(), 0);
+    }
+}
+
 pub fn any_open() -> bool {
     FLY.get().is_some()
 }
@@ -393,7 +887,7 @@ pub fn start_toggle(path: &str) {
         Some(i) => drop(p.remove(i)),
         None => p.push(path.to_string()),
     }
-    let _ = std::fs::write(pin_file(), p.join("\n"));
+    pinned_save(&p);
 }
 
 static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -695,12 +1189,226 @@ fn note_x(w: i32, i: i32) -> RECT {
     r(w - 48, CAL_H + 48 + 56 * i, w - 20, CAL_H + 76 + 56 * i)
 }
 
+fn start_skip_entry(name: &str, path: &str) -> bool {
+    let low = name.to_lowercase();
+    let plow = path.to_lowercase();
+    if path.starts_with(GROUP) {
+        return true;
+    }
+    low.contains("uninstall")
+        || low == "accessibility"
+        || low == "accessories"
+        || low == "administrative tools"
+        || low.contains("documentation")
+        || low.contains("readme")
+        || low.contains("help")
+        || low.contains("application verifier")
+        || low.contains("odbc")
+        || low.contains("iscsi")
+        || low.contains("hyper-v")
+        || low.contains("windows 传真")
+        || low.contains("windows 内存诊断")
+        || low.contains("windows 备份")
+        || low.contains("windows 安全中心")
+        || low.contains("windows 管理工具")
+        || low.contains("windows fax")
+        || low.contains("windows memory")
+        || low.contains("windows backup")
+        || low.contains("windows tools")
+        || low.contains("windows security")
+        || plow.ends_with(".cpl")
+        || plow.ends_with(".msc")
+}
+
+/// Seeds up to `limit` clean default pinned apps on first initialization, preferring existing pins, Dock pins, and frequent apps.
+fn start_seed_indices(
+    apps: &[(String, String)],
+    pinned: &[String],
+    dock_targets: &[String],
+    usage_fn: impl Fn(&str) -> u32,
+    limit: usize,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for p in pinned {
+        if let Some(idx) = apps.iter().position(|(_, ap)| ap.eq_ignore_ascii_case(p)) {
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+    }
+    let mut cands: Vec<(u8, u32, usize)> = apps
+        .iter()
+        .enumerate()
+        .filter(|(i, (name, path))| !out.contains(i) && !start_skip_entry(name, path))
+        .map(|(i, (name, path))| {
+            let nlow = name.to_lowercase();
+            let u = usage_fn(&nlow);
+            let on_dock = dock_targets.iter().any(|t| !t.is_empty() && path.eq_ignore_ascii_case(t));
+            let priority = if u > 0 { 0 } else if on_dock { 1 } else if path.starts_with("shell:") { 2 } else { 3 };
+            (priority, u32::MAX - u, i)
+        })
+        .collect();
+    cands.sort_unstable();
+    for (_, _, i) in cands {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(i);
+    }
+    out
+}
+
+/// Resolves user-pinned paths strictly in `PINNED` order without automatic backfilling.
+fn resolve_pinned_indices(apps: &[(String, String)], pinned: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for p in pinned {
+        if let Some(idx) = apps.iter().position(|(_, ap)| ap.eq_ignore_ascii_case(p)) {
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+    }
+    out
+}
+
+/// Logical `(left, top, right, bottom)` of Start pinned grid slot `slot_i` (`0..START_PAGE`).
+fn start_slot_rect(slot_i: usize) -> (i32, i32, i32, i32) {
+    let col = (slot_i % START_COLS) as i32;
+    let row = (slot_i / START_COLS) as i32;
+    let left = 27 + col * 92;
+    let top = 104 + row * 94;
+    (left, top, left + 86, top + 88)
+}
+
+/// True when Start grid drag moved far enough to count as a reorder rather than a launch click.
+fn start_dragging(g: (usize, (i32, i32), (i32, i32))) -> bool {
+    (g.2.0 - g.1.0).abs().max((g.2.1 - g.1.1).abs()) > sc(6)
+}
+
+/// Returns the valid index in `PINNED` (`scroll + slot_i < count`) beneath client coordinates `(mx, my)`.
+fn start_slot_under(mx: i32, my: i32, count: usize, scroll: usize) -> Option<usize> {
+    if count == 0 || my < sc(98) || my > sc(390) {
+        return None;
+    }
+    for slot_i in 0..START_PAGE {
+        let idx = scroll + slot_i;
+        if idx >= count {
+            break;
+        }
+        let (l, t, rr, b) = start_slot_rect(slot_i);
+        if mx >= sc(l - 4) && mx < sc(rr + 4) && my >= sc(t - 4) && my < sc(b + 4) {
+            return Some(idx);
+        }
+    }
+    let col = ((mx - sc(27)) / sc(92)).clamp(0, START_COLS as i32 - 1) as usize;
+    let row = ((my - sc(104)) / sc(94)).clamp(0, START_ROWS as i32 - 1) as usize;
+    let idx = scroll + row * START_COLS + col;
+    if idx < count { Some(idx) } else { Some(count - 1) }
+}
+
+/// Picks up to 4 frequent / recommended apps for the lower 2x2 section of Win11 Start.
+fn start_recommended_indices(
+    apps: &[(String, String)],
+    exclude: &[usize],
+    usage_fn: impl Fn(&str) -> u32,
+) -> Vec<usize> {
+    let mut ranked: Vec<(u8, u32, usize)> = apps
+        .iter()
+        .enumerate()
+        .filter(|(i, (name, path))| !start_skip_entry(name, path) && !exclude.contains(i))
+        .map(|(i, (name, _))| {
+            let u = usage_fn(&name.to_lowercase());
+            (if u > 0 { 0 } else { 1 }, u32::MAX - u, i)
+        })
+        .collect();
+    ranked.sort_unstable();
+    let mut out: Vec<usize> = ranked.into_iter().take(4).map(|x| x.2).collect();
+    if out.len() < 4 {
+        for &i in exclude {
+            if out.len() >= 4 {
+                break;
+            }
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
+fn start_grid_move(cur: usize, len: usize, cols: usize, vk: u32) -> usize {
+    if len == 0 || cols == 0 {
+        return 0;
+    }
+    let cur = cur.min(len - 1);
+    match vk as u16 {
+        VK_LEFT => cur.saturating_sub(1),
+        VK_RIGHT => (cur + 1).min(len - 1),
+        VK_UP => cur.saturating_sub(cols),
+        VK_DOWN => (cur + cols).min(len - 1),
+        _ => cur,
+    }
+}
+
+fn start_view_is_grid() -> bool {
+    !START_ALL.get() && QUERY.with_borrow(|q| q.is_empty())
+}
+
+fn start_pinned_list() -> Vec<usize> {
+    let mut apps = APPS.lock().unwrap();
+    if !PINNED_INIT.load(Relaxed) && !apps.is_empty() {
+        let pairs: Vec<(String, String)> = apps.iter().map(|(n, p)| (n.clone(), wstr(p))).collect();
+        let dock_targets: Vec<String> = PINS.with_borrow(|p| p.iter().map(|x| x.target.clone()).collect());
+        let seed_idx = start_seed_indices(&pairs, &[], &dock_targets, uses, 12);
+        let seed_paths: Vec<String> = seed_idx.into_iter().filter_map(|i| pairs.get(i).map(|x| x.1.clone())).collect();
+        let mut pinned = PINNED.lock().unwrap();
+        if !PINNED_INIT.load(Relaxed) {
+            *pinned = seed_paths;
+            pinned_save(&pinned);
+        }
+    }
+    let pinned = PINNED.lock().unwrap();
+    for p in pinned.iter() {
+        let w = wide(p);
+        if !apps.iter().any(|a| a.1 == w) {
+            let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
+            let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
+            apps.push((name, w));
+        }
+    }
+    let pairs: Vec<(String, String)> = apps.iter().map(|(n, p)| (n.clone(), wstr(p))).collect();
+    resolve_pinned_indices(&pairs, &pinned)
+}
+
+fn start_recommended_list() -> Vec<usize> {
+    let pinned = start_pinned_list();
+    let apps = APPS.lock().unwrap();
+    let pairs: Vec<(String, String)> = apps.iter().map(|(n, p)| (n.clone(), wstr(p))).collect();
+    start_recommended_indices(&pairs, &pinned, uses)
+}
+
+fn active_start_list() -> Vec<usize> {
+    if start_view_is_grid() {
+        start_pinned_list()
+    } else {
+        filtered()
+    }
+}
+
+const QUICK_W: i32 = 376;
+
+fn audio_rows_h() -> i32 {
+    let rows = AUDIO_OUTS.with_borrow(|l| l.len().clamp(1, 6) as i32);
+    58 + rows * 52 + 130
+}
+
 fn size(k: Kind) -> (i32, i32) {
     match k {
-        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
+        Kind::Quick => (QUICK_W, SL_TOP + 20 + SL_ROW * sliders() + MEDIA_H + 16),
+        Kind::Audio => (QUICK_W, audio_rows_h()),
         Kind::Cal => (330, CAL_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (560, 640),
+        Kind::Start => (600, 640),
         Kind::Menu => (MW, menu_rows().1),
     }
 }
@@ -778,21 +1486,50 @@ fn set_order(o: [u8; TILES as usize]) {
     let _ = std::fs::write(f, o.map(|i| i.to_string()).join(" "));
 }
 
-/// Top left of grid place `p`, in unscaled pixels.
-fn slot(p: usize) -> (i32, i32) {
-    (16 + 112 * (p % 3) as i32, 16 + 84 * (p / 3) as i32)
+/// Telegram Bento slot bounds `(left, top, right, bottom)` in logical px for slot place `p in 0..9`.
+fn slot_rect(p: usize) -> (i32, i32, i32, i32) {
+    match p {
+        0 => (16, 56, 182, 124),
+        1 => (194, 56, 360, 124),
+        2..=5 => {
+            let l = 20 + 84 * (p as i32 - 2);
+            (l, 140, l + 84, 210)
+        }
+        _ => {
+            let l = 20 + 112 * (p as i32 - 6);
+            (l, 218, l + 112, 288)
+        }
+    }
 }
 
-/// Top left of a tile, in unscaled pixels.
-fn tile_at(id: u8) -> (i32, i32) {
-    slot(order().iter().position(|&x| x == id).unwrap_or(0))
+/// Slot index `0..9` currently occupied by tile `id`.
+fn tile_place(id: u8) -> usize {
+    order().iter().position(|&x| x == id).unwrap_or(0)
+}
+
+/// Logical bounds `(left, top, right, bottom)` of tile `id`.
+fn tile_rect(id: u8) -> (i32, i32, i32, i32) {
+    slot_rect(tile_place(id))
+}
+
+/// Logical RECT for the tile's corner "more" chevron button, matching Hero vs compact tile geometry.
+fn more_rect(id: u8) -> Option<RECT> {
+    let _ = more(id)?;
+    let p = tile_place(id);
+    let (l, t, rr, _) = slot_rect(p);
+    if p < 2 {
+        Some(r(rr - 34, t + 22, rr - 10, t + 46))
+    } else {
+        let cx = (l + rr) / 2;
+        Some(r(cx + 9, t + 4, cx + 27, t + 22))
+    }
 }
 
 /// The tile whose place is under client point `x, y`.
 fn tile_under(x: i32, y: i32) -> Option<u8> {
     (0..TILES).find(|&i| {
-        let (l, t) = tile_at(i);
-        let rc = r(l, t, l + 104, t + 76);
+        let (l, t, rr, b) = tile_rect(i);
+        let rc = r(l, t, rr, b);
         x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
     })
 }
@@ -822,12 +1559,12 @@ unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
     for (id, p) in pos.iter_mut().enumerate() {
         let to = match grab {
             Some((t, (dx, dy), (x, y))) if t as usize == id => {
-                let (l, tp) = tile_at(t);
+                let (l, tp, _, _) = tile_rect(t);
                 let s = sc(100) as f32 / 100.0;
                 (l as f32 + (x - dx) as f32 / s, tp as f32 + (y - dy) as f32 / s)
             }
             _ => {
-                let (l, tp) = slot(o.iter().position(|&x| x as usize == id).unwrap_or(0));
+                let (l, tp, _, _) = slot_rect(o.iter().position(|&x| x as usize == id).unwrap_or(0));
                 (l as f32, tp as f32)
             }
         };
@@ -845,13 +1582,14 @@ unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
     TILE_POS.set(pos);
     pos.map(|(x, y)| (x.round() as i32, y.round() as i32))
 }
-const SL_TOP: i32 = 16 + 84 * 3 + 4; // the sliders' first row, under the tiles
-const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
+const SL_TOP: i32 = 306; // top of the Telegram-style sliders card (12px under Group 2 card at y=294)
+const SL_ROW: i32 = 58; // each slider block: header row + slim capsule bar
+const MEDIA_H: i32 = 66; // player card height
 
-/// The player card: under the sliders, above the footer.
+/// The player card: under the sliders card.
 fn media_card(w: i32) -> RECT {
-    let t = SL_TOP + 44 * sliders() + 12;
-    r(16, t, w - 16, t + MEDIA_H - 8)
+    let t = SL_TOP + 20 + SL_ROW * sliders();
+    r(16, t, w - 16, t + MEDIA_H)
 }
 
 fn sliders() -> i32 {
@@ -899,28 +1637,42 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
     let (w, h) = size(k);
     match k {
         Kind::Quick => {
-            // a 3x3 grid of tiles; Wi-Fi, Bluetooth and the hotspot have a round "more" button in the corner (found first: act_at searches backwards)
             let mut v = vec![];
             for i in 0..TILES {
-                let (tl, tt) = tile_at(i);
-                v.push((r(tl, tt, tl + 104, tt + 76), Act::Tile(i)));
-                if let Some(a) = more(i) {
-                    v.push((r(tl + 66, tt + 8, tl + 96, tt + 38), a));
+                let (tl, tt, tr, tb) = tile_rect(i);
+                v.push((r(tl, tt, tr, tb), Act::Tile(i)));
+                if let (Some(a), Some(mr)) = (more(i), more_rect(i)) {
+                    v.push((mr, a));
                 }
             }
             let mc = media_card(w);
             for j in 0..3u8 {
-                let x = mc.right - sc(16 + 40 * (3 - j as i32));
-                v.push((RECT { left: x, top: mc.top + sc(10), right: x + sc(36), bottom: mc.bottom - sc(10) }, Act::Media(j)));
+                let x = mc.right - sc(12 + 34 * (3 - j as i32));
+                v.push((RECT { left: x, top: mc.top + sc(18), right: x + sc(30), bottom: mc.top + sc(48) }, Act::Media(j)));
             }
-            let mut y = SL_TOP;
+            let mut y = SL_TOP + 4;
             if BRIGHT.load(Relaxed) >= 0 {
-                v.push((r(64, y, w - 24, y + 40), Act::BrightSlide));
-                y += 44;
+                v.push((r(64, y + 24, w - 26, y + 54), Act::BrightSlide));
+                y += SL_ROW;
             }
-            v.push((r(24, y, 60, y + 40), Act::Mute));
-            v.push((r(64, y, w - 24, y + 40), Act::VolSlide));
-            v.push((r(w - 54, h - 50, w - 14, h - 10), Act::Settings("ms-settings:")));
+            v.push((r(26, y + 24, 56, y + 54), Act::Mute));
+            v.push((r(64, y + 24, w - 72, y + 54), Act::VolSlide));
+            v.push((r(w - 64, y + 25, w - 24, y + 53), Act::AudioMore));
+            v.push((r(w - 48, 14, w - 16, 46), Act::Settings("ms-settings:")));
+            v
+        }
+        Kind::Audio => {
+            let mut v = vec![(r(16, 14, 48, 46), Act::AudioBack)];
+            let rows = AUDIO_OUTS.with_borrow(|l| l.len().clamp(1, 6));
+            for i in 0..rows {
+                let top = 58 + 52 * i as i32;
+                v.push((r(20, top + 3, w - 20, top + 49), Act::AudioPick(i)));
+            }
+            let y_sl = 58 + rows.max(1) as i32 * 52 + 12;
+            v.push((r(26, y_sl + 13, 56, y_sl + 43), Act::Mute));
+            v.push((r(64, y_sl + 13, w - 26, y_sl + 43), Act::VolSlide));
+            let y_link = y_sl + 56 + 10;
+            v.push((r(16, y_link, w - 16, y_link + 36), Act::Settings("ms-settings:sound")));
             v
         }
         Kind::Cal => {
@@ -951,14 +1703,58 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             menu_rows().0.into_iter().enumerate().map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect()
         }
         Kind::Start => {
-            let f = filtered();
-            let s = SCROLL.get();
-            let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
-            if crate::opt(crate::Opt::NoStore) == 0 {
-                v.push((r(20, 66, w - 20, 118), Act::Store));
+            let mut v = vec![];
+            if start_view_is_grid() {
+                let pinned = start_pinned_list();
+                let s = SCROLL.get();
+                for slot_i in 0..START_PAGE {
+                    if s + slot_i >= pinned.len() {
+                        break;
+                    }
+                    let (left, top, right, bottom) = start_slot_rect(slot_i);
+                    v.push((r(left, top, right, bottom), Act::App(s + slot_i)));
+                    v.push((r(left + 64, top + 4, left + 82, top + 22), Act::StartUnpin(s + slot_i)));
+                }
+                let recs = start_recommended_list();
+                for idx in 0..recs.len().min(4) {
+                    let col = (idx % 2) as i32;
+                    let row = (idx / 2) as i32;
+                    let left = 27 + col * 280;
+                    let top = 426 + row * 70;
+                    v.push((r(left, top, left + 266, top + 58), Act::StartRec(idx)));
+                }
+                v.push((r(w - 196, 71, w - 124, 97), Act::StartAddFile));
+                v.push((r(w - 118, 71, w - 24, 97), Act::StartAllToggle));
+                if crate::opt(crate::Opt::NoStore) == 0 {
+                    v.push((r(w - 118, 393, w - 24, 419), Act::Store));
+                }
+            } else {
+                let f = filtered();
+                let s = SCROLL.get();
+                let apps = APPS.lock().unwrap();
+                for i in 0..ROWS {
+                    if s + i >= f.len() {
+                        break;
+                    }
+                    let top = 104 + 42 * i as i32;
+                    v.push((r(20, top, w - 20, top + 40), Act::App(s + i)));
+                    let is_group = apps.get(f[s + i]).is_some_and(|a| wstr(&a.1).starts_with(GROUP));
+                    if !is_group {
+                        v.push((r(w - 102, top + 7, w - 28, top + 33), Act::StartPinToggle(s + i)));
+                    }
+                }
+                drop(apps);
+                if QUERY.with_borrow(|q| q.is_empty()) {
+                    v.push((r(w - 104, 69, w - 24, 95), Act::StartAllToggle));
+                } else if crate::opt(crate::Opt::NoStore) == 0 {
+                    v.push((r(w - 118, 69, w - 24, 95), Act::Store));
+                }
             }
-            v.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
-            v.push((r(w - 58, 24, w - 26, 52), Act::Keyboard)); // inside the search field, at its right end
+            v.extend((0..4u8).map(|i| {
+                let left = w - 24 - 4 * 40 + 40 * i as i32;
+                (r(left, h - 47, left + 36, h - 11), Act::Power(i))
+            }));
+            v.push((r(w - 60, 22, w - 28, 54), Act::Keyboard));
             v
         }
     }
@@ -1080,14 +1876,15 @@ pub fn context_menu(x: i32) {
         MItem::new(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器")).hint("Ctrl+Shift+Esc").sep(),
         MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理")),
         MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件")),
+        MItem::new(t!("Автоматически скрывать панель", "Auto-hide taskbar", ja: "タスクバーを自動的に隠す", pt: "Ocultar barra automaticamente", zh: "自动隐藏任务栏")).on(i18n::style::autohide()),
         MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")),
         MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "关闭任务栏")).danger().sep(),
     ];
     if pu {
-        items.insert(6, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）")).danger());
+        items.insert(7, MItem::new(t!("Удалить мусор Windows (необратимо)", "Remove Windows junk (irreversible)", ja: "Windows の不要なものを削除 (元に戻せません)", pt: "Remover lixo do Windows (irreversível)", zh: "删除 Windows 垃圾文件（不可恢复）")).danger());
     }
     menu(x, None, items, move |i| unsafe {
-        let i = if pu && i == 6 { 99 } else { i };
+        let i = if pu && i == 7 { 99 } else if pu && i > 7 { i - 1 } else { i };
         match i {
             0 => open(&wide("ms-settings:")),
             1 => open(&wide("ms-settings:personalization")),
@@ -1097,7 +1894,11 @@ pub fn context_menu(x: i32) {
             99 => crate::open_purge(),
             // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
             4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
-            5 => crate::bar_settings(),
+            5 => {
+                i18n::style::set_autohide(!i18n::style::autohide());
+                crate::relook(true);
+            }
+            6 => crate::bar_settings(),
             _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
         }
     });
@@ -1107,12 +1908,28 @@ pub fn context_menu(x: i32) {
 pub fn close() {
     let h = FH.replace(null_mut());
     FLY.set(None);
+    START_GRAB.set(None);
+    IN_DIALOG.set(false);
     if h.is_null() {
         return;
     }
     unsafe {
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
+        if fly_glass() {
+            FLY_DIB.with_borrow_mut(|fd| {
+                GHOST_DIB.with_borrow_mut(|gd| {
+                    if !fd.dc.is_null() && fd.w > 0 && fd.h > 0 {
+                        std::mem::swap(&mut *fd, &mut *gd);
+                        GHOST_GLASS.set(true);
+                    } else {
+                        GHOST_GLASS.set(false);
+                    }
+                });
+            });
+        } else {
+            GHOST_GLASS.set(false);
+        }
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
         KillTimer(h, 2);
@@ -1127,6 +1944,7 @@ pub fn close_now() {
 }
 
 unsafe fn kill_ghost() {
+    GHOST_GLASS.set(false);
     let (g, _, _) = GHOST.replace((null_mut(), 0, (0, 0)));
     if !g.is_null() {
         DestroyWindow(g);
@@ -1140,17 +1958,47 @@ unsafe fn anim_step(hw: HWND) {
     if hw == g {
         let t = (now.saturating_sub(gt0) as f32 / 150.0).min(1.0);
         let q = t * t;
-        SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
-        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(10) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let gy = gpos.1 + (q * sc(10) as f32) as i32;
+        if GHOST_GLASS.get() {
+            let a = ((1.0 - q) * 255.0).round().clamp(0.0, 255.0) as u8;
+            GHOST_DIB.with_borrow(|gd| commit_fly_dib(hw, Some(POINT { x: gpos.0, y: gy }), gd, a));
+        } else {
+            SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
+            SetWindowPos(hw, null_mut(), gpos.0, gy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if t >= 1.0 {
             kill_ghost();
         }
     } else if hw == FH.get() {
         let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
         let p = 1.0 - (1.0 - t).powi(3);
-        SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
-        SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let dy = if t >= 1.0 { 0 } else { ((1.0 - p) * sc(14) as f32) as i32 };
+        if fly_glass() {
+            let a = if t >= 1.0 { 255 } else { (p * 255.0).round().clamp(1.0, 255.0) as u8 };
+            FLY_ALPHA.set(a);
+            let ready = FLY.get().is_some_and(|k| {
+                let (ew, eh) = win_dims(k);
+                let ok = FLY_DIB.with_borrow(|fd| !fd.dc.is_null() && fd.w == ew && fd.h == eh);
+                if !ok {
+                    paint_hwnd_dib(hw, k);
+                }
+                FLY_DIB.with_borrow(|fd| {
+                    if !fd.dc.is_null() && fd.w == ew && fd.h == eh {
+                        commit_fly_dib(hw, Some(POINT { x, y: y + dy }), fd, a);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            });
+            if !ready {
+                InvalidateRect(hw, null(), 0);
+            }
+        } else {
+            SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
+            SetWindowPos(hw, null_mut(), x, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if t >= 1.0 {
             KillTimer(hw, 3);
         }
@@ -1176,10 +2024,21 @@ pub(crate) fn typed() -> Option<String> {
 
 /// Puts the just opened Start panel over the bar's search pill, its left edge at screen `x` (#228).
 pub(crate) fn move_over_pill(x: i32) {
-    let x = x.min(unsafe { GetSystemMetrics(SM_CXSCREEN) } - sc(size(Kind::Start).0) - sc(8)).max(sc(8));
-    let y = FIN.get().1;
-    FIN.set((x, y));
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    let (bw, bh) = (sc(size(Kind::Start).0), sc(size(Kind::Start).1));
+    let pad = fly_pad();
+    let bx = x.min(unsafe { GetSystemMetrics(SM_CXSCREEN) } - bw - sc(8)).max(sc(8));
+    let wx = bx - pad;
+    let wy = FIN.get().1;
+    FIN.set((wx, wy));
+    unsafe {
+        if fly_glass() {
+            capture_fly_backdrop(wx, wy, bw + 2 * pad, bh + 2 * pad);
+            SetWindowPos(FH.get(), null_mut(), wx, wy + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(FH.get(), null(), 0);
+        } else {
+            SetWindowPos(FH.get(), null_mut(), wx, wy + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 }
 
 unsafe fn repaint_bar() {
@@ -1192,10 +2051,20 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
         return;
     }
     let (w, h) = (sc(size(k).0), sc(size(k).1));
-    let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
-    let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
-    FIN.set((x, y));
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    let pad = fly_pad();
+    let bx = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
+    let by = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+    let (wx, wy) = (bx - pad, by - pad);
+    FIN.set((wx, wy));
+    unsafe {
+        if fly_glass() {
+            capture_fly_backdrop(wx, wy, w + 2 * pad, h + 2 * pad);
+            SetWindowPos(FH.get(), null_mut(), wx, wy + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(FH.get(), null(), 0);
+        } else {
+            SetWindowPos(FH.get(), null_mut(), wx, wy + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 }
 
 pub fn toggle(k: Kind) {
@@ -1213,6 +2082,10 @@ pub fn toggle(k: Kind) {
         CTX.set(None);
         QUERY.set(String::new());
         SELALL.set(false);
+        START_ALL.set(false);
+        SEL_ACTIVE.set(false);
+        START_GRAB.set(None);
+        IN_DIALOG.set(false);
         SCROLL.set(0);
         SEL.set(0);
         PASS.set(None);
@@ -1230,7 +2103,11 @@ pub fn toggle(k: Kind) {
             Kind::Quick => {
                 read_brightness();
                 read_nets();
+                AUDIO_OUTS.set(list_audio_outputs());
                 crate::quick::refresh();
+            }
+            Kind::Audio => {
+                AUDIO_OUTS.set(list_audio_outputs());
             }
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
@@ -1241,17 +2118,41 @@ pub fn toggle(k: Kind) {
         }
         let (w, h) = (sc(size(k).0), sc(size(k).1));
         let sw = GetSystemMetrics(SM_CXSCREEN);
-        let x = if vert() { side_x(w) } else { match k {
-            Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
-            Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
-            _ => sw - w - sc(8),
-        } };
+        let x = if vert() {
+            side_x(w)
+        } else if dock() {
+            let (bx, bw) = bar_x_w();
+            let raw = match k {
+                Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { bx } else { bx + (bw - w) / 2 },
+                Kind::Menu => MENU_X.get(),
+                _ => bx + bw - w,
+            };
+            raw.min(sw - w - sc(8)).max(sc(8))
+        } else {
+            match k {
+                Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
+                Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
+                _ => sw - w - sc(8),
+            }
+        };
         let class = wide("topbar_fly");
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-        SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        let pad = fly_pad();
+        let (win_x, win_y, win_w, win_h) = (x - pad, fy - pad, w + 2 * pad, h + 2 * pad);
+        FIN.set((win_x, win_y));
+        T0.set(now_ms());
+        let glass_mode = fly_glass();
+        if glass_mode {
+            capture_fly_backdrop(win_x, win_y, win_w, win_h);
+            FLY_ALPHA.set(if PREVIEW.load(Relaxed) { 255 } else { 16 });
+        }
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, win_x, win_y + sc(14), win_w, win_h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        if !glass_mode {
+            SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+            SetWindowRgn(hw, CreateRoundRectRgn(0, 0, win_w + 1, win_h + 1, rr(16), rr(16)), 1);
+        }
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);
@@ -1259,13 +2160,19 @@ pub fn toggle(k: Kind) {
                 ChangeWindowMessageFilterEx(hw, m, MSGFLT_ALLOW, null_mut());
             }
         }
-        FIN.set((x, fy));
-        T0.set(now_ms());
-        SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
         FH.set(hw);
         FLY.set(Some(k));
+        if glass_mode {
+            paint_hwnd_dib(hw, k);
+            FLY_DIB.with_borrow(|fd| {
+                commit_fly_dib(hw, Some(POINT { x: win_x, y: win_y + sc(14) }), fd, FLY_ALPHA.get().max(1));
+            });
+        }
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
+        if k == Kind::Start {
+            place_ime(hw);
+        }
         SetTimer(hw, 1, 1000, None);
         SetTimer(hw, 3, 15, None);
     }
@@ -1295,9 +2202,9 @@ unsafe fn wifi_radio_wlan(on: bool) {
     });
 }
 
-/// Starts the i-th app of the filtered Start list and counts the launch (search ranks by it). false = no such row.
-unsafe fn launch(i: usize) -> bool {
-    let Some(app) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).cloned()) else { return false };
+/// Starts app index `ai` from `APPS` and counts the launch.
+unsafe fn launch_app_idx(ai: usize) -> bool {
+    let Some(app) = APPS.lock().unwrap().get(ai).cloned() else { return false };
     if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
         let mut open = OPEN_GROUP.lock().unwrap();
         *open = if *open == g { String::new() } else { g.to_string() };
@@ -1311,9 +2218,15 @@ unsafe fn launch(i: usize) -> bool {
     true
 }
 
-/// Right-click menu of a Start app: open, open as administrator, show the shortcut's folder.
-unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
-    let Some(lnk) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).map(|a| a.1.clone())) else { return };
+/// Starts the i-th visible Start item (either pinned grid or filtered list). false = no such row/tile.
+unsafe fn launch(i: usize) -> bool {
+    let Some(&ai) = active_start_list().get(i) else { return false };
+    launch_app_idx(ai)
+}
+
+/// Right-click menu of app index `ai` in `APPS`: open, run as administrator, open location, pin/unpin.
+unsafe fn app_menu_for_idx(hw: HWND, ai: usize, x: i32, y: i32) {
+    let Some(lnk) = APPS.lock().unwrap().get(ai).map(|a| a.1.clone()) else { return };
     let m = CreatePopupMenu();
     let path = wstr(&lnk);
     if path.starts_with(GROUP) {
@@ -1321,7 +2234,9 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
         return;
     }
     let file = !path.starts_with("shell:"); // Store apps have no file to run elevated or to show in a folder
-    let pin_label = if start_pinned(&path) { t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除") } else { t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单") };
+    let is_pin = start_pinned(&path);
+    let can_front = is_pin && PINNED.lock().unwrap().first().is_some_and(|p| !p.eq_ignore_ascii_case(&path));
+    let pin_label = if is_pin { t!("Убрать из закреплённых", "Remove from Pinned", ja: "ピン留めを外す", pt: "Remover dos fixados", zh: "从已固定移除") } else { t!("Закрепить в Пуске", "Pin to Start", ja: "スタートにピン留め", pt: "Fixar no Iniciar", zh: "固定到开始菜单") };
     let menu = [
         (1, t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开")),
         (2, t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行")),
@@ -1333,12 +2248,15 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
             AppendMenuW(m, MF_STRING, id, wide(label).as_ptr());
         }
     }
+    if can_front {
+        AppendMenuW(m, MF_STRING, 5, wide(t!("Переместить в начало", "Move to top", ja: "先頭に移動", pt: "Mover para o início", zh: "移到最前")).as_ptr());
+    }
     let mut pt = POINT { x, y };
     ClientToScreen(hw, &mut pt);
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
     DestroyMenu(m);
     match cmd {
-        1 => _ = launch(i),
+        1 => _ = launch_app_idx(ai),
         2 => {
             ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
@@ -1348,11 +2266,24 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
         }
         4 => {
             start_toggle(&path);
+            let max_s = start_pinned_list().len().saturating_sub(START_PAGE);
+            SCROLL.set(SCROLL.get().min(max_s));
             return; // stay open, the list just changed
+        }
+        5 => {
+            start_pin_to_front(&path);
+            SCROLL.set(0);
+            return;
         }
         _ => return,
     }
     close();
+}
+
+/// Right-click menu of the i-th visible Start item.
+unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
+    let Some(&ai) = active_start_list().get(i) else { return };
+    app_menu_for_idx(hw, ai, x, y);
 }
 
 unsafe fn run_act(a: Act, rect: RECT, x: i32) {
@@ -1363,6 +2294,15 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             slide(a, x, rect);
         }
         Act::WifiMore => toggle(Kind::Wifi),
+        Act::AudioMore => toggle(Kind::Audio),
+        Act::AudioBack => toggle(Kind::Quick),
+        Act::AudioPick(i) => {
+            let id = AUDIO_OUTS.with_borrow(|l| l.get(i).map(|d| d.id.clone()));
+            if let Some(id) = id {
+                set_default_audio_output(&id);
+                AUDIO_OUTS.set(list_audio_outputs());
+            }
+        }
         Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
         Act::Tile(i) => match i {
             0 => wifi_radio(WIFI.get() < 0),
@@ -1501,6 +2441,82 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 close();
             }
         }
+        Act::StartAllToggle => {
+            START_ALL.set(!START_ALL.get());
+            SCROLL.set(0);
+            SEL.set(0);
+        }
+        Act::StartRec(i) => {
+            if let Some(&ai) = start_recommended_list().get(i) {
+                if launch_app_idx(ai) {
+                    close();
+                }
+            }
+        }
+        Act::StartUnpin(i) => {
+            let list = start_pinned_list();
+            let removed = list
+                .get(i)
+                .and_then(|&ai| APPS.lock().unwrap().get(ai).map(|a| wstr(&a.1)))
+                .is_some_and(|p| {
+                    if start_pinned(&p) {
+                        start_toggle(&p);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if !removed {
+                start_pin_remove_at(i);
+            }
+            let max_s = start_pinned_list().len().saturating_sub(START_PAGE);
+            SCROLL.set(SCROLL.get().min(max_s));
+        }
+        Act::StartPinToggle(i) => {
+            let list = active_start_list();
+            if let Some(&ai) = list.get(i) {
+                let path = APPS.lock().unwrap().get(ai).map(|a| wstr(&a.1));
+                if let Some(p) = path.filter(|s| !s.starts_with(GROUP)) {
+                    let was = start_pinned(&p);
+                    start_toggle(&p);
+                    if !was {
+                        JUST.set((p, now_ms()));
+                    }
+                }
+            }
+        }
+        Act::StartAddFile => {
+            use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+            let hw = FH.get();
+            IN_DIALOG.set(true);
+            SetWindowPos(hw, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let filter: Vec<u16> = "应用与快捷方式 (*.exe;*.lnk)\0*.exe;*.lnk\0所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
+            let mut file_buf = [0u16; 1024];
+            let mut ofn: OPENFILENAMEW = zeroed();
+            ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = hw;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NODEREFERENCELINKS;
+            let picked = GetOpenFileNameW(&mut ofn) != 0;
+            IN_DIALOG.set(false);
+            if IsWindow(hw) != 0 {
+                SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                force_fg(hw);
+            }
+            if picked {
+                let path = wstr(&file_buf);
+                if !path.is_empty() {
+                    if start_pin(&path) {
+                        let stem = std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                        note(&format!("{}: {}", t!("已固定", "Pinned", ja: "ピン留め済み", pt: "Fixado", zh: "已固定"), stem));
+                    } else {
+                        note(t!("已经在列表中", "Already pinned", ja: "すでに固定されています", pt: "Já fixado", zh: "已经在已固定列表中"));
+                    }
+                }
+            }
+        }
         Act::Power(p) => {
             if p >= 2 && CONFIRM.get() != p as i32 {
                 CONFIRM.set(p as i32); // first click only arms it
@@ -1530,15 +2546,81 @@ pub use winrust_common::power::sleep_now;
 
 // ---------- painting ----------
 
-/// A slider: a thick rounded track filled in the accent up to `frac`, and a white knob with a soft shadow.
-unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
-    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(3));
-    fill(dc, RECT { left: l, top: m - th, right: rr, bottom: m + th }, mix(card(), pal().text, 0.12), 2 * th);
-    let x = l + ((rr - l) as f32 * frac.clamp(0.0, 1.0)) as i32;
-    fill(dc, RECT { left: l, top: m - th, right: x.max(l + 2 * th), bottom: m + th }, pal().accent, 2 * th);
-    let kr = sc(10);
-    fill(dc, RECT { left: x - kr - 1, top: m - kr, right: x + kr + 1, bottom: m + kr + sc(2) }, mix(card(), 0, 0.22), 2 * kr + 2);
-    fill(dc, RECT { left: x - kr, top: m - kr, right: x + kr, bottom: m + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, 2 * kr);
+/// A slim Telegram-style 14px capsule slider with crisp 18px circular thumb and zero halo at 0%.
+unsafe fn track_capsule(dc: HDC, rc: RECT, frac: f32, muted: bool) {
+    let f = frac.clamp(0.0, 1.0);
+    let h = sc(14);
+    let top = (rc.top + rc.bottom - h) / 2;
+    let bar = RECT { left: rc.left, top, right: rc.right, bottom: top + h };
+    let bar_w = (bar.right - bar.left).max(h);
+    let glass_mode = fly_glass();
+    let dark = fly_dark();
+    if glass_mode {
+        fill_a(dc, bar, if dark { rgb(255, 255, 255) } else { rgb(24, 38, 58) }, if dark { 32 } else { 22 }, h);
+    } else {
+        fill(dc, bar, mix(card(), pal().text, 0.12), h);
+    }
+    let fill_w = if muted || f <= 0.005 {
+        0
+    } else {
+        (h as f32 + (bar_w - h) as f32 * f).round() as i32
+    };
+    if fill_w > 0 {
+        let filled = RECT { left: bar.left, top: bar.top, right: (bar.left + fill_w).min(bar.right), bottom: bar.bottom };
+        let fill_col = fly_accent();
+        if glass_mode {
+            fill_a(dc, filled, fill_col, 240, h);
+        } else {
+            fill(dc, filled, fill_col, h);
+        }
+    }
+    let ks = sc(18);
+    let kr = ks / 2;
+    let kx = if fill_w > 0 {
+        (bar.left + fill_w - h / 2).clamp(bar.left + kr, bar.right - kr)
+    } else {
+        bar.left + kr
+    };
+    let ky = (bar.top + bar.bottom) / 2;
+    if glass_mode {
+        fill_a(dc, RECT { left: kx - kr - 1, top: ky - kr, right: kx + kr + 1, bottom: ky + kr + sc(2) }, rgb(0, 0, 0), if dark { 78 } else { 42 }, ks + 2);
+        fill_a(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, rgb(255, 255, 255), 255, ks);
+    } else {
+        fill(dc, RECT { left: kx - kr - 1, top: ky - kr, right: kx + kr + 1, bottom: ky + kr + sc(2) }, mix(card(), 0, 0.22), ks + 2);
+        fill(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, ks);
+    }
+}
+
+/// Layered adaptive Telegram/Apple glass card surface, falling back to `surface()` on non-glass themes.
+unsafe fn card_surface(dc: HDC, rc: RECT, base: u32, rad: i32, active: bool) {
+    if fly_dark() {
+        let border_col = if active { mix(rgb(255, 255, 255), fly_accent(), 0.45) } else { rgb(255, 255, 255) };
+        fill_a(dc, rc, border_col, if active { 74 } else { 28 }, rad);
+        let fill_col = if active { mix(rgb(36, 52, 70), fly_accent(), 0.34) } else { rgb(255, 255, 255) };
+        fill_a(dc, inset(rc, 1), fill_col, if active { 145 } else { 18 }, (rad - 2).max(2));
+    } else if fly_glass() {
+        let border_col = if active { mix(rgb(255, 255, 255), fly_accent(), 0.35) } else { rgb(255, 255, 255) };
+        fill_a(dc, rc, border_col, if active { 210 } else { 155 }, rad);
+        let fill_col = if active { mix(rgb(255, 255, 255), fly_accent(), 0.16) } else { rgb(255, 255, 255) };
+        fill_a(dc, inset(rc, 1), fill_col, if active { 195 } else { 128 }, (rad - 2).max(2));
+    } else {
+        surface(dc, rc, base, rad);
+    }
+}
+
+/// 36px high-DPI icon cached for Win11 Start pinned tiles, falling back to standard app icon.
+unsafe fn start_tile_icon(lnk: &[u16]) -> HICON {
+    START_TILE_ICONS.with_borrow_mut(|m| {
+        *m.entry(lnk.to_vec()).or_insert_with(|| {
+            let ic = item_icon(&resolve_cmd(&wstr(lnk)), sc(36));
+            if !ic.is_null() {
+                ic
+            } else {
+                let t = lnk_target(lnk);
+                lnk_icon(lnk, &t)
+            }
+        })
+    })
 }
 
 /// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
@@ -1555,166 +2637,431 @@ fn inset(rc: RECT, d: i32) -> RECT {
     RECT { left: rc.left + d, top: rc.top + d, right: rc.right - d, bottom: rc.bottom - d }
 }
 
+unsafe fn paint_hwnd_dib(hw: HWND, k: Kind) -> bool {
+    let dc = GetDC(hw);
+    let ok = paint_to_dib(dc, k);
+    ReleaseDC(hw, dc);
+    ok
+}
+
+unsafe fn paint_to_dib(wdc: HDC, k: Kind) -> bool {
+    let (win_w, win_h) = win_dims(k);
+    let pad = fly_pad();
+    let (w, h) = size(k);
+    let Some((dc, bits)) = FLY_DIB.with_borrow_mut(|fd| fd.ensure(wdc, win_w, win_h)) else {
+        return false;
+    };
+    paint_fly_glass_shell(bits, win_w, win_h, pad, sc(w), sc(h), sc(22) as f32);
+    let mut gp: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut gp) == 0 && !gp.is_null() {
+        GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(gp, PixelOffsetModeHalf);
+        GdipSetTextRenderingHint(gp, TextRenderingHintAntiAlias);
+        GdipSetInterpolationMode(gp, InterpolationModeHighQualityBicubic);
+        FRAME_GP.set((dc, gp));
+    }
+    let _pargb_guard = PargbGuard::enter();
+    let _frame_gp_guard = FrameGpGuard;
+    render_fly_contents(dc, k, true, pad);
+    true
+}
+
 unsafe fn paint(hw: HWND, k: Kind) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
-    let mut cr: RECT = zeroed();
-    GetClientRect(hw, &mut cr);
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp);
-    fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
-    fill(dc, inset(cr, 1), pal().bg, sc(16));
-    winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_txt, f_small, f_glyph, f_title, f_big) = (font(&face, 13, 400), font(&face, 12, 400), font(&gface, 16, 400), font(&face, 15, 600), font(&face, 34, 600));
-    let (f_semi, f_head, f_gs, f_label) = (font(&face, 13, 600), font(&face, 18, 700), font(&gface, 11, 400), font(&face, 12, 600));
-    let card = card();
-    let of = SelectObject(dc, f_txt);
+    let glass_mode = fly_glass();
+    if glass_mode {
+        if paint_to_dib(wdc, k) {
+            FLY_DIB.with_borrow(|fd| commit_fly_dib(hw, None, fd, FLY_ALPHA.get().max(1)));
+        }
+    } else {
+        let mut cr: RECT = zeroed();
+        GetClientRect(hw, &mut cr);
+        let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
+        let old = SelectObject(dc, bmp);
+        fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
+        fill(dc, inset(cr, 1), pal().bg, sc(16));
+        winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
+        render_fly_contents(dc, k, false, 0);
+        BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+    if BUSY.get() {
+        SetTimer(hw, 2, 16, None); // next animation frame
+    } else {
+        KillTimer(hw, 2);
+    }
+    EndPaint(hw, &ps);
+}
+
+unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
+    let _no_shadow = TextNoShadowGuard::enter();
     let (w, h) = size(k);
+    let rp = |l: i32, t: i32, rr: i32, b: i32| RECT { left: sc(l) + pad, top: sc(t) + pad, right: sc(rr) + pad, bottom: sc(b) + pad };
+
+    SetBkMode(dc, TRANSPARENT as i32);
+    let [f_txt, f_small, f_glyph, f_title, f_tile_app, f_semi, f_gs, f_label] = fly_fonts();
+    let card = card();
+    let ink_text = fly_text();
+    let ink_dim = fly_dim();
+    let ink_acc = fly_accent();
+    let dark = fly_dark();
+    let of = SelectObject(dc, f_txt);
     let over = OVER.get();
     let hot = |a: Act| over == Some(a);
     // hover highlight that fades; the key is the element's position (flyout keys start at 1_000_000)
-    let g = |a: Act, rc: RECT, from: u32, to: u32, rad: i32| glow(dc, rc.top * 4096 + rc.left + 1_000_000, hot(a), rc, from, to, rad);
+    let g = |a: Act, rc: RECT, from: u32, to: u32, rad: i32| {
+        let key = rc.top * 4096 + rc.left + 1_000_000;
+        if glass_mode {
+            glow_a(dc, key, hot(a), rc, rgb(255, 255, 255), rgb(255, 255, 255), 0, if dark { 42 } else { 96 }, rad);
+        } else {
+            glow(dc, key, hot(a), rc, from, to, rad);
+        }
+    };
     let (vol, muted) = VOL.get();
 
     match k {
         Kind::Quick => {
             let rs = rects(k);
+            // Compact header: title + optional battery pill + circular Settings button
+            SelectObject(dc, f_title);
+            text(dc, t!("Центр управления", "Control Center", ja: "コントロールセンター", pt: "Central de Controle", zh: "控制中心"), rp(20, 14, 210, 46), ink_text, DT_LEFT);
+            let (pct, ac) = BAT.get();
+            if pct >= 0 {
+                let pill = rp(w - 134, 16, w - 56, 44);
+                card_surface(dc, pill, card, sc(28), false);
+                SelectObject(dc, f_glyph);
+                text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, rp(w - 128, 16, w - 104, 44), if ac { GOOD } else if pct <= 15 { BAD } else { ink_text }, DT_CENTER);
+                SelectObject(dc, f_semi);
+                text(dc, &format!("{pct}%"), rp(w - 102, 16, w - 62, 44), ink_text, DT_LEFT);
+            }
+            let gear = rp(w - 48, 14, w - 16, 46);
+            card_surface(dc, gear, card, sc(32), false);
+            g(Act::Settings("ms-settings:"), inset(gear, 1), card, rgb(255, 255, 255), sc(30));
+            SelectObject(dc, f_glyph);
+            text(dc, "\u{E713}", gear, ink_text, DT_CENTER);
+
+            // Group 2 unified Bento container behind slots 2..=8
+            let grp2 = rp(16, 136, w - 16, 294);
+            card_surface(dc, grp2, card, sc(20), false);
+            let sep_g2 = rp(32, 214, w - 32, 215);
+            if glass_mode {
+                fill_a(dc, sep_g2, ink_text, 22, 0);
+            } else {
+                fill(dc, sep_g2, pal().line, 0);
+            }
+
             let q = WIFI.get();
             let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
             let wsub = match (q >= 0, ssid) {
                 (true, Some(s)) => s,
                 (true, None) => t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接").into(),
-                _ if NETS.with_borrow(|n| n.is_empty()) => t!("Выключен", "Off", ja: "オフ", pt: "Desligado", zh: "关").into(),
+                _ if NETS.with_borrow(|n| n.is_empty()) => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "已关闭").into(),
                 _ => t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接").into(),
             };
             let (bt, air, acc, eco) = (crate::quick::bluetooth(), crate::quick::airplane(), crate::quick::accessibility_on(), crate::quick::energy_saver());
             let onoff = |b: Option<bool>| match b {
-                Some(true) => t!("Вкл.", "On", ja: "オン", pt: "Ligado", zh: "开").to_string(),
-                Some(false) => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关").to_string(),
+                Some(true) => t!("Вкл.", "On", ja: "オン", pt: "Ligado", zh: "已开启").to_string(),
+                Some(false) => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "已关闭").to_string(),
                 None => t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无").to_string(),
             };
-            let (hot, night) = (crate::quick::hotspot(), crate::quick::night_light());
-            let states = [q >= 0, bt == Some(true), air == Some(true), acc, eco, false, hot == Some(true), night == Some(true), false];
+            let (hot_st, night) = (crate::quick::hotspot(), crate::quick::night_light());
+            let states = [q >= 0, bt == Some(true), air == Some(true), acc, eco, false, hot_st == Some(true), night == Some(true), false];
             let tiles = [
                 ("\u{E701}", "Wi‑Fi".to_string(), wsub),
                 ("\u{E702}", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙").to_string(), onoff(bt)),
                 ("\u{E709}", t!("Авиарежим", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式").to_string(), onoff(air)),
-                ("\u{E776}", t!("Спец. возможности", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能").to_string(), onoff(Some(acc))),
-                ("\u{E945}", t!("Экономия энергии", "Energy saver", ja: "省エネ", pt: "Economia de energia", zh: "节能模式").to_string(), onoff(Some(eco))),
-                ("\u{E7F0}", t!("Субтитры", "Live captions", ja: "ライブ キャプション", pt: "Legendas ao vivo", zh: "实时字幕").to_string(), String::new()),
-                ("\u{E704}", t!("Точка доступа", "Mobile hotspot", ja: "モバイル ホットスポット", pt: "Hotspot móvel", zh: "移动热点").to_string(), onoff(hot)),
+                ("\u{E776}", t!("Доступ", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能").to_string(), onoff(Some(acc))),
+                ("\u{E945}", t!("Энергия", "Energy saver", ja: "省エネ", pt: "Economia", zh: "节能模式").to_string(), onoff(Some(eco))),
+                ("\u{E7F0}", t!("Субтитры", "Live captions", ja: "ライブ キャプション", pt: "Legendas", zh: "实时字幕").to_string(), String::new()),
+                ("\u{E704}", t!("Точка доступа", "Mobile hotspot", ja: "ホットスポット", pt: "Hotspot", zh: "移动热点").to_string(), onoff(hot_st)),
                 ("\u{E708}", t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式").to_string(), onoff(night)),
-                ("\u{E7F4}", t!("Проецировать", "Project", ja: "表示", pt: "Projetar", zh: "投影").to_string(), String::new()),
+                ("\u{E7F4}", t!("Экран", "Project", ja: "表示", pt: "Projetar", zh: "投影").to_string(), String::new()),
             ];
             let drawn = tiles_drawn();
             let lifted = TILE_GRAB.get().filter(|&g| dragging(g)).map(|g| g.0 as usize);
-            // the dragged tile last, so it passes over the others
             let mut ids: Vec<usize> = (0..tiles.len()).filter(|&i| Some(i) != lifted).collect();
             ids.extend(lifted);
             for i in ids {
                 let (glyph, label, sub) = &tiles[i];
                 let (tl, tt) = drawn[i];
-                let full = r(tl, tt, tl + 104, tt + 76);
+                let p_slot = tile_place(i as u8);
+                let (sl_l, sl_t, sl_r, sl_b) = slot_rect(p_slot);
+                let (tw, th) = (sl_r - sl_l, sl_b - sl_t);
+                let full = rp(tl, tt, tl + tw, tt + th);
                 if lifted == Some(i) {
-                    // lifted off the grid: a soft shadow under it
-                    fill(dc, RECT { left: full.left - sc(2), top: full.top + sc(4), right: full.right + sc(2), bottom: full.bottom + sc(8) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(20));
+                    let sh = RECT { left: full.left - sc(2), top: full.top + sc(4), right: full.right + sc(2), bottom: full.bottom + sc(8) };
+                    if glass_mode {
+                        fill_a(dc, sh, rgb(0, 0, 0), 54, sc(18));
+                    } else {
+                        fill(dc, sh, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(18));
+                    }
                 }
                 let on = states[i];
-                let base = if on { mix(card, pal().accent, 0.12) } else { card };
-                surface(dc, full, base, sc(18));
-                g(Act::Tile(i as u8), inset(full, 1), base, mix(base, pal().text, 0.05), sc(16));
-                // the round icon badge: lit in the accent when on
-                let badge = r(tl + 12, tt + 12, tl + 44, tt + 44);
-                fill(dc, badge, if on { pal().accent } else { mix(card, pal().text, 0.08) }, sc(32));
-                let ink = if on { on_accent() } else { pal().text };
-                if i == 0 {
-                    // the same arcs as the bar: lit by the signal, a cross when not connected
-                    wifi_glyph(dc, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2 - sc(1), sc(15), if q >= 0 { arcs_lit(q) } else { 0 }, ink, mix(ink, if on { pal().accent } else { card }, 0.55), if q < 0 { 1 } else { 0 });
-                } else {
-                    SelectObject(dc, f_glyph);
-                    text(dc, glyph, badge, ink, DT_CENTER);
-                }
-                if let Some(m) = more(i as u8) {
-                    let mr = r(tl + 66, tt + 8, tl + 96, tt + 38);
-                    g(m, mr, base, mix(base, pal().text, 0.1), sc(30));
-                    SelectObject(dc, f_gs);
-                    text(dc, "\u{E76C}", mr, pal().dim, DT_CENTER);
-                }
-                SelectObject(dc, f_label);
-                text(dc, label.as_str(), r(tl + 12, tt + 46, tl + 102, tt + 62), pal().text, DT_LEFT);
-                if !sub.is_empty() {
+                let tint = tile_tint(i as u8);
+                let base = if on { mix(card, tint, 0.16) } else { card };
+                if p_slot < 2 {
+                    // Hero connectivity card (166x68): 38x38 vibrant circular badge + title/sub + circular > chevron
+                    card_surface(dc, full, base, sc(18), on);
+                    g(Act::Tile(i as u8), inset(full, 1), base, rgb(255, 255, 255), sc(17));
+                    let badge = RECT { left: full.left + sc(12), top: full.top + sc(15), right: full.left + sc(50), bottom: full.top + sc(53) };
+                    if glass_mode {
+                        fill_a(dc, badge, if on { tint } else { ink_text }, if on { 242 } else if dark { 32 } else { 20 }, sc(38));
+                    } else {
+                        fill(dc, badge, if on { tint } else { mix(card, pal().text, 0.08) }, sc(38));
+                    }
+                    let ink = if on { rgb(255, 255, 255) } else { ink_text };
+                    if i == 0 {
+                        wifi_glyph(dc, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2 - sc(1), sc(15), if q >= 0 { arcs_lit(q) } else { 0 }, ink, mix(ink, if on { tint } else { card }, 0.55), if q < 0 { 1 } else { 0 });
+                    } else {
+                        SelectObject(dc, f_glyph);
+                        text(dc, glyph, badge, ink, DT_CENTER);
+                    }
+                    let tr_r = if more(i as u8).is_some() { full.right - sc(38) } else { full.right - sc(10) };
+                    SelectObject(dc, f_label);
+                    text(dc, label.as_str(), RECT { left: badge.right + sc(10), top: full.top + sc(14), right: tr_r, bottom: full.top + sc(34) }, ink_text, DT_LEFT | DT_END_ELLIPSIS);
                     SelectObject(dc, f_small);
-                    text(dc, sub, r(tl + 12, tt + 61, tl + 100, tt + 75), pal().dim, DT_LEFT);
+                    text(dc, sub, RECT { left: badge.right + sc(10), top: full.top + sc(34), right: tr_r, bottom: full.top + sc(52) }, if on { ink_acc } else { ink_dim }, DT_LEFT | DT_END_ELLIPSIS);
+                    if let Some(m) = more(i as u8) {
+                        let mr = RECT { left: full.right - sc(34), top: full.top + sc(22), right: full.right - sc(10), bottom: full.top + sc(46) };
+                        if glass_mode {
+                            fill_a(dc, mr, ink_text, if dark { 24 } else { 14 }, sc(24));
+                        } else {
+                            fill(dc, mr, mix(card, pal().text, 0.07), sc(24));
+                        }
+                        g(m, mr, base, rgb(255, 255, 255), sc(24));
+                        SelectObject(dc, f_gs);
+                        text(dc, "\u{E76C}", mr, ink_dim, DT_CENTER);
+                    }
+                } else {
+                    // Compact Telegram circular icon button inside Group 2 card
+                    if lifted == Some(i) {
+                        card_surface(dc, full, base, sc(16), on);
+                    }
+                    g(Act::Tile(i as u8), inset(full, 2), card, rgb(255, 255, 255), sc(14));
+                    let cx = (full.left + full.right) / 2;
+                    let badge = RECT { left: cx - sc(19), top: full.top + sc(7), right: cx + sc(19), bottom: full.top + sc(45) };
+                    if glass_mode {
+                        fill_a(dc, badge, if on { tint } else { ink_text }, if on { 240 } else if dark { 28 } else { 16 }, sc(38));
+                    } else {
+                        fill(dc, badge, if on { tint } else { mix(card, pal().text, 0.08) }, sc(38));
+                    }
+                    let ink = if on { rgb(255, 255, 255) } else { ink_text };
+                    if i == 0 {
+                        wifi_glyph(dc, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2 - sc(1), sc(15), if q >= 0 { arcs_lit(q) } else { 0 }, ink, mix(ink, if on { tint } else { card }, 0.55), if q < 0 { 1 } else { 0 });
+                    } else {
+                        SelectObject(dc, f_glyph);
+                        text(dc, glyph, badge, ink, DT_CENTER);
+                    }
+                    if let Some(m) = more(i as u8) {
+                        let mr = RECT { left: cx + sc(9), top: full.top + sc(4), right: cx + sc(27), bottom: full.top + sc(22) };
+                        if glass_mode {
+                            fill_a(dc, mr, ink_text, if dark { 26 } else { 18 }, sc(18));
+                        }
+                        g(m, mr, card, rgb(255, 255, 255), sc(18));
+                        SelectObject(dc, f_gs);
+                        text(dc, "\u{E76C}", mr, ink_dim, DT_CENTER);
+                    }
+                    SelectObject(dc, if on { f_semi } else { f_tile_app });
+                    text(dc, label.as_str(), RECT { left: full.left + sc(4), top: full.top + sc(48), right: full.right - sc(4), bottom: full.top + sc(66) }, if on { ink_acc } else { ink_text }, DT_CENTER | DT_END_ELLIPSIS);
                 }
             }
-            // sliders sit together on one card
+            // Group 3: unified Telegram inset-grouped sliders card
             let n = sliders();
-            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n), card, sc(18));
-            let mut y = SL_TOP;
+            let s_card = rp(16, SL_TOP, w - 16, SL_TOP + 8 + SL_ROW * n);
+            card_surface(dc, s_card, card, sc(20), false);
+            if n > 1 {
+                let sep_sl = rp(32, SL_TOP + 4 + SL_ROW, w - 32, SL_TOP + 4 + SL_ROW + 1);
+                if glass_mode {
+                    fill_a(dc, sep_sl, ink_text, 22, 0);
+                } else {
+                    fill(dc, sep_sl, pal().line, 0);
+                }
+            }
+            let mut y = SL_TOP + 4;
             let b = BRIGHT.load(Relaxed);
             if b >= 0 {
+                SelectObject(dc, f_label);
+                text(dc, t!("Яркость", "Brightness", ja: "明るさ", pt: "Brilho", zh: "亮度"), rp(28, y + 6, w - 78, y + 24), ink_text, DT_LEFT);
+                SelectObject(dc, f_semi);
+                text(dc, &format!("{b}%"), rp(w - 76, y + 6, w - 26, y + 24), ink_dim, DT_RIGHT);
+                let b_ico = rp(26, y + 24, 56, y + 54);
+                if glass_mode {
+                    fill_a(dc, b_ico, ink_text, if dark { 22 } else { 14 }, sc(30));
+                }
                 SelectObject(dc, f_glyph);
-                text(dc, "\u{E706}", r(24, y, 60, y + 40), mix(pal().dim, pal().text, 0.5), DT_CENTER);
-                track(dc, rs.iter().find(|(_, a)| *a == Act::BrightSlide).unwrap().0, b as f32 / 100.0);
-                y += 44;
+                text(dc, "\u{E706}", b_ico, ink_dim, DT_CENTER);
+                let sr = shift(rs.iter().find(|(_, a)| *a == Act::BrightSlide).unwrap().0, pad);
+                track_capsule(dc, sr, b as f32 / 100.0, false);
+                y += SL_ROW;
             }
-            g(Act::Mute, r(24, y + 2, 60, y + 38), card, mix(card, pal().text, 0.08), sc(36));
+            SelectObject(dc, f_label);
+            text(dc, t!("Звук", "Sound", ja: "サウンド", pt: "Som", zh: "音量"), rp(28, y + 6, 108, y + 24), ink_text, DT_LEFT);
+            SelectObject(dc, f_small);
+            let out_name = AUDIO_OUTS.with_borrow(|l| l.iter().find(|d| d.default).map(|d| short_audio_name(&d.name))).unwrap_or_default();
+            let v_txt = if muted {
+                t!("Без звука", "Muted", ja: "ミュート", pt: "Mudo", zh: "静音").to_string()
+            } else if out_name.is_empty() {
+                format!("{}%", vol.max(0))
+            } else {
+                format!("{out_name} · {}%", vol.max(0))
+            };
+            text(dc, &v_txt, rp(108, y + 6, w - 26, y + 24), if muted { BAD } else { ink_dim }, DT_RIGHT | DT_END_ELLIPSIS);
+            let mute_rc = rp(26, y + 24, 56, y + 54);
+            if glass_mode {
+                fill_a(dc, mute_rc, if muted { BAD } else { ink_text }, if muted { 36 } else if dark { 22 } else { 14 }, sc(30));
+            }
+            g(Act::Mute, mute_rc, card, rgb(255, 255, 255), sc(30));
             SelectObject(dc, f_glyph);
-            text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 60, y + 40), if muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-            track(dc, rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 });
-            // the player: what plays now, previous / play-pause / next
-            let mc = media_card(w);
-            surface(dc, mc, card, sc(18));
+            text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, mute_rc, if muted { BAD } else { ink_text }, DT_CENTER);
+            let vr = shift(rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, pad);
+            track_capsule(dc, vr, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 }, muted);
+            let audio_btn = shift(rs.iter().find(|(_, a)| *a == Act::AudioMore).unwrap().0, pad);
+            if glass_mode {
+                fill_a(dc, audio_btn, ink_text, if dark { 26 } else { 16 }, sc(28));
+            } else {
+                fill(dc, audio_btn, mix(card, pal().text, 0.07), sc(28));
+            }
+            g(Act::AudioMore, audio_btn, card, rgb(255, 255, 255), sc(28));
+            SelectObject(dc, f_glyph);
+            text(dc, "\u{E7F6}", RECT { left: audio_btn.left + sc(3), right: audio_btn.right - sc(12), ..audio_btn }, ink_text, DT_CENTER);
+            SelectObject(dc, f_gs);
+            text(dc, "\u{E76C}", RECT { left: audio_btn.right - sc(16), right: audio_btn.right - sc(4), ..audio_btn }, ink_dim, DT_CENTER);
+
+            // Group 4: Telegram Media Player card
+            let mc = shift(media_card(w), pad);
             let m = crate::quick::MEDIA.lock().unwrap().clone();
-            let tr = RECT { left: mc.left + sc(14), top: mc.top + sc(9), right: mc.right - sc(16 + 40 * 3 + 4), bottom: mc.top + sc(29) };
+            let art_playing = m.as_ref().is_some_and(|x| x.playing);
+            card_surface(dc, mc, card, sc(20), art_playing);
+            let art = RECT { left: mc.left + sc(12), top: mc.top + sc(12), right: mc.left + sc(54), bottom: mc.bottom - sc(12) };
+            if glass_mode {
+                fill_a(dc, art, if art_playing { ink_acc } else { ink_text }, if art_playing { 64 } else if dark { 28 } else { 16 }, sc(14));
+            } else {
+                fill(dc, art, if art_playing { mix(card, pal().accent, 0.16) } else { mix(card, pal().text, 0.08) }, sc(14));
+            }
+            SelectObject(dc, f_glyph);
+            text(dc, "\u{E8D6}", art, if art_playing { ink_acc } else { ink_dim }, DT_CENTER);
+            let tr = RECT { left: art.right + sc(12), top: mc.top + sc(12), right: mc.right - sc(12 + 34 * 3 + 4), bottom: mc.top + sc(33) };
             SelectObject(dc, f_semi);
             match &m {
                 Some(m) => {
-                    text(dc, if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题") } else { m.title.as_str() }, tr, pal().text, DT_LEFT | DT_END_ELLIPSIS);
+                    text(dc, if m.title.is_empty() { t!("Без названия", "Untitled", ja: "タイトルなし", pt: "Sem título", zh: "无标题") } else { m.title.as_str() }, tr, ink_text, DT_LEFT | DT_END_ELLIPSIS);
                     SelectObject(dc, f_small);
-                    text(dc, &m.artist, RECT { top: tr.bottom, bottom: tr.bottom + sc(18), ..tr }, pal().dim, DT_LEFT | DT_END_ELLIPSIS);
+                    text(dc, &m.artist, RECT { top: tr.bottom, bottom: tr.bottom + sc(18), ..tr }, ink_dim, DT_LEFT | DT_END_ELLIPSIS);
                 }
-                None => text(dc, t!("Ничего не воспроизводится", "Nothing playing", ja: "再生中のメディアはありません", pt: "Nada em reprodução", zh: "没有正在播放的内容"), RECT { bottom: mc.bottom - sc(9), ..tr }, pal().dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE),
+                None => text(dc, t!("Ничего не воспроизводится", "Nothing playing", ja: "再生中のメディアはありません", pt: "Nada em reprodução", zh: "没有正在播放的内容"), RECT { bottom: mc.bottom - sc(12), ..tr }, ink_dim, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS),
             }
             SelectObject(dc, f_glyph);
             for (rc, a) in rs.iter().filter(|(_, a)| matches!(a, Act::Media(_))) {
                 let Act::Media(j) = *a else { continue };
-                if m.is_some() {
-                    g(*a, *rc, card, mix(card, pal().text, 0.08), sc(36));
+                let rcp = shift(*rc, pad);
+                if j == 1 {
+                    fill_a(dc, rcp, if art_playing { ink_acc } else { ink_text }, if art_playing { 48 } else if dark { 24 } else { 14 }, sc(30));
                 }
-                let glyph = match j { 0 => "\u{E892}", 2 => "\u{E893}", _ if m.as_ref().is_some_and(|m| m.playing) => "\u{E769}", _ => "\u{E768}" };
-                text(dc, glyph, *rc, if m.is_some() { pal().text } else { pal().dim }, DT_CENTER);
+                if m.is_some() {
+                    g(*a, rcp, card, rgb(255, 255, 255), sc(30));
+                }
+                let glyph = match j { 0 => "\u{E892}", 2 => "\u{E893}", _ if art_playing => "\u{E769}", _ => "\u{E768}" };
+                text(dc, glyph, rcp, if m.is_some() { ink_text } else { ink_dim }, DT_CENTER);
             }
-            // footer: the battery in a pill, the settings gear in a circle
-            let (pct, ac) = BAT.get();
-            if pct >= 0 {
-                let pill = r(16, h - 48, 102, h - 12);
-                surface(dc, pill, card, sc(36));
-                SelectObject(dc, f_glyph);
-                text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(26, h - 48, 50, h - 12), if ac { GOOD } else if pct <= 15 { BAD } else { pal().text }, DT_CENTER);
-                SelectObject(dc, f_semi);
-                text(dc, &format!("{pct}%"), r(54, h - 48, 98, h - 12), pal().text, DT_LEFT);
+        }
+        Kind::Audio => {
+            let rs = rects(k);
+            let back = shift(rs.iter().find(|(_, a)| *a == Act::AudioBack).unwrap().0, pad);
+            card_surface(dc, back, card, sc(32), false);
+            g(Act::AudioBack, inset(back, 1), card, rgb(255, 255, 255), sc(30));
+            SelectObject(dc, f_gs);
+            text(dc, "\u{E76B}", back, ink_text, DT_CENTER);
+            SelectObject(dc, f_title);
+            text(dc, t!("Устройства вывода", "Sound output", ja: "サウンド出力", pt: "Saída de som", zh: "选择声音输出设备"), rp(58, 14, w - 16, 46), ink_text, DT_LEFT);
+
+            let rows = AUDIO_OUTS.with_borrow(|l| l.len().clamp(1, 6) as i32);
+            card_surface(dc, rp(16, 58, w - 16, 58 + rows * 52), card, sc(20), false);
+            AUDIO_OUTS.with_borrow(|outs| {
+                if outs.is_empty() {
+                    SelectObject(dc, f_txt);
+                    text(dc, t!("Активных устройств вывода не найдено", "No active output devices", ja: "出力デバイスが見つかりません", pt: "Nenhum dispositivo de saída", zh: "未找到可用音频输出设备"), rp(24, 62, w - 24, 106), ink_dim, DT_LEFT);
+                } else {
+                    let picks: Vec<_> = rs.iter().filter(|(_, a)| matches!(a, Act::AudioPick(_))).copied().collect();
+                    let n_picks = picks.len();
+                    for (idx, &(rc, a)) in picks.iter().enumerate() {
+                        let Act::AudioPick(i) = a else { continue };
+                        let Some(dev) = outs.get(i) else { continue };
+                        let rcp = shift(rc, pad);
+                        if dev.default {
+                            fill_a(dc, rcp, ink_acc, if dark { 42 } else { 24 }, sc(14));
+                        }
+                        g(a, inset(rcp, 1), card, rgb(255, 255, 255), sc(13));
+                        if idx + 1 < n_picks {
+                            let sep = RECT { left: pad + sc(68), top: rcp.bottom + sc(3), right: pad + sc(w - 28), bottom: rcp.bottom + sc(4) };
+                            if glass_mode {
+                                fill_a(dc, sep, ink_text, 22, 0);
+                            } else {
+                                fill(dc, sep, pal().line, 0);
+                            }
+                        }
+                        let low = dev.name.to_lowercase();
+                        let glyph = if low.contains("headphone") || low.contains("ear") || low.contains("airpod") || low.contains("耳机") || low.contains("bluetooth") || low.contains("蓝牙") {
+                            "\u{E7F5}"
+                        } else {
+                            "\u{E7F6}"
+                        };
+                        let cy = (rcp.top + rcp.bottom) / 2;
+                        let badge = RECT { left: rcp.left + sc(10), top: cy - sc(17), right: rcp.left + sc(44), bottom: cy + sc(17) };
+                        if glass_mode {
+                            fill_a(dc, badge, if dev.default { ink_acc } else { ink_text }, if dev.default { 240 } else if dark { 28 } else { 18 }, sc(34));
+                        } else {
+                            fill(dc, badge, if dev.default { ink_acc } else { mix(card, pal().text, 0.08) }, sc(34));
+                        }
+                        SelectObject(dc, f_glyph);
+                        text(dc, glyph, badge, if dev.default { rgb(255, 255, 255) } else { ink_text }, DT_CENTER);
+                        SelectObject(dc, if dev.default { f_semi } else { f_txt });
+                        text(dc, &dev.name, RECT { left: badge.right + sc(12), top: rcp.top, right: rcp.right - sc(42), bottom: rcp.bottom }, if dev.default { ink_acc } else { ink_text }, DT_LEFT | DT_END_ELLIPSIS);
+                        if dev.default {
+                            let chk = RECT { left: rcp.right - sc(32), top: cy - sc(11), right: rcp.right - sc(10), bottom: cy + sc(11) };
+                            fill_a(dc, chk, ink_acc, 240, sc(22));
+                            SelectObject(dc, f_gs);
+                            text(dc, "\u{E73E}", chk, rgb(255, 255, 255), DT_CENTER);
+                        }
+                    }
+                }
+            });
+
+            let y_sl = 58 + rows * 52 + 12;
+            card_surface(dc, rp(16, y_sl, w - 16, y_sl + 56), card, sc(20), false);
+            let mute_rc = shift(rs.iter().find(|(_, a)| *a == Act::Mute).unwrap().0, pad);
+            if glass_mode {
+                fill_a(dc, mute_rc, if muted { BAD } else { ink_text }, if muted { 36 } else if dark { 22 } else { 14 }, sc(30));
             }
-            let gear = r(w - 54, h - 50, w - 14, h - 10);
-            surface(dc, gear, card, sc(40));
-            g(Act::Settings("ms-settings:"), inset(gear, 1), card, mix(card, pal().text, 0.08), sc(38));
+            g(Act::Mute, mute_rc, card, rgb(255, 255, 255), sc(30));
             SelectObject(dc, f_glyph);
-            text(dc, "\u{E713}", gear, pal().text, DT_CENTER);
+            text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, mute_rc, if muted { BAD } else { ink_text }, DT_CENTER);
+            let vr = shift(rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, pad);
+            track_capsule(dc, vr, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 }, muted);
+
+            if let Some(&(sr, sa)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings(_))) {
+                let srp = shift(sr, pad);
+                card_surface(dc, srp, card, sc(18), false);
+                g(sa, inset(srp, 1), pal().bg, rgb(255, 255, 255), sc(17));
+                SelectObject(dc, f_semi);
+                text(dc, t!("Дополнительные параметры звука", "More sound settings", ja: "サウンドの詳細設定", pt: "Mais configurações de som", zh: "更多声音设置"), RECT { left: srp.left + sc(14), ..srp }, ink_acc, DT_LEFT);
+                SelectObject(dc, f_gs);
+                text(dc, "\u{E76C}", RECT { left: srp.right - sc(32), ..srp }, ink_dim, DT_CENTER);
+            }
         }
         Kind::Cal => {
             let (y, m) = CAL.get();
             SelectObject(dc, f_title);
-            text(dc, &month_title(y, m), r(16, 10, w - 100, 42), pal().text, DT_LEFT);
+            text(dc, &month_title(y, m), rp(16, 10, w - 100, 42), ink_text, DT_LEFT);
             SelectObject(dc, f_glyph);
-            text(dc, "\u{E70E}", r(w - 84, 10, w - 52, 42), pal().text, DT_CENTER);
-            text(dc, "\u{E70D}", r(w - 48, 10, w - 16, 42), pal().text, DT_CENTER);
+            text(dc, "\u{E70E}", rp(w - 84, 10, w - 52, 42), ink_text, DT_CENTER);
+            text(dc, "\u{E70D}", rp(w - 48, 10, w - 16, 42), ink_text, DT_CENTER);
             SelectObject(dc, f_small);
             for (i, d) in weekday_initials().iter().enumerate() {
-                text(dc, d, r(18 + 42 * i as i32, 54, 60 + 42 * i as i32, 78), pal().dim, DT_CENTER);
+                text(dc, d, rp(18 + 42 * i as i32, 54, 60 + 42 * i as i32, 78), ink_dim, DT_CENTER);
             }
             let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
             let yy = if m < 3 { y - 1 } else { y };
@@ -1729,76 +3076,82 @@ unsafe fn paint(hw: HWND, k: Kind) {
             SelectObject(dc, f_txt);
             for d in 1..=dim {
                 let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
-                let cell = r(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row);
+                let cell = rp(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row);
                 let today = now.wYear as i32 == y && now.wMonth as i32 == m && now.wDay as i32 == d;
                 if today {
-                    fill(dc, cell, pal().accent, sc(18));
+                    fill(dc, cell, ink_acc, sc(18));
                 }
-                text(dc, &d.to_string(), cell, if today { pal().bg } else { pal().text }, DT_CENTER);
+                text(dc, &d.to_string(), cell, if today { on_accent() } else { ink_text }, DT_CENTER);
             }
             // notifications
-            fill(dc, r(16, CAL_H - 2, w - 16, CAL_H - 1), pal().line, 0);
+            let sep_rc = rp(16, CAL_H - 2, w - 16, CAL_H - 1);
+            if glass_mode {
+                fill_a(dc, sep_rc, ink_text, 28, 0);
+            } else {
+                fill(dc, sep_rc, pal().line, 0);
+            }
             SelectObject(dc, f_semi);
-            text(dc, t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知"), r(20, CAL_H + 6, w - 120, CAL_H + 34), pal().text, DT_LEFT);
+            text(dc, t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知"), rp(20, CAL_H + 6, w - 120, CAL_H + 34), ink_text, DT_LEFT);
             let list = crate::notif::LIST.lock().unwrap().clone();
             match list.as_deref() {
                 Some([_, ..]) => {
-                    let clear = r(w - 110, CAL_H + 6, w - 16, CAL_H + 34);
-                    g(Act::NoteClear, clear, pal().bg, pal().hover, sc(8));
+                    let clear = rp(w - 110, CAL_H + 6, w - 16, CAL_H + 34);
+                    g(Act::NoteClear, clear, pal().bg, rgb(255, 255, 255), sc(8));
                     SelectObject(dc, f_small);
-                    text(dc, t!("Очистить", "Clear all", ja: "すべて消去", pt: "Limpar tudo", zh: "全部清除"), clear, pal().dim, DT_CENTER);
+                    text(dc, t!("Очистить", "Clear all", ja: "すべて消去", pt: "Limpar tudo", zh: "全部清除"), clear, ink_dim, DT_CENTER);
                     for (i, n) in list.iter().flatten().take(crate::notif::ROWS).enumerate() {
                         let top = CAL_H + 40 + 56 * i as i32;
-                        g(Act::NoteOpen(n.id), r(14, top, w - 14, top + 50), card, mix(card, pal().text, 0.06), sc(10));
+                        let nrc = rp(14, top, w - 14, top + 50);
+                        card_surface(dc, nrc, card, sc(10), false);
+                        g(Act::NoteOpen(n.id), nrc, card, if glass_mode { rgb(255, 255, 255) } else { mix(card, pal().text, 0.06) }, sc(10));
                         SelectObject(dc, f_label);
-                        text(dc, &n.app, r(24, top + 6, w - 56, top + 24), pal().text, DT_LEFT);
+                        text(dc, &n.app, rp(24, top + 6, w - 56, top + 24), ink_text, DT_LEFT | DT_END_ELLIPSIS);
                         SelectObject(dc, f_small);
-                        text(dc, &n.text, r(24, top + 26, w - 56, top + 44), pal().dim, DT_LEFT);
-                        let x = note_x(w, i as i32);
-                        g(Act::Note(n.id), x, card, mix(card, pal().text, 0.12), sc(14));
+                        text(dc, &n.text, rp(24, top + 26, w - 56, top + 44), ink_dim, DT_LEFT | DT_END_ELLIPSIS);
+                        let x = shift(note_x(w, i as i32), pad);
+                        g(Act::Note(n.id), x, card, rgb(255, 255, 255), sc(14));
                         SelectObject(dc, f_gs);
-                        text(dc, "\u{E711}", x, pal().dim, DT_CENTER);
+                        text(dc, "\u{E711}", x, ink_dim, DT_CENTER);
                     }
                 }
                 other => {
                     SelectObject(dc, f_small);
                     let msg = if other.is_some() { t!("Новых уведомлений нет", "No new notifications", ja: "新しい通知はありません", pt: "Nenhuma notificação nova", zh: "没有新通知") } else { t!("Windows не отдаёт уведомления", "Windows does not share notifications", ja: "Windows が通知を共有していません", pt: "O Windows não compartilha as notificações", zh: "Windows 未提供通知") };
-                    text(dc, msg, r(16, CAL_H + 72, w - 16, CAL_H + 100), pal().dim, DT_CENTER);
+                    text(dc, msg, rp(16, CAL_H + 72, w - 16, CAL_H + 100), ink_dim, DT_CENTER);
                 }
             }
         }
         Kind::Wifi => {
             let on = NETS.with_borrow(|n| !n.is_empty()) || WIFI.get() >= 0;
             let state = net();
-            // header: the title, and a status line only when it says something the list does not
             let note = NOTE.with_borrow(|n| n.clone());
             let sub = if !note.is_empty() {
-                Some((note, pal().dim))
+                Some((note, ink_dim))
             } else if NO_ACCESS.load(Relaxed) {
-                Some((t!("Список сетей: включите геолокацию в Windows", "Turn on Windows location to see networks", ja: "一覧には Windows の位置情報が必要です", pt: "Ative a localização para ver as redes", zh: "请开启 Windows 定位以查看网络").into(), pal().dim))
+                Some((t!("Список сетей: включите геолокацию в Windows", "Turn on Windows location to see networks", ja: "一覧には Windows の位置情報が必要です", pt: "Ative a localização para ver as redes", zh: "请开启 Windows 定位以查看网络").into(), ink_dim))
             } else {
                 match state {
                     Link::Wifi(_) => None,
                     Link::NoInternet(_) => Some((t!("Подключено, но интернета нет", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet").to_string(), WARN)),
-                    Link::Cable => Some((t!("Интернет по кабелю", "Online over a cable", ja: "有線でオンライン", pt: "Online por cabo", zh: "有线联网").into(), pal().dim)),
-                    Link::Offline if on => Some((t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接").into(), pal().dim)),
-                    Link::Offline => Some((t!("Выключен", "Turned off", ja: "オフ", pt: "Desligado", zh: "已关闭").into(), pal().dim)),
+                    Link::Cable => Some((t!("Интернет по кабелю", "Online over a cable", ja: "有線でオンライン", pt: "Online por cabo", zh: "有线联网").into(), ink_dim)),
+                    Link::Offline if on => Some((t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接").into(), ink_dim)),
+                    Link::Offline => Some((t!("Выключен", "Turned off", ja: "オフ", pt: "Desligado", zh: "已关闭").into(), ink_dim)),
                 }
             };
             SelectObject(dc, f_title);
             match &sub {
                 Some((s, c)) => {
-                    text(dc, "Wi‑Fi", r(18, 13, w - 76, 33), pal().text, DT_LEFT);
+                    text(dc, "Wi‑Fi", rp(18, 13, w - 76, 33), ink_text, DT_LEFT);
                     SelectObject(dc, f_small);
-                    text(dc, s, r(18, 33, w - 76, 51), *c, DT_LEFT);
+                    text(dc, s, rp(18, 33, w - 76, 51), *c, DT_LEFT);
                 }
-                None => text(dc, "Wi‑Fi", r(18, 18, w - 76, 42), pal().text, DT_LEFT),
+                None => text(dc, "Wi‑Fi", rp(18, 18, w - 76, 42), ink_text, DT_LEFT),
             }
-            // switch: the track fades to the accent, a white knob glides across
-            let sw = r(w - 58, 18, w - 16, 42);
+            // switch: track fades to accent, white knob glides across
+            let sw = rp(w - 58, 18, w - 16, 42);
             let ts = ease(hv(1_500_000, on));
             let swh = sw.bottom - sw.top;
-            fill(dc, sw, mix(mix(card, pal().text, 0.18), pal().accent, ts), swh);
+            fill(dc, sw, mix(mix(card, ink_text, 0.18), ink_acc, ts), swh);
             let kr = swh / 2 - sc(2);
             let kx = sw.left + swh / 2 + ((sw.right - sw.left - swh) as f32 * ts) as i32;
             let ky = (sw.top + sw.bottom) / 2;
@@ -1808,22 +3161,21 @@ unsafe fn paint(hw: HWND, k: Kind) {
             if let Some((i, p)) = pass {
                 let name = NETS.with_borrow(|n| n.get(i).map(|n| n.ssid.clone()).unwrap_or_default());
                 SelectObject(dc, f_txt);
-                text(dc, &tf!("Пароль для «{name}»", "Password for “{name}”", ja: "「{name}」のパスワード", pt: "Senha de “{name}”", zh: "“{name}”的密码"), r(18, 62, w - 18, 84), pal().text, DT_LEFT);
-                fill(dc, r(16, 90, w - 16, 128), pal().accent, sc(10));
-                fill(dc, r(18, 92, w - 18, 126), card, sc(8));
+                text(dc, &tf!("Пароль для «{name}»", "Password for “{name}”", ja: "「{name}」のパスワード", pt: "Senha de “{name}”", zh: "“{name}”的密码"), rp(18, 62, w - 18, 84), ink_text, DT_LEFT);
+                fill(dc, rp(16, 90, w - 16, 128), ink_acc, sc(10));
+                fill(dc, rp(18, 92, w - 18, 126), card, sc(8));
                 let dots = "•".repeat(p.chars().count());
-                text(dc, &dots, r(30, 90, w - 30, 128), pal().text, DT_LEFT);
-                // a blinking caret after the dots
+                text(dc, &dots, rp(30, 90, w - 30, 128), ink_text, DT_LEFT);
                 if now_ms() / 530 % 2 == 0 {
                     let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     let wd = wide(&dots);
                     DrawTextW(dc, wd.as_ptr(), -1, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                    let cx = sc(30) + tr.right - tr.left + sc(2);
-                    fill(dc, RECT { left: cx, top: sc(100), right: cx + sc(2), bottom: sc(118) }, pal().accent, 0);
+                    let cx = pad + sc(30) + tr.right - tr.left + sc(2);
+                    fill(dc, RECT { left: cx, top: pad + sc(100), right: cx + sc(2), bottom: pad + sc(118) }, ink_acc, 0);
                 }
                 BUSY.set(true);
                 SelectObject(dc, f_small);
-                text(dc, t!("Enter — подключиться · Esc — отмена", "Enter — connect · Esc — cancel", ja: "Enter — 接続 · Esc — キャンセル", pt: "Enter — conectar · Esc — cancelar", zh: "Enter — 连接 · Esc — 取消"), r(18, 136, w - 18, 156), pal().dim, DT_LEFT);
+                text(dc, t!("Enter — подключиться · Esc — отмена", "Enter — connect · Esc — cancel", ja: "Enter — 接続 · Esc — キャンセル", pt: "Enter — conectar · Esc — cancelar", zh: "Enter — 连接 · Esc — 取消"), rp(18, 136, w - 18, 156), ink_dim, DT_LEFT);
             } else {
                 let (rows, label, _) = wifi_rows();
                 let conn = CONN.with_borrow(|c| c.as_ref().map(|c| (c.q, c.phy, c.rx, c.tx)));
@@ -1833,112 +3185,114 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 NETS.with_borrow(|nets| {
                     if nets.is_empty() {
                         SelectObject(dc, f_txt);
-                        text(dc, if on { t!("Рядом нет сетей", "No networks nearby", ja: "近くにネットワークがありません", pt: "Nenhuma rede por perto", zh: "附近没有网络") } else { t!("Включите Wi‑Fi, чтобы увидеть сети", "Turn Wi‑Fi on to see networks", ja: "ネットワークを表示するには Wi‑Fi をオンにしてください", pt: "Ative o Wi‑Fi para ver as redes", zh: "开启 Wi‑Fi 以查看网络") }, r(18, 70, w - 18, 110), pal().dim, DT_LEFT);
+                        text(dc, if on { t!("Рядом нет сетей", "No networks nearby", ja: "近くにネットワークがありません", pt: "Nenhuma rede por perto", zh: "附近没有网络") } else { t!("Включите Wi‑Fi, чтобы увидеть сети", "Turn Wi‑Fi on to see networks", ja: "ネットワークを表示するには Wi‑Fi をオンにしてください", pt: "Ative o Wi‑Fi para ver as redes", zh: "开启 Wi‑Fi 以查看网络") }, rp(18, 70, w - 18, 110), ink_dim, DT_LEFT);
                     }
                     if let Some(ly) = label {
                         SelectObject(dc, f_small);
-                        text(dc, t!("Другие сети", "Other networks", ja: "その他のネットワーク", pt: "Outras redes", zh: "其他网络"), r(20, ly + 2, w - 16, ly + 22), pal().dim, DT_LEFT);
+                        text(dc, t!("Другие сети", "Other networks", ja: "その他のネットワーク", pt: "Outras redes", zh: "其他网络"), rp(20, ly + 2, w - 16, ly + 22), ink_dim, DT_LEFT);
                     }
-                    // the connected network on its own card, the others together on one, split by hairlines
                     let others: Vec<usize> = (0..nets.len()).filter(|&i| !nets[i].connected).collect();
                     if let (Some(&a), Some(&b)) = (others.first(), others.last()) {
-                        surface(dc, r(12, rows[a].0, w - 12, rows[b].1), card, sc(14));
+                        card_surface(dc, rp(12, rows[a].0, w - 12, rows[b].1), card, sc(14), false);
                     }
                     for (i, n) in nets.iter().enumerate() {
-                        let rc = rs[i].0;
-                        // rows fade in one after another when the panel opens
+                        let rc = shift(rs[i].0, pad);
                         let t = ease(((age - 40.0 * i as f32) / 220.0).clamp(0.0, 1.0));
                         if t < 1.0 {
                             BUSY.set(true);
                         }
-                        let ink = |c: u32| mix(card, c, t);
+                        let ink = |c: u32| if glass_mode { c } else { mix(card, c, t) };
                         let busy = joining.as_deref() == Some(n.ssid.as_str());
                         if n.connected {
-                            surface(dc, rc, card, sc(14));
+                            card_surface(dc, rc, card, sc(14), true);
                         } else if others.last() != Some(&i) {
-                            fill(dc, RECT { left: rc.left + sc(48), top: rc.bottom - 1, right: rc.right - sc(14), bottom: rc.bottom }, mix(card, pal().text, 0.08), 0);
+                            let hrc = RECT { left: rc.left + sc(48), top: rc.bottom - 1, right: rc.right - sc(14), bottom: rc.bottom };
+                            if glass_mode {
+                                fill_a(dc, hrc, ink_text, 24, 0);
+                            } else {
+                                fill(dc, hrc, mix(card, pal().text, 0.08), 0);
+                            }
                         }
                         let open = hot(Act::Net(i)) || (n.connected && hot(Act::NetOff));
-                        g(Act::Net(i), RECT { left: rc.left + sc(4), top: rc.top + sc(4), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, card, mix(card, pal().text, 0.045), sc(10));
-                        // signal arcs; while joining they sweep up one after another
+                        g(Act::Net(i), RECT { left: rc.left + sc(4), top: rc.top + sc(4), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, card, if glass_mode { rgb(255, 255, 255) } else { mix(card, pal().text, 0.045) }, sc(10));
                         let lit = if busy { BUSY.set(true); (now / 230 % 4) as i32 } else { arcs_lit(n.q) };
                         let online = !matches!(state, Link::NoInternet(_));
                         let cy = (rc.top + rc.bottom) / 2;
-                        let arc = if n.connected || busy { pal().accent } else { pal().text };
-                        wifi_glyph(dc, rc.left + sc(26), cy - sc(1), sc(16), lit, ink(arc), ink(mix(pal().dim, card, 0.55)), if n.connected && !online { 2 } else { 0 });
+                        let arc = if n.connected || busy { ink_acc } else { ink_text };
+                        wifi_glyph(dc, rc.left + sc(26), cy - sc(1), sc(16), lit, ink(arc), ink(mix(ink_dim, card, 0.55)), if n.connected && !online { 2 } else { 0 });
                         let saved = n.profile.is_some();
                         let (sub, sub_c) = if busy {
-                            (format!("{}{}", t!("Подключение", "Connecting", ja: "接続中", pt: "Conectando", zh: "正在连接"), &"...."[..(now / 400 % 4) as usize]), pal().accent)
+                            (format!("{}{}", t!("Подключение", "Connecting", ja: "接続中", pt: "Conectando", zh: "正在连接"), &"...."[..(now / 400 % 4) as usize]), ink_acc)
                         } else if n.connected {
                             let q = conn.map(|c| c.0).unwrap_or(n.q);
                             match conn {
                                 _ if !online => (t!("Подключено, без интернета", "Connected, no internet", ja: "接続済み、インターネットなし", pt: "Conectado, sem internet", zh: "已连接，无 Internet").into(), WARN),
-                                // under the pointer the line shows the link details instead
-                                Some((_, _, rx, tx)) if open => (format!("↓{rx} ↑{tx} {} · {}", t!("Мбит/с", "Mbps", ja: "Mbps", pt: "Mbps", zh: "Mbps"), auth_name(n.auth)), pal().dim),
-                                Some((_, phy, ..)) => (format!("{} · {phy} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接")), pal().dim),
-                                None => (format!("{} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接")), pal().dim),
+                                Some((_, _, rx, tx)) if open => (format!("↓{rx} ↑{tx} {} · {}", t!("Мбит/с", "Mbps", ja: "Mbps", pt: "Mbps", zh: "Mbps"), auth_name(n.auth)), ink_dim),
+                                Some((_, phy, ..)) => (format!("{} · {phy} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接")), ink_dim),
+                                None => (format!("{} · {q}%", t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接")), ink_dim),
                             }
                         } else if !n.secure {
                             (t!("Открытая сеть", "Open network", ja: "オープン ネットワーク", pt: "Rede aberta", zh: "开放网络").into(), WARN)
                         } else if saved {
-                            (t!("Сохранена", "Saved", ja: "保存済み", pt: "Salva", zh: "已保存").into(), pal().dim)
+                            (t!("Сохранена", "Saved", ja: "保存済み", pt: "Salva", zh: "已保存").into(), ink_dim)
                         } else {
-                            (String::new(), pal().dim)
+                            (String::new(), ink_dim)
                         };
                         let right = rc.right - sc(118);
                         SelectObject(dc, if n.connected { f_semi } else { f_txt });
                         if sub.is_empty() {
-                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), right, ..rc }, ink(pal().text), DT_LEFT);
+                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), right, ..rc }, ink(ink_text), DT_LEFT);
                         } else {
-                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), top: cy - sc(19), right, bottom: cy + sc(1) }, ink(pal().text), DT_LEFT);
+                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), top: cy - sc(19), right, bottom: cy + sc(1) }, ink(ink_text), DT_LEFT);
                             SelectObject(dc, f_small);
                             text(dc, &sub, RECT { left: rc.left + sc(48), top: cy, right, bottom: cy + sc(18) }, ink(sub_c), DT_LEFT);
                         }
                         if busy {
-                            // an indeterminate bar sliding along the row's bottom edge
                             let (l, rr) = (rc.left + sc(48), rc.right - sc(16));
                             let span = rr - l;
                             let p = (now % 1300) as f32 / 1300.0;
                             let a = l + ((span as f32) * (ease(p) * 1.3 - 0.3)) as i32;
                             let b = a + span * 3 / 10;
-                            fill(dc, RECT { left: l, top: rc.bottom - sc(5), right: rr, bottom: rc.bottom - sc(3) }, mix(card, pal().accent, 0.18), sc(2));
-                            fill(dc, RECT { left: a.max(l), top: rc.bottom - sc(5), right: b.min(rr), bottom: rc.bottom - sc(3) }, pal().accent, sc(2));
+                            fill(dc, RECT { left: l, top: rc.bottom - sc(5), right: rr, bottom: rc.bottom - sc(3) }, mix(card, ink_acc, 0.18), sc(2));
+                            fill(dc, RECT { left: a.max(l), top: rc.bottom - sc(5), right: b.min(rr), bottom: rc.bottom - sc(3) }, ink_acc, sc(2));
                         }
                         if n.connected {
                             if open {
                                 if let Some(&(ob, _)) = rs.iter().find(|(_, a)| *a == Act::NetOff) {
-                                    g(Act::NetOff, ob, card, mix(card, BAD, 0.14), ob.bottom - ob.top);
+                                    let obp = shift(ob, pad);
+                                    g(Act::NetOff, obp, card, mix(card, BAD, 0.14), obp.bottom - obp.top);
                                     SelectObject(dc, f_semi);
-                                    text(dc, t!("Отключиться", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接"), ob, if hot(Act::NetOff) { BAD } else { pal().dim }, DT_CENTER);
+                                    text(dc, t!("Отключиться", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接"), obp, if hot(Act::NetOff) { BAD } else { ink_dim }, DT_CENTER);
                                 }
                             } else {
                                 SelectObject(dc, f_glyph);
-                                text(dc, "\u{E73E}", RECT { left: rc.right - sc(44), right: rc.right - sc(14), ..rc }, ink(pal().accent), DT_CENTER); // check mark
+                                text(dc, "\u{E73E}", RECT { left: rc.right - sc(44), right: rc.right - sc(14), ..rc }, ink(ink_acc), DT_CENTER);
                             }
                         } else if open && !busy {
                             SelectObject(dc, f_semi);
                             let action = if saved || !n.secure { t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接") } else { t!("Ввести пароль", "Enter password", ja: "パスワードを入力", pt: "Digite a senha", zh: "输入密码") };
-                            text(dc, action, RECT { left: rc.right - sc(130), right: rc.right - sc(16), ..rc }, pal().accent, DT_RIGHT);
+                            text(dc, action, RECT { left: rc.right - sc(130), right: rc.right - sc(16), ..rc }, ink_acc, DT_RIGHT);
                         } else if n.secure && !busy {
                             SelectObject(dc, f_gs);
-                            text(dc, "\u{E72E}", RECT { left: rc.right - sc(42), right: rc.right - sc(14), ..rc }, ink(mix(pal().dim, card, 0.35)), DT_CENTER); // lock
+                            text(dc, "\u{E72E}", RECT { left: rc.right - sc(42), right: rc.right - sc(14), ..rc }, ink(mix(ink_dim, card, 0.35)), DT_CENTER);
                         }
                     }
                 });
             }
             if let Some(&(lr, la)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings(_))) {
-                g(la, lr, pal().bg, mix(pal().bg, pal().text, 0.05), sc(10));
+                let lrp = shift(lr, pad);
+                g(la, lrp, pal().bg, rgb(255, 255, 255), sc(10));
                 SelectObject(dc, f_txt);
-                text(dc, t!("Параметры сети", "Network settings", ja: "ネットワーク設定", pt: "Configurações de rede", zh: "网络设置"), RECT { left: lr.left + sc(8), ..lr }, pal().accent, DT_LEFT);
+                text(dc, t!("Параметры сети", "Network settings", ja: "ネットワーク設定", pt: "Configurações de rede", zh: "网络设置"), RECT { left: lrp.left + sc(8), ..lrp }, ink_acc, DT_LEFT);
                 SelectObject(dc, f_gs);
-                text(dc, "\u{E76C}", RECT { left: lr.right - sc(34), ..lr }, pal().dim, DT_CENTER); // chevron right
+                text(dc, "\u{E76C}", RECT { left: lrp.right - sc(34), ..lrp }, ink_dim, DT_CENTER);
             }
             if let Some(&(vr, va)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings("ms-settings:network-vpn"))) {
-                g(va, vr, pal().bg, mix(pal().bg, pal().text, 0.05), sc(10));
+                let vrp = shift(vr, pad);
+                g(va, vrp, pal().bg, rgb(255, 255, 255), sc(10));
                 SelectObject(dc, f_txt);
-                text(dc, "VPN", vr, pal().accent, DT_CENTER);
+                text(dc, "VPN", vrp, ink_acc, DT_CENTER);
             }
-            // the right-click menu unfolds downward from where it was opened
             if let Some((ssid, mx, my, t0)) = CTX.with_borrow(|c| c.clone()) {
                 let items = ctx_items(&ssid);
                 let t = ease((now_ms().saturating_sub(t0) as f32 / 150.0).min(1.0));
@@ -1946,194 +3300,573 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     BUSY.set(true);
                 }
                 let full = sc(12 + CTX_ROW * items.len() as i32);
-                let mr = RECT { left: mx, top: my, right: mx + sc(CTX_W), bottom: my + (full as f32 * (0.4 + 0.6 * t)) as i32 };
+                let mr = RECT { left: mx + pad, top: my + pad, right: mx + pad + sc(CTX_W), bottom: my + pad + (full as f32 * (0.4 + 0.6 * t)) as i32 };
                 fill(dc, RECT { left: mr.left - 1, top: mr.top + sc(2), right: mr.right + 1, bottom: mr.bottom + sc(4) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(14));
-                surface(dc, mr, card, sc(12));
+                card_surface(dc, mr, card, sc(12), false);
                 for ((ir, a), (label, what)) in ctx_rects().iter().zip(&items) {
-                    if ir.bottom > mr.bottom - sc(4) {
-                        break; // still unfolding
+                    let irp = shift(*ir, pad);
+                    if irp.bottom > mr.bottom - sc(4) {
+                        break;
                     }
-                    g(*a, *ir, card, if *what == 2 { mix(card, BAD, 0.12) } else { mix(card, pal().text, 0.06) }, sc(8));
+                    g(*a, irp, card, if *what == 2 { mix(card, BAD, 0.12) } else { rgb(255, 255, 255) }, sc(8));
                     SelectObject(dc, f_txt);
-                    text(dc, label, RECT { left: ir.left + sc(12), ..*ir }, if *what == 2 { BAD } else { pal().text }, DT_LEFT);
+                    text(dc, label, RECT { left: irp.left + sc(12), ..irp }, if *what == 2 { BAD } else { ink_text }, DT_LEFT);
                 }
             }
         }
         Kind::Menu => {
-            // header: the app's icon on an accent-tinted tile, its name, and what is open
             MHEAD.with_borrow(|hd| {
                 if let Some((ic, glyph, title, sub)) = hd {
-                    let tile = r(14, 12, 48, 46);
-                    fill(dc, tile, mix(pal().bg, pal().accent, 0.16), sc(10));
-                    if !ic.is_null() {
-                        DrawIconEx(dc, tile.left + sc(5), tile.top + sc(5), *ic, sc(24), sc(24), 0, null_mut(), DI_NORMAL);
+                    let tile = rp(14, 12, 48, 46);
+                    if glass_mode {
+                        fill_a(dc, tile, ink_acc, 42, sc(10));
                     } else {
-                        SelectObject(dc, f_glyph); // no app icon (Style, Language): the menu's own symbol
-                        text(dc, glyph, tile, pal().accent, DT_CENTER);
+                        fill(dc, tile, mix(pal().bg, pal().accent, 0.16), sc(10));
+                    }
+                    if !ic.is_null() {
+                        draw_icon(dc, tile.left + sc(5), tile.top + sc(5), *ic, sc(24));
+                    } else {
+                        SelectObject(dc, f_glyph);
+                        text(dc, glyph, tile, ink_acc, DT_CENTER);
                     }
                     SelectObject(dc, f_title);
-                    text(dc, title, r(60, 10, w - 14, 32), pal().text, DT_LEFT);
+                    text(dc, title, rp(60, 10, w - 14, 32), ink_text, DT_LEFT);
                     SelectObject(dc, f_small);
-                    text(dc, sub, r(60, 30, w - 14, 48), pal().dim, DT_LEFT);
-                    fill(dc, r(12, MHEAD_H + 4, w - 12, MHEAD_H + 5), pal().line, 0);
+                    text(dc, sub, rp(60, 30, w - 14, 48), ink_dim, DT_LEFT);
+                    let msep = rp(12, MHEAD_H + 4, w - 12, MHEAD_H + 5);
+                    if glass_mode {
+                        fill_a(dc, msep, ink_text, 24, 0);
+                    } else {
+                        fill(dc, msep, pal().line, 0);
+                    }
                 }
             });
             let rs = rects(k);
             MITEMS.with_borrow(|items| {
                 for (rc, a) in rs.iter() {
                     let Act::Menu(i) = *a else { continue };
+                    let rcp = shift(*rc, pad);
                     let it = &items[i as usize];
                     if it.sep {
-                        fill(dc, RECT { left: rc.left + sc(6), top: rc.top - sc(5), right: rc.right - sc(6), bottom: rc.top - sc(5) + 1 }, pal().line, 0);
+                        let sline = RECT { left: rcp.left + sc(6), top: rcp.top - sc(5), right: rcp.right - sc(6), bottom: rcp.top - sc(5) + 1 };
+                        if glass_mode {
+                            fill_a(dc, sline, ink_text, 24, 0);
+                        } else {
+                            fill(dc, sline, pal().line, 0);
+                        }
                     }
-                    let col = if it.danger { BAD } else { pal().text };
-                    g(*a, *rc, pal().bg, if it.danger { mix(pal().bg, BAD, 0.22) } else { pal().hover }, sc(8));
-                    // plain text rows: a window's own icon is the only picture; the current choice gets an accent dot
-                    let mut lx = rc.left + sc(14);
+                    let col = if it.danger { BAD } else { ink_text };
+                    g(*a, rcp, pal().bg, if it.danger { mix(pal().bg, BAD, 0.22) } else { rgb(255, 255, 255) }, sc(8));
+                    let mut lx = rcp.left + sc(14);
                     if !it.icon.is_null() {
-                        DrawIconEx(dc, lx, (rc.top + rc.bottom) / 2 - sc(8), it.icon, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
+                        draw_icon(dc, lx, (rcp.top + rcp.bottom) / 2 - sc(8), it.icon, sc(16));
                         lx += sc(26);
                     }
-                    let mut rx = rc.right - sc(14);
+                    let mut rx = rcp.right - sc(14);
                     if it.on {
-                        let (cy, d) = ((rc.top + rc.bottom) / 2, sc(4));
-                        fill(dc, RECT { left: rx - 2 * d, top: cy - d, right: rx, bottom: cy + d }, pal().accent, 2 * d);
+                        let (cy, d) = ((rcp.top + rcp.bottom) / 2, sc(4));
+                        fill(dc, RECT { left: rx - 2 * d, top: cy - d, right: rx, bottom: cy + d }, ink_acc, 2 * d);
                         rx -= sc(18);
                     }
                     SelectObject(dc, f_small);
                     if !it.hint.is_empty() {
-                        text(dc, &it.hint, RECT { left: lx, right: rx, ..*rc }, mix(pal().dim, pal().bg, 0.25), DT_RIGHT);
+                        text(dc, &it.hint, RECT { left: lx, right: rx, ..rcp }, ink_dim, DT_RIGHT);
                     }
                     SelectObject(dc, f_txt);
-                    text(dc, &it.label, RECT { left: lx, right: rx - match it.hint.chars().count() { 0 => 0, 1..=2 => sc(20), _ => sc(96) }, ..*rc }, if it.on { pal().accent } else { col }, DT_LEFT);
+                    text(dc, &it.label, RECT { left: lx, right: rx - match it.hint.chars().count() { 0 => 0, 1..=2 => sc(20), _ => sc(96) }, ..rcp }, if it.on { ink_acc } else { col }, DT_LEFT);
                 }
             });
         }
         Kind::Start => {
-            surface(dc, r(20, 20, w - 20, 56), card, sc(36));
+            // Top search capsule
+            let search_rc = rp(24, 20, w - 24, 56);
+            card_surface(dc, search_rc, card, sc(36), false);
             SelectObject(dc, f_glyph);
-            text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
+            text(dc, "\u{E721}", rp(34, 20, 62, 56), ink_dim, DT_CENTER);
             SelectObject(dc, f_txt);
             let q = QUERY.with_borrow(|q| q.clone());
             if q.is_empty() {
-                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), r(64, 20, w - 64, 56), pal().dim, DT_LEFT);
+                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), rp(71, 20, w - 68, 56), ink_dim, DT_LEFT);
             } else {
-                text(dc, &q, r(64, 20, w - 64, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
+                text(dc, &q, rp(68, 20, w - 68, 56), if SELALL.get() { ink_acc } else { ink_text }, DT_LEFT);
             }
-            // a still caret: shows where the typing goes (#235)
             let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if !q.is_empty() {
                 DrawTextW(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
             }
-            let cx = (sc(64) + tr.right).min(sc(w - 64)) + sc(1);
-            fill(dc, RECT { left: cx, top: sc(28), right: cx + sc(1).max(1), bottom: sc(48) }, pal().accent, 0);
-            if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
-                g(ka, kr, card, mix(card, pal().text, 0.1), sc(14));
-                SelectObject(dc, f_glyph);
-                text(dc, "\u{E765}", kr, if hot(ka) { pal().text } else { pal().dim }, DT_CENTER); // keyboard
-                SelectObject(dc, f_txt);
-            }
-            if let Some((sr, sa)) = rects(k).into_iter().find(|(_, a)| *a == Act::Store) {
-                let tint = mix(card, pal().accent, 0.16);
-                g(sa, sr, tint, mix(tint, pal().accent, 0.12), sc(12));
-                fill(dc, RECT { left: sr.left, top: sr.top + sc(12), right: sr.left + sc(3), bottom: sr.bottom - sc(12) }, pal().accent, sc(3));
-                SelectObject(dc, f_glyph);
-                text(dc, "\u{E719}", RECT { left: sr.left + sc(14), right: sr.left + sc(46), ..sr }, pal().accent, DT_CENTER); // shopping bag
-                SelectObject(dc, f_txt);
-                text(dc, t!("Магазин модов", "Mod store", ja: "MOD ストア", pt: "Loja de mods", zh: "模组商店"), RECT { left: sr.left + sc(56), top: sr.top + sc(6), right: sr.right - sc(40), bottom: sr.top + sc(28) }, pal().text, DT_LEFT);
-                SelectObject(dc, f_small);
-                text(dc, t!("Фишки от сообщества, проверенные модератором", "Features from the community, checked by a moderator", ja: "コミュニティ製の機能、モデレーター確認済み", pt: "Recursos da comunidade, verificados por um moderador", zh: "社区制作的功能，经审核员审核"), RECT { left: sr.left + sc(56), top: sr.top + sc(27), right: sr.right - sc(40), bottom: sr.bottom - sc(6) }, pal().dim, DT_LEFT);
-                SelectObject(dc, f_txt);
-                text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
-            }
-            let f = filtered();
-            if f.is_empty() {
-                if q.is_empty() {
-                    text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
-                    text(dc, t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加"), r(24, list_y() + 30, w - 24, list_y() + 58), pal().dim, DT_LEFT);
-                    text(dc, t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单"), r(24, list_y() + 58, w - 24, list_y() + 86), pal().dim, DT_LEFT);
-                } else {
-                    text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), r(24, list_y(), w - 24, list_y() + 40), pal().dim, DT_LEFT);
-                }
-            }
+            let cx = if q.is_empty() { pad + sc(67) } else { (pad + sc(68) + tr.right).min(pad + sc(w - 68)) + sc(1) };
+            fill(dc, RECT { left: cx, top: pad + sc(29), right: cx + sc(1).max(1), bottom: pad + sc(47) }, ink_acc, 0);
+
             let rs = rects(k);
+            if let Some((kr, ka)) = rs.iter().find(|(_, a)| *a == Act::Keyboard) {
+                let krp = shift(*kr, pad);
+                g(*ka, krp, card, rgb(255, 255, 255), sc(14));
+                SelectObject(dc, f_glyph);
+                text(dc, "\u{E765}", krp, if hot(*ka) { ink_text } else { ink_dim }, DT_CENTER);
+            }
+
+            let is_grid = start_view_is_grid();
+            let show_sel = SEL_ACTIVE.get() || !q.is_empty();
+            let active_list = active_start_list();
+            let rec_list = if is_grid { start_recommended_list() } else { Vec::new() };
             let apps = APPS.lock().unwrap();
-            for (rc, a) in &rs {
-                match *a {
-                    Act::App(i) => {
-                        // the list is reloaded on a background thread: an index from a moment ago may be gone
-                        let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
-                        // the row that was just pinned pulses in the accent colour for a moment
+
+            if is_grid {
+                // Header: Pinned (+ page badge) + Add + All apps buttons
+                SelectObject(dc, f_title);
+                text(dc, t!("Закреплённые", "Pinned", ja: "ピン留め済み", pt: "Fixado", zh: "已固定"), rp(27, 70, 120, 96), ink_text, DT_LEFT);
+                let total_pages = active_list.len().div_ceil(START_PAGE).max(1);
+                if total_pages > 1 {
+                    let cur_page = (SCROLL.get() / START_PAGE) + 1;
+                    SelectObject(dc, f_small);
+                    text(dc, &format!("{cur_page}/{total_pages}"), rp(96, 72, 160, 96), ink_dim, DT_LEFT);
+                }
+                if let Some((fr, fa)) = rs.iter().find(|(_, a)| *a == Act::StartAddFile) {
+                    let frp = shift(*fr, pad);
+                    card_surface(dc, frp, card, sc(14), false);
+                    g(*fa, inset(frp, 1), card, rgb(255, 255, 255), sc(13));
+                    SelectObject(dc, f_small);
+                    text(dc, t!("+ Добавить", "+ Add", ja: "+ 追加", pt: "+ Adicionar", zh: "+ 添加"), frp, ink_acc, DT_CENTER);
+                }
+                if let Some((ar, aa)) = rs.iter().find(|(_, a)| *a == Act::StartAllToggle) {
+                    let arp = shift(*ar, pad);
+                    card_surface(dc, arp, card, sc(14), false);
+                    g(*aa, inset(arp, 1), card, rgb(255, 255, 255), sc(13));
+                    SelectObject(dc, f_small);
+                    text(dc, t!("Все приложения ›", "All apps ›", ja: "すべてのアプリ ›", pt: "Todos os apps ›", zh: "所有应用 ›"), arp, ink_text, DT_CENTER);
+                }
+
+                if active_list.is_empty() {
+                    SelectObject(dc, f_txt);
+                    text(dc, t!("Здесь пока пусто", "Nothing pinned yet", ja: "まだピン留めされていません", pt: "Nada fixado ainda", zh: "暂无已固定应用"), rp(27, 130, w - 27, 160), ink_text, DT_LEFT);
+                    SelectObject(dc, f_small);
+                    text(dc, t!("Нажмите «+ Добавить» или перейдите в «Все приложения»", "Click + Add or open All apps to pin", ja: "「+ 追加」または「すべてのアプリ」からピン留め", pt: "Clique em + Adicionar ou abra Todos os apps", zh: "点击「+ 添加」、拖放文件到此处，或在「所有应用」固定"), rp(27, 162, w - 27, 188), ink_dim, DT_LEFT);
+                } else {
+                    let drag_state = START_GRAB.get().filter(|&g| start_dragging(g));
+                    let hover_dst = drag_state.and_then(|(src, _, cur)| start_slot_under(cur.0, cur.1, active_list.len(), SCROLL.get()).filter(|&d| d != src));
+                    let mut dragged_tile: Option<(RECT, usize)> = None;
+
+                    for (rc, a) in &rs {
+                        let Act::App(i) = *a else { continue };
+                        let Some(app) = active_list.get(i).and_then(|&ai| apps.get(ai)) else { continue };
+                        let rcp = shift(*rc, pad);
+                        if drag_state.is_some_and(|g| g.0 == i) {
+                            // Leave a soft placeholder at source slot and draw dragged tile floating on top after loop.
+                            fill_a(dc, rcp, ink_text, if dark { 16 } else { 12 }, sc(12));
+                            dragged_tile = Some((rcp, i));
+                            continue;
+                        }
+                        let is_drop = hover_dst == Some(i);
                         let pulse = JUST.with_borrow(|j| {
                             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
                             if age < 1.0 && !j.0.is_empty() && app.1 == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
                         });
-                        let sel = i == SEL.get(); // what Enter opens
-                        if pulse > 0.0 || sel {
-                            BUSY.set(BUSY.get() || pulse > 0.0);
-                            fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
+                        let sel = show_sel && i == SEL.get() && drag_state.is_none();
+                        if is_drop {
+                            if glass_mode {
+                                fill_a(dc, rcp, ink_acc, if dark { 68 } else { 42 }, sc(12));
+                            } else {
+                                fill(dc, rcp, mix(pal().bg, pal().accent, 0.2), sc(12));
+                            }
+                            fill(dc, RECT { left: rcp.left + sc(16), top: rcp.bottom - sc(4), right: rcp.right - sc(16), bottom: rcp.bottom - sc(1) }, ink_acc, sc(3));
+                        } else if pulse > 0.0 {
+                            BUSY.set(true);
+                            if glass_mode {
+                                fill_a(dc, rcp, ink_acc, (110.0 * pulse) as u8, sc(12));
+                            } else {
+                                fill(dc, rcp, mix(pal().bg, pal().accent, 0.45 * pulse), sc(12));
+                            }
+                        } else if sel {
+                            if glass_mode {
+                                fill_a(dc, rcp, rgb(255, 255, 255), if dark { 42 } else { 135 }, sc(12));
+                            } else {
+                                fill(dc, rcp, mix(pal().bg, pal().accent, 0.14), sc(12));
+                            }
                         }
-                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
+                        if drag_state.is_none() {
+                            let tile_hot = hot(*a) || hot(Act::StartUnpin(i));
+                            let key = rcp.top * 4096 + rcp.left + 1_000_000;
+                            if glass_mode {
+                                glow_a(dc, key, tile_hot, rcp, rgb(255, 255, 255), rgb(255, 255, 255), 0, if dark { 42 } else { 96 }, sc(12));
+                            } else {
+                                glow(dc, key, tile_hot, rcp, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().hover, sc(12));
+                            }
+                        }
                         if sel {
-                            fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
+                            fill(dc, RECT { left: rcp.left + sc(26), top: rcp.bottom - sc(4), right: rcp.right - sc(26), bottom: rcp.bottom - sc(2) }, ink_acc, sc(2));
                         }
-                        let ic = ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| {
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
-                            })
-                        });
-                        let id = wstr(&app.1);
-                        let folder = id.strip_prefix(GROUP);
-                        if folder.is_some() {
-                            SelectObject(dc, f_glyph);
-                            text(dc, if folder == Some(OPEN_GROUP.lock().unwrap().as_str()) { "\u{E70D}" } else { "\u{E8B7}" }, RECT { left: rc.left + sc(8), right: rc.left + sc(44), ..*rc }, pal().accent, DT_CENTER);
-                            SelectObject(dc, f_txt);
-                        } else if !ic.is_null() {
-                            DrawIconEx(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
+                        let ic_sz = sc(36);
+                        let ix = (rcp.left + rcp.right - ic_sz) / 2;
+                        let iy = rcp.top + sc(10);
+                        let ic = start_tile_icon(&app.1);
+                        if !ic.is_null() {
+                            draw_icon(dc, ix, iy, ic, ic_sz);
+                        } else {
+                            let badge = RECT { left: ix, top: iy, right: ix + ic_sz, bottom: iy + ic_sz };
+                            if glass_mode {
+                                fill_a(dc, badge, ink_acc, 56, sc(10));
+                            } else {
+                                fill(dc, badge, mix(card, pal().accent, 0.18), sc(10));
+                            }
+                            SelectObject(dc, f_title);
+                            let init: String = app.0.chars().take(1).collect();
+                            text(dc, &init, badge, ink_acc, DT_CENTER);
                         }
-                        let store = wstr(&app.1).starts_with("shell:");
-                        text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
+                        SelectObject(dc, f_tile_app);
+                        let label_rc = RECT { left: rcp.left + sc(4), top: rcp.top + sc(50), right: rcp.right - sc(4), bottom: rcp.bottom - sc(2) };
+                        text_wrap(dc, &app.0, label_rc, ink_text, DT_CENTER | DT_TOP | DT_WORDBREAK | DT_WORD_ELLIPSIS | DT_END_ELLIPSIS);
+
+                        // Hover-only quick remove badge (`×`) at top-right of tile
+                        if drag_state.is_none() && (hot(*a) || hot(Act::StartUnpin(i))) {
+                            let xr = RECT { left: rcp.right - sc(22), top: rcp.top + sc(4), right: rcp.right - sc(4), bottom: rcp.top + sc(22) };
+                            let xhot = hot(Act::StartUnpin(i));
+                            if xhot {
+                                fill_a(dc, xr, BAD, 235, sc(18));
+                            } else if glass_mode {
+                                fill_a(dc, xr, ink_text, if dark { 42 } else { 24 }, sc(18));
+                            } else {
+                                fill(dc, xr, mix(card, pal().text, 0.14), sc(18));
+                            }
+                            SelectObject(dc, f_gs);
+                            text(dc, "\u{E711}", xr, if xhot { rgb(255, 255, 255) } else { ink_text }, DT_CENTER);
+                        }
+                    }
+
+                    if let (Some((orig_rc, i)), Some((_, down, cur))) = (dragged_tile, drag_state) {
+                        if let Some(app) = active_list.get(i).and_then(|&ai| apps.get(ai)) {
+                            let (dx, dy) = (cur.0 - down.0, cur.1 - down.1);
+                            let frc = RECT { left: orig_rc.left + dx, top: orig_rc.top + dy, right: orig_rc.right + dx, bottom: orig_rc.bottom + dy };
+                            fill_a(dc, RECT { left: frc.left - sc(2), top: frc.top + sc(4), right: frc.right + sc(2), bottom: frc.bottom + sc(7) }, rgb(0, 0, 0), 64, sc(14));
+                            card_surface(dc, frc, card, sc(12), true);
+                            let ic_sz = sc(36);
+                            let ix = (frc.left + frc.right - ic_sz) / 2;
+                            let iy = frc.top + sc(10);
+                            let ic = start_tile_icon(&app.1);
+                            if !ic.is_null() {
+                                draw_icon(dc, ix, iy, ic, ic_sz);
+                            }
+                            SelectObject(dc, f_tile_app);
+                            text_wrap(dc, &app.0, RECT { left: frc.left + sc(4), top: frc.top + sc(50), right: frc.right - sc(4), bottom: frc.bottom - sc(2) }, ink_text, DT_CENTER | DT_TOP | DT_WORDBREAK | DT_WORD_ELLIPSIS | DT_END_ELLIPSIS);
+                        }
+                    }
+                }
+
+                // Divider + Recommended / Frequent section (2x2 cards)
+                let mid_sep = rp(27, 386, w - 27, 387);
+                if glass_mode {
+                    fill_a(dc, mid_sep, ink_text, 28, 0);
+                } else {
+                    fill(dc, mid_sep, pal().line, 0);
+                }
+                SelectObject(dc, f_title);
+                text(dc, t!("Рекомендуем", "Recommended", ja: "おすすめ", pt: "Recomendado", zh: "常用应用"), rp(27, 393, 300, 419), ink_text, DT_LEFT);
+                if let Some((sr, sa)) = rs.iter().find(|(_, a)| *a == Act::Store) {
+                    let srp = shift(*sr, pad);
+                    card_surface(dc, srp, card, sc(14), false);
+                    g(*sa, inset(srp, 1), card, rgb(255, 255, 255), sc(13));
+                    SelectObject(dc, f_small);
+                    text(dc, t!("Магазин ›", "Mod store ›", ja: "ストア ›", pt: "Loja ›", zh: "模组商店 ›"), srp, ink_acc, DT_CENTER);
+                }
+                for (rc, a) in &rs {
+                    let Act::StartRec(idx) = *a else { continue };
+                    let Some(app) = rec_list.get(idx).and_then(|&ai| apps.get(ai)) else { continue };
+                    let rcp = shift(*rc, pad);
+                    card_surface(dc, rcp, card, sc(12), false);
+                    g(*a, inset(rcp, 1), card, rgb(255, 255, 255), sc(11));
+                    let ic = start_tile_icon(&app.1);
+                    let ic_sz = sc(32);
+                    let ix = rcp.left + sc(12);
+                    let iy = (rcp.top + rcp.bottom - ic_sz) / 2;
+                    if !ic.is_null() {
+                        draw_icon(dc, ix, iy, ic, ic_sz);
+                    }
+                    let tr = RECT { left: ix + ic_sz + sc(12), top: rcp.top + sc(10), right: rcp.right - sc(12), bottom: rcp.top + sc(31) };
+                    SelectObject(dc, f_semi);
+                    text(dc, &app.0, tr, ink_text, DT_LEFT | DT_END_ELLIPSIS);
+                    SelectObject(dc, f_small);
+                    let sub = if uses(&app.0.to_lowercase()) > 0 {
+                        t!("Недавно открывали", "Frequently used", ja: "よく使うアプリ", pt: "Mais usado", zh: "最近常用")
+                    } else {
+                        t!("Быстрый запуск", "Quick launch", ja: "クイック起動", pt: "Acesso rápido", zh: "快速启动")
+                    };
+                    text(dc, sub, RECT { top: tr.bottom, bottom: rcp.bottom - sc(8), ..tr }, ink_dim, DT_LEFT | DT_END_ELLIPSIS);
+                }
+            } else {
+                // All Apps or Search Results list view
+                SelectObject(dc, f_title);
+                if q.is_empty() {
+                    text(dc, t!("Все приложения", "All apps", ja: "すべてのアプリ", pt: "Todos os apps", zh: "所有应用"), rp(27, 69, 320, 95), ink_text, DT_LEFT);
+                    if let Some((ar, aa)) = rs.iter().find(|(_, a)| *a == Act::StartAllToggle) {
+                        let arp = shift(*ar, pad);
+                        card_surface(dc, arp, card, sc(14), false);
+                        g(*aa, inset(arp, 1), card, rgb(255, 255, 255), sc(13));
                         SelectObject(dc, f_small);
-                        let kind = if sel && !q.is_empty() { "Enter ↵" } else if store { t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用") } else { "" };
-                        text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
-                        SelectObject(dc, f_txt);
+                        text(dc, t!("‹ Назад", "‹ Back", ja: "‹ 戻る", pt: "‹ Voltar", zh: "‹ 返回"), arp, ink_text, DT_CENTER);
                     }
-                    Act::Power(p) => {
-                        let armed = CONFIRM.get() == p as i32;
-                        glow(dc, rc.top * 4096 + rc.left + 1_000_000, armed || hot(*a), *rc, pal().bg, if armed { BAD } else { pal().hover }, sc(8));
+                } else {
+                    text(dc, t!("Результаты поиска", "Search results", ja: "検索結果", pt: "Resultados", zh: "搜索结果"), rp(27, 69, 320, 95), ink_text, DT_LEFT);
+                    if let Some((sr, sa)) = rs.iter().find(|(_, a)| *a == Act::Store) {
+                        let srp = shift(*sr, pad);
+                        card_surface(dc, srp, card, sc(14), false);
+                        g(*sa, inset(srp, 1), card, rgb(255, 255, 255), sc(13));
+                        SelectObject(dc, f_small);
+                        text(dc, t!("Магазин ›", "Mod store ›", ja: "ストア ›", pt: "Loja ›", zh: "模组商店 ›"), srp, ink_acc, DT_CENTER);
+                    }
+                }
+
+                if active_list.is_empty() {
+                    SelectObject(dc, f_txt);
+                    text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), rp(27, 114, w - 27, 154), ink_dim, DT_LEFT);
+                }
+
+                for (rc, a) in &rs {
+                    let Act::App(i) = *a else { continue };
+                    let Some(app) = active_list.get(i).and_then(|&ai| apps.get(ai)) else { continue };
+                    let rcp = shift(*rc, pad);
+                    let pulse = JUST.with_borrow(|j| {
+                        let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
+                        if age < 1.0 && !j.0.is_empty() && app.1 == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
+                    });
+                    let sel = show_sel && i == SEL.get();
+                    if pulse > 0.0 || sel {
+                        BUSY.set(BUSY.get() || pulse > 0.0);
+                        if glass_mode {
+                            fill_a(dc, rcp, if sel { ink_acc } else { rgb(255, 255, 255) }, (42.0 + 90.0 * pulse) as u8, sc(10));
+                        } else {
+                            fill(dc, rcp, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(10));
+                        }
+                    }
+                    g(*a, rcp, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().hover, sc(10));
+                    if sel {
+                        fill(dc, RECT { left: rcp.left, top: rcp.top + sc(10), right: rcp.left + sc(3), bottom: rcp.bottom - sc(10) }, ink_acc, sc(3));
+                    }
+                    let ic = ICONS.with_borrow_mut(|m| {
+                        *m.entry(app.1.clone()).or_insert_with(|| {
+                            let t = lnk_target(&app.1);
+                            lnk_icon(&app.1, &t)
+                        })
+                    });
+                    let id = wstr(&app.1);
+                    let folder = id.strip_prefix(GROUP);
+                    if folder.is_some() {
                         SelectObject(dc, f_glyph);
-                        text(dc, ["\u{E72E}", "\u{E708}", "\u{E777}", "\u{E7E8}"][p as usize], *rc, pal().text, DT_CENTER);
+                        text(dc, if folder == Some(OPEN_GROUP.lock().unwrap().as_str()) { "\u{E70D}" } else { "\u{E8B7}" }, RECT { left: rcp.left + sc(8), right: rcp.left + sc(44), ..rcp }, ink_acc, DT_CENTER);
+                        SelectObject(dc, f_txt);
+                    } else if !ic.is_null() {
+                        draw_icon(dc, rcp.left + sc(13), (rcp.top + rcp.bottom - icon_px()) / 2, ic, icon_px());
                     }
-                    _ => {}
+                    if !folder.is_some() {
+                        let pin_rc = RECT { left: pad + sc(w - 102), top: rcp.top + sc(7), right: pad + sc(w - 28), bottom: rcp.top + sc(33) };
+                        let is_p = start_pinned(&id);
+                        SelectObject(dc, f_txt);
+                        let name_r = if sel && !q.is_empty() { pin_rc.left - sc(60) } else { pin_rc.left - sc(10) };
+                        text(dc, &app.0, RECT { left: rcp.left + sc(52), top: rcp.top, right: name_r, bottom: rcp.bottom }, ink_text, DT_LEFT | DT_END_ELLIPSIS);
+                        if sel && !q.is_empty() {
+                            SelectObject(dc, f_small);
+                            text(dc, "Enter ↵", RECT { left: pin_rc.left - sc(56), top: rcp.top, right: pin_rc.left - sc(8), bottom: rcp.bottom }, ink_dim, DT_RIGHT);
+                        }
+                        if is_p {
+                            if glass_mode {
+                                fill_a(dc, pin_rc, ink_acc, if dark { 56 } else { 32 }, sc(26));
+                            } else {
+                                fill(dc, pin_rc, mix(card, pal().accent, 0.16), sc(26));
+                            }
+                        } else if glass_mode {
+                            fill_a(dc, pin_rc, ink_text, if dark { 22 } else { 14 }, sc(26));
+                        } else {
+                            fill(dc, pin_rc, mix(card, pal().text, 0.08), sc(26));
+                        }
+                        g(Act::StartPinToggle(i), inset(pin_rc, 1), card, rgb(255, 255, 255), sc(24));
+                        SelectObject(dc, f_small);
+                        let lbl = if is_p { t!("✓ Закреплено", "✓ Pinned", ja: "✓ ピン済み", pt: "✓ Fixado", zh: "✓ 已固定") } else { t!("+ Закрепить", "+ Pin", ja: "+ ピン", pt: "+ Fixar", zh: "+ 固定") };
+                        text(dc, lbl, pin_rc, if is_p { ink_acc } else { ink_text }, DT_CENTER);
+                    } else {
+                        SelectObject(dc, f_txt);
+                        text(dc, &app.0, RECT { left: rcp.left + sc(52), top: rcp.top, right: rcp.right - sc(40), bottom: rcp.bottom }, ink_text, DT_LEFT | DT_END_ELLIPSIS);
+                    }
                 }
             }
-            SelectObject(dc, f_small);
+
+            // Bottom user & power bar
+            let bot_sep = rp(0, h - 56, w, h - 55);
+            if glass_mode {
+                fill_a(dc, bot_sep, ink_text, 28, 0);
+            } else {
+                fill(dc, bot_sep, pal().line, 0);
+            }
+            let uname = std::env::var("USERNAME").unwrap_or_else(|_| "User".into());
+            let av = rp(24, h - 43, 52, h - 15);
+            if glass_mode {
+                fill_a(dc, av, ink_acc, if dark { 72 } else { 44 }, sc(28));
+            } else {
+                fill(dc, av, mix(card, pal().accent, 0.2), sc(28));
+            }
+            SelectObject(dc, f_semi);
+            let init: String = uname.chars().take(1).flat_map(char::to_uppercase).collect();
+            text(dc, &init, av, ink_acc, DT_CENTER);
+
             let note = NOTE.with_borrow(|n| n.clone());
-            let hint = match CONFIRM.get() {
-                2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启").to_string(),
-                3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机").to_string(),
-                _ if !note.is_empty() => note,
-                _ => std::env::var("USERNAME").unwrap_or_default(),
+            let (hint, hint_semi) = match CONFIRM.get() {
+                2 => (t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启").to_string(), false),
+                3 => (t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机").to_string(), false),
+                _ if !note.is_empty() => (note, false),
+                _ => (uname, true),
             };
-            text(dc, &hint, r(24, h - 52, w - 200, h - 12), pal().dim, DT_LEFT);
+            SelectObject(dc, if hint_semi { f_semi } else { f_small });
+            text(dc, &hint, rp(62, h - 47, w - 200, h - 11), if CONFIRM.get() >= 2 { BAD } else if hint_semi { ink_text } else { ink_dim }, DT_LEFT | DT_END_ELLIPSIS);
+
+            for (rc, a) in &rs {
+                let Act::Power(p) = *a else { continue };
+                let rcp = shift(*rc, pad);
+                let armed = CONFIRM.get() == p as i32;
+                let key = rcp.top * 4096 + rcp.left + 1_000_000;
+                if glass_mode {
+                    glow_a(
+                        dc,
+                        key,
+                        armed || hot(*a),
+                        rcp,
+                        rgb(255, 255, 255),
+                        if armed { BAD } else { rgb(255, 255, 255) },
+                        if armed { 220 } else if dark { 28 } else { 104 },
+                        if armed { 245 } else if dark { 64 } else { 185 },
+                        sc(36),
+                    );
+                } else {
+                    glow(dc, key, armed || hot(*a), rcp, pal().bg, if armed { BAD } else { pal().hover }, sc(36));
+                }
+                SelectObject(dc, f_glyph);
+                text(dc, ["\u{E72E}", "\u{E708}", "\u{E777}", "\u{E7E8}"][p as usize], rcp, if armed { on_accent() } else { ink_text }, DT_CENTER);
+            }
         }
     }
 
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
-    for f in [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_gs, f_label] {
-        DeleteObject(f);
+}
+
+/// Renders a flyout (`quick` | `start` | `audio`) over a synthetic dark/light wallpaper and dumps a 24-bit BMP for visual inspection.
+pub(crate) unsafe fn dump_fly_bmp(kind_name: &str, dark: bool, out_path: &str) -> bool {
+    struct ForceGuard(bool);
+    impl Drop for ForceGuard {
+        fn drop(&mut self) {
+            FORCE_GLASS.set(self.0);
+        }
     }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hw, 2, 16, None); // next animation frame
-    } else {
-        KillTimer(hw, 2);
+    let _fg = ForceGuard(FORCE_GLASS.replace(true));
+    let k = match kind_name {
+        "start" | "start_all" => Kind::Start,
+        "audio" => Kind::Audio,
+        _ => Kind::Quick,
+    };
+    SEL_ACTIVE.set(false);
+    START_ALL.set(kind_name == "start_all");
+    QUERY.set(String::new());
+    CONFIRM.set(-1);
+    read_brightness();
+    read_nets();
+    crate::quick::refresh();
+    AUDIO_OUTS.set(list_audio_outputs());
+    if k == Kind::Start {
+        load_apps();
+        pinned_load();
+        if !PINNED_INIT.load(Relaxed) {
+            let apps = APPS.lock().unwrap();
+            let pairs: Vec<(String, String)> = apps.iter().map(|(n, p)| (n.clone(), wstr(p))).collect();
+            drop(apps);
+            let dock_targets: Vec<String> = PINS.with_borrow(|p| p.iter().map(|x| x.target.clone()).collect());
+            let seed_idx = start_seed_indices(&pairs, &[], &dock_targets, uses, 12);
+            let seed_paths: Vec<String> = seed_idx.into_iter().filter_map(|i| pairs.get(i).map(|x| x.1.clone())).collect();
+            *PINNED.lock().unwrap() = seed_paths;
+            PINNED_INIT.store(true, Relaxed); // preview-only in memory without touching disk
+        }
     }
-    EndPaint(hw, &ps);
+    let (win_w, win_h) = win_dims(k);
+    FIN.set((100, 100));
+    FLY_ALPHA.set(255);
+    FLY_DARK_BG.set(dark);
+
+    let mut bg_full = vec![0u8; (win_w * win_h * 4) as usize];
+    for y in 0..win_h {
+        let vt = y as f32 / win_h.max(1) as f32;
+        for x in 0..win_w {
+            let ht = x as f32 / win_w.max(1) as f32;
+            let (r, g, b) = if dark {
+                let card_boost = if x > 30 && x < win_w - 40 && y > 60 && y < win_h - 60 { 10.0 } else { 0.0 };
+                (18.0 + 18.0 * ht + card_boost, 22.0 + 16.0 * vt + card_boost, 32.0 + 28.0 * (1.0 - vt) + card_boost)
+            } else {
+                (92.0 + 110.0 * ht * (1.0 - 0.3 * vt), 160.0 + 62.0 * (1.0 - vt), 218.0 + 30.0 * vt)
+            };
+            let idx = ((y * win_w + x) * 4) as usize;
+            bg_full[idx] = b.clamp(0.0, 255.0) as u8;
+            bg_full[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            bg_full[idx + 2] = r.clamp(0.0, 255.0) as u8;
+            bg_full[idx + 3] = 255;
+        }
+    }
+    let bw = (win_w / 2).max(1) as usize;
+    let bh = (win_h / 2).max(1) as usize;
+    let mut down = vec![0u8; bw * bh * 4];
+    for y in 0..bh {
+        let sy = (y * 2).min(win_h as usize - 1);
+        for x in 0..bw {
+            let sx = (x * 2).min(win_w as usize - 1);
+            let si = (sy * win_w as usize + sx) * 4;
+            let di = (y * bw + x) * 4;
+            down[di..di + 4].copy_from_slice(&bg_full[si..si + 4]);
+        }
+    }
+    let mut blur = Vec::new();
+    let mut tmp = Vec::new();
+    box_blur_rgba_into(&down, bw, bh, 14, &mut blur, &mut tmp);
+    FLY_BG_REV.set(FLY_BG_REV.get().wrapping_add(1).max(1));
+    FLY_BG.with_borrow_mut(|slot| {
+        *slot = Some(FlyBackdrop { cap_x: 100, cap_y: 100, cap_w: win_w, cap_h: win_h, bw: bw as i32, bh: bh as i32, blur });
+    });
+
+    if !paint_to_dib(null_mut(), k) {
+        return false;
+    }
+
+    let stride = ((win_w * 3 + 3) & !3) as usize;
+    let img_sz = stride * win_h as usize;
+    let mut bmp = vec![0u8; 54 + img_sz];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&((54 + img_sz) as u32).to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&win_w.to_le_bytes());
+    bmp[22..26].copy_from_slice(&(-win_h).to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    bmp[34..38].copy_from_slice(&(img_sz as u32).to_le_bytes());
+
+    FLY_DIB.with_borrow(|fd| {
+        if fd.bits.is_null() || fd.w != win_w || fd.h != win_h {
+            return false;
+        }
+        let pxs = std::slice::from_raw_parts(fd.bits, (win_w * win_h) as usize);
+        for y in 0..win_h as usize {
+            let row_off = 54 + y * stride;
+            for x in 0..win_w as usize {
+                let p = pxs[y * win_w as usize + x];
+                let a = ((p >> 24) & 0xFF) as f32 / 255.0;
+                let fr = ((p >> 16) & 0xFF) as f32;
+                let fg = ((p >> 8) & 0xFF) as f32;
+                let fb = (p & 0xFF) as f32;
+                let bi = (y * win_w as usize + x) * 4;
+                let br = bg_full[bi + 2] as f32;
+                let bg = bg_full[bi + 1] as f32;
+                let bb = bg_full[bi] as f32;
+                let out_r = (fr + br * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                let out_g = (fg + bg * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                let out_b = (fb + bb * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                bmp[row_off + x * 3] = out_b;
+                bmp[row_off + x * 3 + 1] = out_g;
+                bmp[row_off + x * 3 + 2] = out_r;
+            }
+        }
+        std::fs::write(out_path, &bmp).is_ok()
+    })
 }
 
 // ---------- window proc ----------
@@ -2148,10 +3881,23 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
+    let pad = fly_pad();
+    let (mx, my) = (x - pad, y - pad);
     match msg {
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+            place_ime(hw);
+            return DefWindowProcW(hw, msg, wp, lp);
+        }
+        WM_IME_NOTIFY if matches!(wp, 0x0003 | 0x0005) => {
+            place_ime(hw);
+            return DefWindowProcW(hw, msg, wp, lp);
+        }
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
+            if IN_DIALOG.get() {
+                return 0;
+            }
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
             if k == Kind::Start && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
@@ -2180,42 +3926,59 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
                 read_nets();
                 let (w, h) = (sc(size(k).0), sc(size(k).1));
+                let (win_w, win_h) = (w + 2 * pad, h + 2 * pad);
                 // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
                 let (x, _) = FIN.get();
-                let y = pop_y(h);
+                let y = pop_y(h) - pad;
                 FIN.set((x, y));
-                SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+                if fly_glass() {
+                    capture_fly_backdrop(x, y, win_w, win_h);
+                    SetWindowPos(hw, null_mut(), x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                } else {
+                    SetWindowPos(hw, null_mut(), x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, win_w + 1, win_h + 1, rr(16), rr(16)), 1);
+                }
             }
             InvalidateRect(hw, null(), 0);
         }
         WM_MOUSEMOVE => {
             if let Some((t, down, _)) = TILE_GRAB.get() {
-                TILE_GRAB.set(Some((t, down, (x, y))));
+                TILE_GRAB.set(Some((t, down, (mx, my))));
+                InvalidateRect(hw, null(), 0);
+            }
+            if let Some((idx, down, _)) = START_GRAB.get() {
+                START_GRAB.set(Some((idx, down, (mx, my))));
                 InvalidateRect(hw, null(), 0);
             }
             if DRAG.get() != 0 {
                 let want = if DRAG.get() == 1 { Act::VolSlide } else { Act::BrightSlide };
                 if let Some((rc, a)) = rects(k).into_iter().find(|(_, a)| *a == want) {
-                    slide(a, x, rc);
+                    slide(a, mx, rc);
                 }
             }
-            let o = act_at(k, x, y).map(|a| a.1);
+            let o = act_at(k, mx, my).map(|a| a.1);
             if OVER.replace(o) != o || DRAG.get() != 0 {
                 InvalidateRect(hw, null(), 0);
             }
         }
         WM_LBUTTONDOWN => {
-            let hit = act_at(k, x, y);
+            let hit = act_at(k, mx, my);
             if CTX.with_borrow(|c| c.is_some()) && !matches!(hit, Some((_, Act::Ctx(_)))) {
                 CTX.set(None); // a click beside the open menu only closes it
             } else if let Some((rc, a)) = hit {
                 // a tile acts when the button comes up: until then it may be a drag
                 if let Act::Tile(i) = a {
-                    TILE_GRAB.set(Some((i, (x, y), (x, y))));
+                    TILE_GRAB.set(Some((i, (mx, my), (mx, my))));
                     SetCapture(hw);
+                } else if let (Kind::Start, Act::App(i)) = (k, a) {
+                    if start_view_is_grid() {
+                        START_GRAB.set(Some((i, (mx, my), (mx, my))));
+                        SetCapture(hw);
+                    } else {
+                        run_act(a, rc, mx);
+                    }
                 } else {
-                    run_act(a, rc, x);
+                    run_act(a, rc, mx);
                 }
             }
             if FLY.get().is_some() {
@@ -2223,8 +3986,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_RBUTTONUP => {
-            match (k, act_at(k, x, y)) {
+            match (k, act_at(k, mx, my)) {
                 (Kind::Start, Some((_, Act::App(i)))) => app_menu(hw, i, x, y),
+                (Kind::Start, Some((_, Act::StartRec(i)))) => {
+                    if let Some(&ai) = start_recommended_list().get(i) {
+                        app_menu_for_idx(hw, ai, x, y);
+                    }
+                }
                 (Kind::Start, Some((_, Act::Power(2)))) => {
                     let mut at = POINT { x, y };
                     ClientToScreen(hw, &mut at);
@@ -2232,12 +4000,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     return 0;
                 }
                 (Kind::Wifi, Some((_, Act::Net(_) | Act::NetOff))) if PASS.with_borrow(|p| p.is_none()) => {
-                    let i = if let Some((_, Act::Net(i))) = act_at(k, x, y) { i } else { NETS.with_borrow(|n| n.iter().position(|n| n.connected)).unwrap_or(0) };
+                    let i = if let Some((_, Act::Net(i))) = act_at(k, mx, my) { i } else { NETS.with_borrow(|n| n.iter().position(|n| n.connected)).unwrap_or(0) };
                     if let Some(ssid) = NETS.with_borrow(|n| n.get(i).map(|n| n.ssid.clone())) {
                         // keep the menu inside the panel
                         let (pw, ph) = (sc(size(k).0), sc(size(k).1));
                         let mh = sc(12 + CTX_ROW * ctx_items(&ssid).len() as i32);
-                        CTX.set(Some((ssid, x.min(pw - sc(CTX_W) - sc(8)).max(sc(8)), y.min(ph - mh - sc(8)).max(sc(8)), now_ms())));
+                        CTX.set(Some((ssid, mx.min(pw - sc(CTX_W) - sc(8)).max(sc(8)), my.min(ph - mh - sc(8)).max(sc(8)), now_ms())));
                     }
                 }
                 _ => {}
@@ -2245,13 +4013,31 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_LBUTTONUP => {
+            if let Some(g) = START_GRAB.take() {
+                ReleaseCapture();
+                let count = start_pinned_list().len();
+                if start_dragging(g) {
+                    if let Some(dst) = start_slot_under(mx, my, count, SCROLL.get()) {
+                        if dst != g.0 {
+                            start_pin_move(g.0, dst);
+                        }
+                    }
+                } else if g.0 < count {
+                    let slot_i = g.0.saturating_sub(SCROLL.get());
+                    let (l, t, rr, b) = start_slot_rect(slot_i);
+                    run_act(Act::App(g.0), r(l, t, rr, b), mx);
+                }
+                if FLY.get().is_some() {
+                    InvalidateRect(hw, null(), 0);
+                }
+            }
             if let Some(g) = TILE_GRAB.take() {
                 ReleaseCapture();
-                match tile_under(x, y) {
+                match tile_under(mx, my) {
                     // not moved: a click (a drag that came back to its own place does nothing)
-                    Some(i) if i == g.0 && !dragging((g.0, g.1, (x, y))) => {
-                        let (l, t) = tile_at(i);
-                        run_act(Act::Tile(i), r(l, t, l + 104, t + 76), x);
+                    Some(i) if i == g.0 && !dragging((g.0, g.1, (mx, my))) => {
+                        let (l, t, rr, b) = tile_rect(i);
+                        run_act(Act::Tile(i), r(l, t, rr, b), mx);
                     }
                     Some(i) if i != g.0 => set_order(moved(order(), g.0, i)),
                     _ => {}
@@ -2271,20 +4057,44 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_MOUSEWHEEL => {
             let up = (wp >> 16) as i16 > 0;
             match k {
-                Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
+                Kind::Quick | Kind::Audio => add_volume(if up { 2 } else { -2 }),
+                Kind::Start => {
+                    if start_view_is_grid() {
+                        let max_s = start_pinned_list().len().saturating_sub(START_PAGE);
+                        SCROLL.set(if up { SCROLL.get().saturating_sub(START_COLS) } else { (SCROLL.get() + START_COLS).min(max_s) });
+                    } else {
+                        let max_s = filtered().len().saturating_sub(ROWS);
+                        SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(max_s) });
+                    }
+                }
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
         }
-        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
-            // arrows move the row Enter opens; the list scrolls to keep it in view
-            let n = filtered().len();
-            if n > 0 {
-                let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
-                SEL.set(s);
-                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
-                InvalidateRect(hw, null(), 0);
+        WM_KEYDOWN if k == Kind::Start && matches!(wp as u16, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) => {
+            SEL_ACTIVE.set(true);
+            if start_view_is_grid() {
+                let n = start_pinned_list().len();
+                if n > 0 {
+                    let s = start_grid_move(SEL.get(), n, START_COLS, wp as u32);
+                    SEL.set(s);
+                    let cur_sc = SCROLL.get();
+                    if s < cur_sc {
+                        SCROLL.set((s / START_COLS) * START_COLS);
+                    } else if s >= cur_sc + START_PAGE {
+                        SCROLL.set(((s / START_COLS) + 1 - START_ROWS) * START_COLS);
+                    }
+                    InvalidateRect(hw, null(), 0);
+                }
+            } else if wp == VK_DOWN as usize || wp == VK_UP as usize {
+                // arrows move the row Enter opens; the list scrolls to keep it in view
+                let n = filtered().len();
+                if n > 0 {
+                    let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
+                    SEL.set(s);
+                    SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
+                    InvalidateRect(hw, null(), 0);
+                }
             }
         }
         WM_CHAR => {
@@ -2298,6 +4108,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     QUERY.set(String::new()); // Esc clears the search first, the next one closes
                     SCROLL.set(0);
                     SEL.set(0);
+                    SEL_ACTIVE.set(false);
+                } else if k == Kind::Start && START_ALL.get() {
+                    START_ALL.set(false);
+                    SCROLL.set(0);
+                    SEL.set(0);
+                    SEL_ACTIVE.set(false);
                 } else {
                     close();
                     return 0;
@@ -2355,7 +4171,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     });
                     SCROLL.set(0);
                     SEL.set(0);
+                    SEL_ACTIVE.set(QUERY.with_borrow(|q| !q.is_empty()));
                     find_loose_exes(hw);
+                    place_ime(hw);
                 }
             }
             InvalidateRect(hw, null(), 0);
@@ -2364,6 +4182,76 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         _ => return DefWindowProcW(hw, msg, wp, lp),
     }
     0
+}
+
+fn ime_anchor(text_w: i32, win_w: i32, left: i32, right_pad: i32, top: i32, bottom: i32) -> (POINT, POINT) {
+    let x = (left + text_w.max(0)).min((win_w - right_pad).max(left)) + 1;
+    (POINT { x, y: top }, POINT { x, y: bottom })
+}
+
+/// Anchors the IME composition & candidate window at the search caret so Chinese/Japanese IME popups open under the search box instead of screen (0, 0).
+unsafe fn place_ime(hw: HWND) {
+    use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
+    thread_local! {
+        static IN_IME: Cell<bool> = const { Cell::new(false) };
+    }
+    if IN_IME.replace(true) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_IME.set(false);
+        }
+    }
+    let _guard = Guard;
+    let Some(k) = FLY.get() else { return };
+    let text = match k {
+        Kind::Start => QUERY.with_borrow(|q| q.clone()),
+        Kind::Wifi => match PASS.with_borrow(|p| p.as_ref().map(|x| x.1.clone())) {
+            Some(p) => p,
+            None => return,
+        },
+        _ => return,
+    };
+    let mut rc: RECT = zeroed();
+    if GetClientRect(hw, &mut rc) == 0 {
+        return;
+    }
+    let f = CreateFontW(-sc(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+    let dc = GetDC(hw);
+    let old = SelectObject(dc, f);
+    let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if !text.is_empty() {
+        DrawTextW(dc, wide(&text).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(hw, dc);
+    DeleteObject(f);
+    let pad = fly_pad();
+    let inner_w = (rc.right - 2 * pad).max(sc(100));
+    let (mut comp_pos, mut cand_pos) = match k {
+        Kind::Start => ime_anchor(tr.right, inner_w, sc(68), sc(68), sc(26), sc(58)),
+        Kind::Wifi => ime_anchor(tr.right, inner_w, sc(24), sc(24), sc(94), sc(130)),
+        _ => return,
+    };
+    comp_pos.x += pad;
+    comp_pos.y += pad;
+    cand_pos.x += pad;
+    cand_pos.y += pad;
+    let imc = ImmGetContext(hw);
+    if imc.is_null() {
+        return;
+    }
+    let mut cf: COMPOSITIONFORM = zeroed();
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos = comp_pos;
+    ImmSetCompositionWindow(imc, &cf);
+    let mut cand: CANDIDATEFORM = zeroed();
+    cand.dwStyle = CFS_CANDIDATEPOS;
+    cand.ptCurrentPos = cand_pos;
+    ImmSetCandidateWindow(imc, &cand);
+    ImmReleaseContext(hw, imc);
 }
 
 #[cfg(test)]
@@ -2440,6 +4328,16 @@ mod tests {
         assert_eq!(score("calculator", ""), None);
         assert_eq!(score("v", "v"), Some(0)); // one-letter initials do not count, the prefix does
     }
+
+    #[test]
+    fn ime_anchor_stays_inside_search_box() {
+        let (c0, p0) = super::ime_anchor(0, 480, 64, 64, 26, 58);
+        assert_eq!((c0.x, c0.y, p0.x, p0.y), (65, 26, 65, 58));
+        let (c1, p1) = super::ime_anchor(80, 480, 64, 64, 26, 58);
+        assert_eq!((c1.x, c1.y, p1.x, p1.y), (145, 26, 145, 58));
+        let (c2, p2) = super::ime_anchor(900, 480, 64, 64, 26, 58);
+        assert_eq!((c2.x, c2.y, p2.x, p2.y), (417, 26, 417, 58));
+    }
 }
 
 #[cfg(test)]
@@ -2454,5 +4352,161 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+
+    #[test]
+    fn quick_bento_slots_do_not_overlap_and_stay_in_bounds() {
+        let slots: Vec<(i32, i32, i32, i32)> = (0..9).map(super::slot_rect).collect();
+        for (i, &(l, t, rr, b)) in slots.iter().enumerate() {
+            assert!(l >= 16 && rr <= super::QUICK_W - 16, "slot {i} x out of bounds: ({l}, {rr})");
+            assert!(t >= 56 && b <= super::SL_TOP - 10, "slot {i} y out of bounds: ({t}, {b})");
+            assert!(rr > l && b > t, "slot {i} degenerate");
+            for (j, &(l2, t2, r2, b2)) in slots.iter().enumerate().skip(i + 1) {
+                let overlap = l < r2 && rr > l2 && t < b2 && b > t2;
+                assert!(!overlap, "slots {i} and {j} overlap: {:?} vs {:?}", (l, t, rr, b), (l2, t2, r2, b2));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_grid_tests {
+    use super::{
+        move_pinned_order, parse_pinned_text, resolve_pinned_indices, start_grid_move,
+        start_recommended_indices, start_seed_indices, VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP,
+    };
+
+    #[test]
+    fn start_pinned_prefers_pinned_then_dock_and_skips_noise() {
+        let apps = vec![
+            ("Git".into(), "group:Git".into()),
+            ("Uninstall App".into(), r"C:\Apps\Uninstall.lnk".into()),
+            ("Notepad".into(), r"C:\Apps\Notepad.lnk".into()),
+            ("Chrome".into(), r"C:\Program Files\Google\Chrome\chrome.lnk".into()),
+            ("WeChat".into(), r"C:\Apps\WeChat.lnk".into()),
+            ("Hyper-V 快速创建".into(), r"C:\Apps\hyperv.lnk".into()),
+        ];
+        let pinned = vec![r"C:\Apps\WeChat.lnk".into()];
+        let dock = vec![r"C:\Program Files\Google\Chrome\chrome.exe".into()];
+        let res = start_seed_indices(&apps, &pinned, &dock, |name| if name == "notepad" { 5 } else { 0 }, 12);
+        // Group (0), Uninstall (1), and Hyper-V (5) are skipped; pinned WeChat (4) comes first, Notepad (2) & Chrome (3) included.
+        assert_eq!(res[0], 4);
+        assert!(res.contains(&2));
+        assert!(res.contains(&3));
+        assert!(!res.contains(&0));
+        assert!(!res.contains(&1));
+        assert!(!res.contains(&5));
+    }
+
+    #[test]
+    fn start_pinned_respects_user_order_and_never_backfills_after_init() {
+        let apps = vec![
+            ("Alpha".into(), r"C:\a.lnk".into()),
+            ("Beta".into(), r"C:\b.lnk".into()),
+            ("Gamma".into(), r"C:\c.lnk".into()),
+        ];
+        let pinned = vec![r"C:\c.lnk".into(), r"C:\a.lnk".into()];
+        assert_eq!(resolve_pinned_indices(&apps, &pinned), vec![2, 0]);
+        assert_eq!(resolve_pinned_indices(&apps, &[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn move_pinned_order_reorders_and_bounds_checks() {
+        let mut list: Vec<String> = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        assert!(move_pinned_order(&mut list, 0, 2));
+        assert_eq!(list, vec!["b", "c", "a", "d"]);
+        assert!(move_pinned_order(&mut list, 3, 1));
+        assert_eq!(list, vec!["b", "d", "c", "a"]);
+        assert!(!move_pinned_order(&mut list, 1, 1));
+        assert!(!move_pinned_order(&mut list, 10, 0));
+    }
+
+    #[test]
+    fn parse_pinned_file_distinguishes_uninitialized_from_explicit_empty() {
+        assert_eq!(parse_pinned_text(""), (false, Vec::<String>::new()));
+        assert_eq!(parse_pinned_text("\n  \n"), (false, Vec::<String>::new()));
+        assert_eq!(parse_pinned_text("# pinned\n"), (true, Vec::<String>::new()));
+        assert_eq!(
+            parse_pinned_text("# pinned\nC:\\a.lnk\nC:\\a.lnk\nC:\\b.exe\n"),
+            (true, vec!["C:\\a.lnk".into(), "C:\\b.exe".into()])
+        );
+    }
+
+    #[test]
+    fn start_recommended_picks_most_used_not_in_pinned() {
+        let apps = vec![
+            ("Pinned".into(), r"C:\a.lnk".into()),
+            ("Less".into(), r"C:\b.lnk".into()),
+            ("Frequent".into(), r"C:\c.lnk".into()),
+            ("Idle".into(), r"C:\d.lnk".into()),
+            ("Mid".into(), r"C:\e.lnk".into()),
+        ];
+        let recs = start_recommended_indices(&apps, &[0], |name| match name {
+            "frequent" => 20,
+            "mid" => 10,
+            "less" => 2,
+            _ => 0,
+        });
+        assert_eq!(recs, vec![2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn start_grid_navigation_moves_within_bounds() {
+        assert_eq!(start_grid_move(0, 14, 6, VK_LEFT as u32), 0);
+        assert_eq!(start_grid_move(0, 14, 6, VK_RIGHT as u32), 1);
+        assert_eq!(start_grid_move(0, 14, 6, VK_DOWN as u32), 6);
+        assert_eq!(start_grid_move(6, 14, 6, VK_UP as u32), 0);
+        assert_eq!(start_grid_move(10, 14, 6, VK_DOWN as u32), 13);
+        assert_eq!(start_grid_move(13, 14, 6, VK_RIGHT as u32), 13);
+    }
+
+    #[test]
+    fn fly_shell_cache_key_changes_with_rev_and_dims() {
+        let base = super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), true, false, (100, 200), 1);
+        assert_eq!(base, super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), true, false, (100, 200), 1));
+        assert_ne!(base, super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), true, false, (100, 200), 2));
+        assert_ne!(base, super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), false, false, (100, 200), 1));
+        assert_ne!(base, super::fly_shell_cache_key(624, 664, 12, 600, 640, 22.0f32.to_bits(), true, false, (100, 200), 1));
+    }
+
+    #[test]
+    fn quick_then_start_never_clips_in_glass_mode() {
+        use super::{close_now, init, toggle, win_dims, FLY_DIB, FH, FORCE_GLASS, Kind};
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetProcessDPIAware};
+        struct ResetForce(bool);
+        impl Drop for ResetForce {
+            fn drop(&mut self) {
+                FORCE_GLASS.set(self.0);
+                close_now();
+            }
+        }
+        unsafe {
+            SetProcessDPIAware();
+            init(GetModuleHandleW(std::ptr::null()));
+            let _guard = ResetForce(FORCE_GLASS.replace(true));
+            toggle(Kind::Quick);
+            let (qw, qh) = win_dims(Kind::Quick);
+            let mut qrc: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(FH.get(), &mut qrc), 0);
+            assert_eq!((qrc.right - qrc.left, qrc.bottom - qrc.top), (qw, qh));
+
+            close_now();
+            toggle(Kind::Start);
+            let (sw, sh) = win_dims(Kind::Start);
+            let mut src: RECT = std::mem::zeroed();
+            assert_ne!(GetWindowRect(FH.get(), &mut src), 0);
+            assert_eq!((src.right - src.left, src.bottom - src.top), (sw, sh), "Start window must not inherit Quick dimensions");
+            FLY_DIB.with_borrow(|fd| {
+                assert_eq!((fd.w, fd.h), (sw, sh), "FLY_DIB must match Start window size");
+                let pxs = std::slice::from_raw_parts(fd.bits, (sw * sh) as usize);
+                // Far-right edge (col 580 in 600px body + pad) & bottom power bar (row 610 + pad) must be non-transparent
+                let right_px = pxs[(200 * sw + (sw - 40)) as usize];
+                let bot_px = pxs[((sh - 30) * sw + (sw / 2)) as usize];
+                assert!((right_px >> 24) > 100, "right region alpha={}", right_px >> 24);
+                assert!((bot_px >> 24) > 100, "bottom region alpha={}", bot_px >> 24);
+            });
+        }
     }
 }

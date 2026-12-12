@@ -4,7 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
-use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
+use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent, VK_ESCAPE, VK_SHIFT}};
 
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 pub use winrust_common::style::{pal, ui_face};
@@ -124,11 +124,113 @@ pub fn font(px: i32, weight: i32, face: &str) -> isize {
 
 // ---------- window frame ----------
 
-/// Dark title bar in the bar's colours, rounded corners.
+/// Real Windows build number via ntdll `RtlGetVersion` (unaffected by compatibility shims).
+fn os_build() -> u32 {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+    unsafe {
+        let mut info: OsVersionInfoW = std::mem::zeroed();
+        info.size = size_of::<OsVersionInfoW>() as u32;
+        let nt = LoadLibraryW(w("ntdll.dll").as_ptr());
+        if !nt.is_null() {
+            if let Some(f) = GetProcAddress(nt, c"RtlGetVersion".as_ptr() as *const u8) {
+                let rtl: extern "system" fn(*mut OsVersionInfoW) -> i32 = std::mem::transmute(f);
+                if rtl(&mut info) == 0 && info.build > 0 {
+                    return info.build;
+                }
+            }
+        }
+        19041
+    }
+}
+
+/// Maps light/dark style and Windows build number to uxtheme ordinal 135 argument:
+/// - Win10 1903+ (`>= 18362`) and all Win11: `SetPreferredAppMode(3 = ForceLight, 2 = ForceDark)`
+/// - Win10 1809 (`< 18362`): `AllowDarkModeForApp(0 = FALSE, 1 = TRUE)`
+fn preferred_app_mode(light: bool, build: u32) -> i32 {
+    if build >= 18362 {
+        if light { 3 } else { 2 }
+    } else if light {
+        0
+    } else {
+        1
+    }
+}
+
+/// Win32 theme class names for `SysListView32` and its header across light and dark styles.
+fn list_themes(light: bool) -> (&'static str, &'static str) {
+    if light {
+        ("Explorer", "ItemsView")
+    } else {
+        ("DarkMode_Explorer", "DarkMode_ItemsView")
+    }
+}
+
+unsafe fn allow_dark_window(h: HWND, dark: bool) {
+    if h.is_null() { return; }
+    let m = LoadLibraryW(w("uxtheme.dll").as_ptr());
+    if m.is_null() { return; }
+    if let Some(f) = GetProcAddress(m, 133usize as *const u8) {
+        std::mem::transmute::<_, extern "system" fn(HWND, i32) -> i32>(f)(h, i32::from(dark));
+    }
+}
+
+/// Applies light/dark context menus and native scrollbars process-wide for Win10 & Win11.
+pub unsafe fn apply_app_mode(light: bool) {
+    let m = LoadLibraryW(w("uxtheme.dll").as_ptr());
+    if m.is_null() { return; }
+    let mode = preferred_app_mode(light, os_build());
+    if let Some(f) = GetProcAddress(m, 135usize as *const u8) {
+        std::mem::transmute::<_, extern "system" fn(i32) -> i32>(f)(mode);
+    }
+    if let Some(f) = GetProcAddress(m, 104usize as *const u8) {
+        std::mem::transmute::<_, extern "system" fn()>(f)(); // RefreshImmersiveColorPolicyState
+    }
+    if let Some(f) = GetProcAddress(m, 136usize as *const u8) {
+        std::mem::transmute::<_, extern "system" fn()>(f)(); // FlushMenuThemes
+    }
+}
+
+/// Applies light/dark native scrollbar & header themes to a `SysListView32`.
+pub unsafe fn apply_list_theme(list: HWND, light: bool) {
+    if list.is_null() { return; }
+    let (list_theme, hdr_theme) = list_themes(light);
+    allow_dark_window(list, !light);
+    SetWindowTheme(list, w(list_theme).as_ptr(), ptr::null());
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if !hdr.is_null() {
+        allow_dark_window(hdr, !light);
+        SetWindowTheme(hdr, w(hdr_theme).as_ptr(), ptr::null());
+    }
+    SendMessageW(list, 0x031A, 0, 0); // WM_THEMECHANGED
+    SetWindowPos(list, ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+/// Applies light/dark scrollbar/selection theme to a child `EDIT` control.
+pub unsafe fn style_edit_theme(edit: HWND) {
+    if edit.is_null() { return; }
+    let light = winrust_common::style::style().light();
+    allow_dark_window(edit, !light);
+    SetWindowTheme(edit, w(if light { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), ptr::null());
+}
+
+/// Dark/light title bar in the bar's colours, rounded corners (Win10 1903+ attr 19 fallback, 2004+ & Win11 attr 20).
 pub fn dark_title(h: HWND) {
     unsafe {
+        let light = winrust_common::style::style().light();
+        allow_dark_window(h, !light);
+        let dark = i32::from(!light);
+        if DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4) != 0 {
+            DwmSetWindowAttribute(h, 19, &dark as *const _ as _, 4);
+        }
         let set = |attr: u32, v: i32| { DwmSetWindowAttribute(h, attr, &v as *const _ as _, 4); };
-        set(20, !winrust_common::style::style().light() as i32); // immersive dark mode, except on the light style
         set(33, if winrust_common::style::style().square() { 1 } else { 2 }); // round corners, square in the terminal and tiling styles
         set(35, pal().bg as i32); // caption
         set(36, pal().text as i32); // caption text
@@ -136,23 +238,21 @@ pub fn dark_title(h: HWND) {
     }
 }
 
-/// Dark context menus / scrollbars for the whole process (uxtheme's unnamed exports 135 and 136). Missing = stays light.
+/// Context menus / native scrollbars for the whole process synced to the active light/dark style.
 pub fn dark_mode() {
-    unsafe {
-        let m = LoadLibraryW(w("uxtheme.dll").as_ptr());
-        if m.is_null() { return; }
-        if let Some(f) = GetProcAddress(m, 135usize as *const u8) { std::mem::transmute::<_, extern "system" fn(i32) -> i32>(f)(2); } // SetPreferredAppMode(ForceDark)
-        if let Some(f) = GetProcAddress(m, 136usize as *const u8) { std::mem::transmute::<_, extern "system" fn()>(f)(); } // FlushMenuThemes
-    }
+    unsafe { apply_app_mode(winrust_common::style::style().light()); }
 }
 
 /// The WinRust style changed (the topbar's broadcast): the lists take the new colours and font, everything repaints.
 pub unsafe fn restyle(h: HWND) {
+    dark_mode();
     unsafe extern "system" fn each(c: HWND, _: LPARAM) -> i32 {
         let mut cls = [0u16; 32];
         let n = GetClassNameW(c, cls.as_mut_ptr(), 32).max(0) as usize;
-        if String::from_utf16_lossy(&cls[..n]) == "SysListView32" {
-            style_list(c);
+        match String::from_utf16_lossy(&cls[..n]).as_str() {
+            "SysListView32" => style_list(c),
+            "Edit" => style_edit_theme(c),
+            _ => {}
         }
         1
     }
@@ -166,15 +266,13 @@ pub unsafe fn restyle(h: HWND) {
     // the window class was registered with the old background brush (shows while a pane resizes)
     let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(pal().bg) as isize);
     DeleteObject(old as HGDIOBJ);
-    RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
 }
 
-/// Dark list: themed scrollbars and header, own colours and font, taller rows.
+/// List styling: light/dark themed scrollbars and header, own colours and font, taller rows.
 pub fn style_list(list: HWND) {
     unsafe {
-        SetWindowTheme(list, w("DarkMode_Explorer").as_ptr(), ptr::null());
-        let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-        SetWindowTheme(hdr, w("DarkMode_ItemsView").as_ptr(), ptr::null());
+        apply_list_theme(list, winrust_common::style::style().light());
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
         SendMessageW(list, WM_SETFONT, font(14, 400, ui_face()) as usize, 1);
         row_height(list, true);
@@ -183,6 +281,13 @@ pub fn style_list(list: HWND) {
 }
 
 pub const ROW_H: i32 = 36;
+pub(crate) const LEFT_GUTTER: i32 = 18;
+const MARQUEE_TIMER_ID: usize = 0x4D51;
+const LVM_SCROLL_MSG: u32 = 0x1014;
+const LVM_GETSELECTIONMARK_MSG: u32 = 0x1042;
+const LVM_SETSELECTIONMARK_MSG: u32 = 0x1043;
+const LVM_GETITEMTEXTW_MSG: u32 = 0x1073;
+const LVM_GETVIEW_MSG: u32 = 0x108F;
 
 /// Details rows get ROW_H tall through an empty 1 px wide state image list (a row is as tall as its tallest image).
 /// Off for the thumbnail view, where a state image would take room next to every thumbnail.
@@ -194,9 +299,106 @@ pub fn row_height(list: HWND, on: bool) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailsClickZone {
+    NormalItem,
+    EmptyGutter,
+    BlankOnUnselectedRow(usize),
+}
+
+struct MarqueeState {
+    hwnd: HWND,
+    anchor_x: i32,
+    anchor_content_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    active: bool,
+    ctrl: bool,
+    shift: bool,
+    hit_row: Option<usize>,
+    initial_sel: Vec<bool>,
+    applied_sel: Vec<bool>,
+}
+
 thread_local! {
     static ROWHOT: Cell<isize> = const { Cell::new(-1) }; // list row under the pointer
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
+    static MARQUEE: RefCell<Option<MarqueeState>> = const { RefCell::new(None) };
+}
+
+/// Computes column 0 ("Name") width while reserving a right-hand open gutter for marquee selection.
+pub(crate) fn name_col_width(client_w: i32, rest_w: i32, min_name: i32, min_gutter: i32, max_gutter: i32) -> i32 {
+    let avail = client_w - rest_w;
+    if avail <= min_name {
+        return min_name;
+    }
+    let spare = avail - min_name;
+    let want_gutter = (spare / 3).clamp(min_gutter, max_gutter).min(spare);
+    avail - want_gutter
+}
+
+/// Classifies a left button press in Details view to decide whether to begin marquee selection or native item drag.
+pub(crate) fn classify_details_click(
+    x: i32,
+    row: Option<usize>,
+    selected: bool,
+    is_header: bool,
+    pill_left: i32,
+    content_right: i32,
+    pill_right: i32,
+) -> DetailsClickZone {
+    let Some(r) = row else {
+        return DetailsClickZone::EmptyGutter;
+    };
+    if is_header || x < pill_left || x >= pill_right {
+        return DetailsClickZone::EmptyGutter;
+    }
+    if selected || x <= content_right {
+        return DetailsClickZone::NormalItem;
+    }
+    DetailsClickZone::BlankOnUnselectedRow(r)
+}
+
+/// Returns inclusive `[lo, hi]` row indices intersecting the marquee rectangle in list content coordinates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn marquee_row_range(
+    y0: i32,
+    y1: i32,
+    row_h: i32,
+    count: usize,
+    rect_left: i32,
+    rect_right: i32,
+    pill_left: i32,
+    pill_right: i32,
+) -> Option<(usize, usize)> {
+    if count == 0 || row_h <= 0 || rect_right < pill_left || rect_left > pill_right {
+        return None;
+    }
+    let top = y0.min(y1);
+    let bot = y0.max(y1);
+    let max_y = count as i32 * row_h - 1;
+    if bot < 0 || top > max_y {
+        return None;
+    }
+    let lo = (top.max(0) / row_h) as usize;
+    let hi = (bot.min(max_y) / row_h) as usize;
+    (lo <= hi && hi < count).then_some((lo, hi))
+}
+
+/// Vertical auto-scroll step (px per tick) while dragging a marquee selection above or below the viewport.
+pub(crate) fn marquee_scroll_delta(cursor_y: i32, view_top: i32, view_bot: i32, step: i32) -> i32 {
+    if step <= 0 {
+        return 0;
+    }
+    if cursor_y < view_top {
+        let over = view_top - cursor_y;
+        -(step + over / 3).min(step * 4)
+    } else if cursor_y > view_bot {
+        let over = cursor_y - view_bot;
+        (step + over / 3).min(step * 4)
+    } else {
+        0
+    }
 }
 
 /// "Today, 09:48" / "Yesterday, 21:50" for recent files, the plain date otherwise.
@@ -254,6 +456,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 DeleteObject(f_big);
                 DeleteObject(f_txt);
             }
+            paint_marquee(list, dc);
             CDRF_DODEFAULT as isize
         }
         CDDS_ITEMPREPAINT => {
@@ -272,21 +475,25 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let b = CreateSolidBrush(listbg());
             FillRect(dc, &row_r, b);
             DeleteObject(b);
+            // columns from the header widths (left of the row = minus the horizontal scroll)
+            let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
+            let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
+            let pill_left = (x[0] + sc(LEFT_GUTTER)).max(sc(6));
+            let pill_right = (x[3] + cw[3] - sc(4)).min(cr.right - sc(6)).max(pill_left);
             if hdr {
                 // a date heading: only its name, in the accent colour, never highlighted
-                let x0 = r.left;
                 if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
                 SetBkMode(dc, TRANSPARENT as i32);
                 let of = SelectObject(dc, FONTS.get().0 as HFONT);
-                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
-                fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
+                text(dc, &name[1..], rc(x[0] + sc(26), r.top + sc(8), pill_right, r.bottom), pal().accent, DT_LEFT);
+                fill(dc, rc(x[0] + sc(26), r.bottom - 1, pill_right, r.bottom), pal().line, 0);
                 SelectObject(dc, of);
                 return CDRF_SKIPDEFAULT as isize;
             }
             let sel = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32 & (LVIS_SELECTED | LVIS_DROPHILITED) != 0; // or a drag is over it
             let hot = ROWHOT.get() == i as isize;
             let focus = GetFocus() == list;
-            let pill = rc(sc(6), r.top + sc(2), cr.right - sc(6), r.bottom - sc(2));
+            let pill = rc(pill_left, r.top + sc(2), pill_right, r.bottom - sc(2));
             let bg = match (sel, focus) {
                 (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
                 (true, false) => mix(listbg(), pal().text, 0.10),
@@ -295,13 +502,11 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             };
             if bg != listbg() { fill(dc, pill, bg, sc(10)); }
             if sel { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3)); }
-            // columns from the header widths (left of the row = minus the horizontal scroll)
-            let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
-            let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
             let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
+            let icon_x = x[0] + sc(26);
+            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, icon_x, (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
             if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
             let (f_name, f_det) = FONTS.get();
             SetBkMode(dc, TRANSPARENT as i32);
@@ -309,7 +514,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
             let shown = if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+            text(dc, &shown, rc(icon_x + iw + sc(10), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
             text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
@@ -323,12 +528,13 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     }
 }
 
-/// Name column takes what the other three leave, so the list never needs a horizontal scrollbar.
+/// Name column leaves open space on the right (before the scrollbar) while staying clear of a horizontal scrollbar.
 pub unsafe fn fit_columns(list: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(sc(200)) as isize);
+    let w0 = name_col_width(cr.right, rest, sc(200), sc(64), sc(120));
+    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, w0 as isize);
 }
 
 /// The list row under the pointer (-1: none), kept by the list's subclass.
@@ -345,63 +551,466 @@ unsafe fn redraw_row(list: HWND, i: isize) {
     }
 }
 
-/// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
-/// custom draw to its parent, the list, so the hook sits on the list.
-unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-    if m == WM_MOUSEMOVE {
-        // hover row for list_draw
-        let mut ht: LVHITTESTINFO = std::mem::zeroed();
-        ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
-        let i = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
-        let old = ROWHOT.replace(i);
-        if old != i {
-            redraw_row(h, old);
-            redraw_row(h, i);
-            let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
-            TrackMouseEvent(&mut tme);
-        }
-    } else if m == WM_MOUSELEAVE {
-        redraw_row(h, ROWHOT.replace(-1));
-    } else if m == WM_SETFOCUS || m == WM_KILLFOCUS {
-        InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
+unsafe fn is_details_view_in_sub(list: HWND) -> bool {
+    DefSubclassProc(list, LVM_GETVIEW_MSG, 0, 0) as u32 == 1 // LV_VIEW_DETAILS
+}
+
+unsafe fn is_header_row(list: HWND, row: usize) -> bool {
+    ST.with(|c| c.try_borrow().ok().is_some_and(|st| st.list == list && st.rows.get(row).is_some_and(|r| r.hdr)))
+}
+
+unsafe fn list_hdr_bottom(list: HWND) -> i32 {
+    let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    if hdr.is_null() || IsWindowVisible(hdr) == 0 {
+        return 0;
     }
-    if m == WM_NOTIFY {
-        let nm = &*(lp as *const NMCUSTOMDRAW);
-        let hdr = SendMessageW(h, LVM_GETHEADER, 0, 0) as HWND;
-        if nm.hdr.hwndFrom == hdr && nm.hdr.code == NM_CUSTOMDRAW {
-            return match nm.dwDrawStage {
-                CDDS_PREPAINT => {
-                    let b = CreateSolidBrush(pal().bg); // the bar behind the columns too
-                    FillRect(nm.hdc, &nm.rc, b);
-                    DeleteObject(b);
-                    CDRF_NOTIFYITEMDRAW as isize
-                }
-                CDDS_ITEMPREPAINT => {
-                    let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);
-                    let b = CreateSolidBrush(pal().bg);
-                    FillRect(dc, &r, b);
-                    DeleteObject(b);
-                    fill(dc, rc(r.right - 1, r.top + sc(8), r.right, r.bottom - sc(8)), pal().line, 0);
-                    let mut buf = [0u16; 128];
-                    let mut it: HDITEMW = std::mem::zeroed();
-                    it.mask = HDI_TEXT;
-                    it.pszText = buf.as_mut_ptr();
-                    it.cchTextMax = 128;
-                    SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
-                    let sorted = SORT_COL.load(Relaxed) == i;
-                    let arrow = if !sorted { "" } else if SORT_ASC.load(Relaxed) { "  \u{2191}" } else { "  \u{2193}" };
-                    let f = font(13, if sorted { 600 } else { 400 }, ui_face()) as HFONT;
-                    let of = SelectObject(dc, f);
-                    SetBkMode(dc, TRANSPARENT as i32);
-                    let align = if i == 3 { DT_RIGHT } else { DT_LEFT }; // the size column is right-aligned like its numbers
-                    text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(r.left + sc(10), r.top, r.right - sc(12), r.bottom), if sorted { pal().text } else { pal().dim }, align);
-                    SelectObject(dc, of);
-                    DeleteObject(f);
-                    CDRF_SKIPDEFAULT as isize
-                }
-                _ => 0,
-            };
+    let mut hr: RECT = std::mem::zeroed();
+    GetWindowRect(hdr, &mut hr);
+    let mut pt = POINT { x: hr.left, y: hr.bottom };
+    ScreenToClient(list, &mut pt);
+    pt.y.max(0)
+}
+
+unsafe fn details_metrics(list: HWND) -> (RECT, i32, i32, i32, i32, i32, i32) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    let hdr_bottom = list_hdr_bottom(list);
+    let count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+    let (r0_left, r0_top, row_h) = if count > 0 {
+        let mut r0 = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+        if SendMessageW(list, LVM_GETITEMRECT, 0, &mut r0 as *mut _ as isize) != 0 {
+            (r0.left, r0.top, (r0.bottom - r0.top).max(sc(ROW_H)))
+        } else {
+            (0, hdr_bottom, sc(ROW_H))
         }
+    } else {
+        (0, hdr_bottom, sc(ROW_H))
+    };
+    let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
+    let total_w: i32 = cw.iter().sum();
+    let pill_left = (r0_left + sc(LEFT_GUTTER)).max(sc(6));
+    let pill_right = (r0_left + total_w - sc(4)).min(cr.right - sc(6)).max(pill_left);
+    (cr, hdr_bottom, r0_left, r0_top, row_h, pill_left, pill_right)
+}
+
+unsafe fn row_display_name(list: HWND, row: usize) -> String {
+    if let Some(name) = ST.with(|c| {
+        c.try_borrow().ok().and_then(|st| {
+            (st.list == list).then(|| {
+                st.rows.get(row).map(|r| {
+                    let p = Path::new(&r.name);
+                    if p.is_absolute() {
+                        p.file_name().map_or_else(|| r.name.clone(), |n| n.to_string_lossy().into_owned())
+                    } else {
+                        r.name.clone()
+                    }
+                })
+            }).flatten()
+        })
+    }) {
+        return name;
+    }
+    let mut buf = [0u16; 260];
+    let mut it: LVITEMW = std::mem::zeroed();
+    it.iSubItem = 0;
+    it.pszText = buf.as_mut_ptr();
+    it.cchTextMax = buf.len() as i32;
+    let n = SendMessageW(list, LVM_GETITEMTEXTW_MSG, row, &mut it as *mut _ as isize).max(0) as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+unsafe fn row_content_right(list: HWND, row: usize, r0_left: i32, col0_w: i32) -> i32 {
+    let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
+    let (mut iw, mut ih) = (sc(16), sc(16));
+    if himl != 0 {
+        ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
+    }
+    let name = row_display_name(list, row);
+    let text_w = if name.is_empty() {
+        0
+    } else {
+        if FONTS.get().0 == 0 {
+            FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face())));
+        }
+        let wide_name = w(&name);
+        let dc = GetDC(list);
+        let old = SelectObject(dc, FONTS.get().0 as HFONT);
+        let mut sz: SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(dc, wide_name.as_ptr(), (wide_name.len().saturating_sub(1)) as i32, &mut sz);
+        SelectObject(dc, old);
+        ReleaseDC(list, dc);
+        sz.cx.max(0)
+    };
+    (r0_left + sc(26) + iw + sc(10) + text_w + sc(8)).min(r0_left + col0_w)
+}
+
+unsafe fn set_item_selected(list: HWND, i: usize, on: bool, focused: bool) {
+    let mut it: LVITEMW = std::mem::zeroed();
+    it.stateMask = LVIS_SELECTED | if focused { LVIS_FOCUSED } else { 0 };
+    it.state = (if on { LVIS_SELECTED } else { 0 }) | if focused { LVIS_FOCUSED } else { 0 };
+    SendMessageW(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
+}
+
+unsafe fn clear_all_selected(list: HWND) {
+    let mut it: LVITEMW = std::mem::zeroed();
+    it.stateMask = LVIS_SELECTED;
+    it.state = 0;
+    SendMessageW(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
+}
+
+unsafe fn compute_marquee_updates(
+    h: HWND,
+    anchor_x: i32,
+    anchor_content_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    ctrl: bool,
+    shift: bool,
+    initial_sel: &[bool],
+    applied_sel: &mut [bool],
+) {
+    let (_, _, _, r0_top, row_h, pill_left, pill_right) = details_metrics(h);
+    let left = anchor_x.min(cur_x);
+    let right = anchor_x.max(cur_x);
+    let range = marquee_row_range(anchor_content_y, cur_y - r0_top, row_h, applied_sel.len(), left, right, pill_left, pill_right);
+    for i in 0..applied_sel.len() {
+        let want = if is_header_row(h, i) {
+            false
+        } else {
+            let in_box = range.is_some_and(|(lo, hi)| i >= lo && i <= hi);
+            if ctrl {
+                initial_sel[i] ^ in_box
+            } else if shift {
+                initial_sel[i] || in_box
+            } else {
+                in_box
+            }
+        };
+        if want != applied_sel[i] {
+            set_item_selected(h, i, want, false);
+            applied_sel[i] = want;
+        }
+    }
+}
+
+/// Paints the translucent marquee selection box in Details view (`CDDS_POSTPAINT`).
+pub unsafe fn paint_marquee(list: HWND, dc: HDC) {
+    let box_rect = MARQUEE.with(|c| {
+        c.try_borrow().ok().and_then(|slot| {
+            let m = slot.as_ref().filter(|m| m.hwnd == list && m.active)?;
+            let (_, hdr_bottom, _, r0_top, _, _, _) = details_metrics(list);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(list, &mut cr);
+            let anchor_y = r0_top + m.anchor_content_y;
+            let l = m.anchor_x.min(m.cur_x).clamp(0, cr.right);
+            let r = m.anchor_x.max(m.cur_x).clamp(0, cr.right);
+            let t = anchor_y.min(m.cur_y).clamp(hdr_bottom, cr.bottom);
+            let b = anchor_y.max(m.cur_y).clamp(hdr_bottom, cr.bottom);
+            ((r - l) > 1 && (b - t) > 1).then_some(rc(l, t, r, b))
+        })
+    });
+    let Some(r) = box_rect else { return };
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let ac = pal().accent;
+    let argb_base = ((ac & 255) << 16) | (ac & 0xFF00) | ((ac >> 16) & 255);
+    let mut br: *mut GpSolidFill = ptr::null_mut();
+    let mut pen: *mut GpPen = ptr::null_mut();
+    let (x, y, wd, ht) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if GdipCreateSolidFill(0x3800_0000 | argb_base, &mut br) == 0 && !br.is_null() {
+        GdipFillRectangle(g, br as *mut GpBrush, x, y, wd, ht);
+        GdipDeleteBrush(br as *mut GpBrush);
+    }
+    if GdipCreatePen1(0xD800_0000 | argb_base, 1.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawRectangle(g, pen, x + 0.5, y + 0.5, (wd - 1.0).max(0.0), (ht - 1.0).max(0.0));
+        GdipDeletePen(pen);
+    }
+    GdipDeleteGraphics(g);
+}
+
+/// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. Also adds
+/// full-gutter Details marquee selection and clean header-aligned column hit-testing.
+unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    match m {
+        WM_LBUTTONDOWN if is_details_view_in_sub(h) => {
+            let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            let (_, hdr_bottom, r0_left, r0_top, _, pill_left, pill_right) = details_metrics(h);
+            if pt.y >= hdr_bottom {
+                let mut ht: LVHITTESTINFO = std::mem::zeroed();
+                ht.pt = pt;
+                let raw = SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+                let row = usize::try_from(raw).ok();
+                let (selected, is_hdr, content_right) = match row {
+                    Some(r) => {
+                        let sel = SendMessageW(h, LVM_GETITEMSTATE, r, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
+                        let hdr = is_header_row(h, r);
+                        let col0_w = SendMessageW(h, LVM_GETCOLUMNWIDTH, 0, 0) as i32;
+                        let cr_x = row_content_right(h, r, r0_left, col0_w);
+                        (sel, hdr, cr_x)
+                    }
+                    None => (false, false, pill_left),
+                };
+                let zone = classify_details_click(pt.x, row, selected, is_hdr, pill_left, content_right, pill_right);
+                if !matches!(zone, DetailsClickZone::NormalItem) {
+                    SetFocus(h);
+                    let count = SendMessageW(h, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+                    let initial_sel: Vec<bool> = (0..count)
+                        .map(|i| SendMessageW(h, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0)
+                        .collect();
+                    let applied_sel = initial_sel.clone();
+                    let hit_row = match zone {
+                        DetailsClickZone::BlankOnUnselectedRow(r) => Some(r),
+                        _ => None,
+                    };
+                    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                    MARQUEE.set(Some(MarqueeState {
+                        hwnd: h,
+                        anchor_x: pt.x,
+                        anchor_content_y: pt.y - r0_top,
+                        cur_x: pt.x,
+                        cur_y: pt.y,
+                        active: false,
+                        ctrl,
+                        shift,
+                        hit_row,
+                        initial_sel,
+                        applied_sel,
+                    }));
+                    SetCapture(h);
+                    return 0;
+                }
+            }
+        }
+        WM_MOUSEMOVE => {
+            let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            let active_drag = MARQUEE.with(|c| {
+                let Ok(mut slot) = c.try_borrow_mut() else { return None };
+                let m = slot.as_mut().filter(|m| m.hwnd == h)?;
+                m.cur_x = pt.x;
+                m.cur_y = pt.y;
+                if !m.active {
+                    let dx_th = GetSystemMetrics(SM_CXDRAG).max(4);
+                    let dy_th = GetSystemMetrics(SM_CYDRAG).max(4);
+                    let (_, _, _, r0_top, _, _, _) = details_metrics(h);
+                    let anchor_y = r0_top + m.anchor_content_y;
+                    if (pt.x - m.anchor_x).abs() >= dx_th || (pt.y - anchor_y).abs() >= dy_th {
+                        m.active = true;
+                        return Some((true, m.anchor_x, m.anchor_content_y, m.ctrl, m.shift, m.initial_sel.clone(), m.applied_sel.clone(), true));
+                    }
+                    return Some((false, 0, 0, false, false, Vec::new(), Vec::new(), false));
+                }
+                Some((true, m.anchor_x, m.anchor_content_y, m.ctrl, m.shift, m.initial_sel.clone(), m.applied_sel.clone(), false))
+            });
+            if let Some((active, anchor_x, anchor_content_y, ctrl, shift, initial_sel, mut applied_sel, became_active)) = active_drag {
+                if became_active {
+                    redraw_row(h, ROWHOT.replace(-1));
+                    SetTimer(h, MARQUEE_TIMER_ID, 30, None);
+                }
+                if active {
+                    compute_marquee_updates(h, anchor_x, anchor_content_y, pt.x, pt.y, ctrl, shift, &initial_sel, &mut applied_sel);
+                    MARQUEE.with(|c| {
+                        if let Ok(mut slot) = c.try_borrow_mut() {
+                            if let Some(m) = slot.as_mut().filter(|m| m.hwnd == h) {
+                                m.applied_sel = applied_sel;
+                            }
+                        }
+                    });
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+                return 0;
+            }
+            // hover row for list_draw (suppressed in left/right open gutters)
+            let i = if is_details_view_in_sub(h) {
+                let (_, hdr_bottom, _, _, _, pill_left, pill_right) = details_metrics(h);
+                if pt.y < hdr_bottom || pt.x < pill_left || pt.x >= pill_right {
+                    -1
+                } else {
+                    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+                    ht.pt = pt;
+                    SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize)
+                }
+            } else {
+                let mut ht: LVHITTESTINFO = std::mem::zeroed();
+                ht.pt = pt;
+                SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize)
+            };
+            let old = ROWHOT.replace(i);
+            if old != i {
+                redraw_row(h, old);
+                redraw_row(h, i);
+                let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                TrackMouseEvent(&mut tme);
+            }
+        }
+        WM_TIMER if wp == MARQUEE_TIMER_ID => {
+            let mut pt: POINT = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            ScreenToClient(h, &mut pt);
+            let (cr, hdr_bottom, _, _, row_h, _, _) = details_metrics(h);
+            let dy = marquee_scroll_delta(pt.y, hdr_bottom, cr.bottom, (row_h / 2).max(12));
+            if dy != 0 {
+                SendMessageW(h, LVM_SCROLL_MSG, 0, dy as isize);
+            }
+            let snap = MARQUEE.with(|c| {
+                let Ok(mut slot) = c.try_borrow_mut() else { return None };
+                let m = slot.as_mut().filter(|m| m.hwnd == h && m.active)?;
+                m.cur_x = pt.x;
+                m.cur_y = pt.y;
+                Some((m.anchor_x, m.anchor_content_y, m.ctrl, m.shift, m.initial_sel.clone(), m.applied_sel.clone()))
+            });
+            if let Some((anchor_x, anchor_content_y, ctrl, shift, initial_sel, mut applied_sel)) = snap {
+                compute_marquee_updates(h, anchor_x, anchor_content_y, pt.x, pt.y, ctrl, shift, &initial_sel, &mut applied_sel);
+                MARQUEE.with(|c| {
+                    if let Ok(mut slot) = c.try_borrow_mut() {
+                        if let Some(m) = slot.as_mut().filter(|m| m.hwnd == h) {
+                            m.applied_sel = applied_sel;
+                        }
+                    }
+                });
+                InvalidateRect(h, ptr::null(), 0);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let finished = MARQUEE.with_borrow_mut(|slot| slot.take().filter(|m| m.hwnd == h));
+            if let Some(m) = finished {
+                KillTimer(h, MARQUEE_TIMER_ID);
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                if m.active {
+                    InvalidateRect(h, ptr::null(), 0);
+                } else if let Some(row) = m.hit_row {
+                    let count = m.initial_sel.len();
+                    if m.shift && count > 0 {
+                        let mark = SendMessageW(h, LVM_GETSELECTIONMARK_MSG, 0, 0);
+                        let anchor = usize::try_from(mark).ok().filter(|&a| a < count).unwrap_or(row);
+                        if !m.ctrl {
+                            clear_all_selected(h);
+                        }
+                        for idx in anchor.min(row)..=anchor.max(row) {
+                            if !is_header_row(h, idx) {
+                                set_item_selected(h, idx, true, idx == row);
+                            }
+                        }
+                        if mark < 0 || (mark as usize) >= count {
+                            SendMessageW(h, LVM_SETSELECTIONMARK_MSG, 0, anchor as isize);
+                        }
+                    } else if m.ctrl {
+                        let cur = m.initial_sel.get(row).copied().unwrap_or(false);
+                        set_item_selected(h, row, !cur, true);
+                        SendMessageW(h, LVM_SETSELECTIONMARK_MSG, 0, row as isize);
+                    } else {
+                        clear_all_selected(h);
+                        set_item_selected(h, row, true, true);
+                        SendMessageW(h, LVM_SETSELECTIONMARK_MSG, 0, row as isize);
+                    }
+                } else if !m.ctrl && !m.shift {
+                    clear_all_selected(h);
+                }
+                return 0;
+            }
+        }
+        WM_CAPTURECHANGED => {
+            let cleared = MARQUEE.with_borrow_mut(|slot| {
+                if slot.as_ref().is_some_and(|m| m.hwnd == h) {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
+            if let Some(m) = cleared {
+                KillTimer(h, MARQUEE_TIMER_ID);
+                if m.active {
+                    InvalidateRect(h, ptr::null(), 0);
+                }
+            }
+        }
+        WM_KEYDOWN if wp as u32 == VK_ESCAPE as u32 => {
+            let cancelled = MARQUEE.with_borrow_mut(|slot| {
+                if slot.as_ref().is_some_and(|m| m.hwnd == h && m.active) {
+                    slot.take()
+                } else {
+                    None
+                }
+            });
+            if let Some(m) = cancelled {
+                KillTimer(h, MARQUEE_TIMER_ID);
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                for (i, &want) in m.initial_sel.iter().enumerate() {
+                    if want != m.applied_sel[i] {
+                        set_item_selected(h, i, want, false);
+                    }
+                }
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
+        }
+        WM_RBUTTONDOWN | WM_LBUTTONDBLCLK if is_details_view_in_sub(h) => {
+            let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            let (cr, hdr_bottom, _, _, _, pill_left, pill_right) = details_metrics(h);
+            if pt.y >= hdr_bottom && pt.x < pill_left {
+                if m == WM_RBUTTONDOWN {
+                    clear_all_selected(h);
+                }
+                let mx = (pill_right + sc(4)).min((cr.right - 1).max(0)) as u16 as isize;
+                let my = (pt.y as u16 as isize) << 16;
+                return DefSubclassProc(h, m, wp, my | mx);
+            }
+        }
+        WM_MOUSELEAVE => {
+            redraw_row(h, ROWHOT.replace(-1));
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            InvalidateRect(h, ptr::null(), 0); // the selection is accent-coloured only while the list has the focus
+        }
+        WM_NOTIFY => {
+            let nm = &*(lp as *const NMCUSTOMDRAW);
+            let hdr = SendMessageW(h, LVM_GETHEADER, 0, 0) as HWND;
+            if nm.hdr.hwndFrom == hdr && nm.hdr.code == NM_CUSTOMDRAW {
+                return match nm.dwDrawStage {
+                    CDDS_PREPAINT => {
+                        let b = CreateSolidBrush(pal().bg); // the bar behind the columns too
+                        FillRect(nm.hdc, &nm.rc, b);
+                        DeleteObject(b);
+                        CDRF_NOTIFYITEMDRAW as isize
+                    }
+                    CDDS_ITEMPREPAINT => {
+                        let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);
+                        let b = CreateSolidBrush(pal().bg);
+                        FillRect(dc, &r, b);
+                        DeleteObject(b);
+                        fill(dc, rc(r.right - 1, r.top + sc(8), r.right, r.bottom - sc(8)), pal().line, 0);
+                        let mut buf = [0u16; 128];
+                        let mut it: HDITEMW = std::mem::zeroed();
+                        it.mask = HDI_TEXT;
+                        it.pszText = buf.as_mut_ptr();
+                        it.cchTextMax = 128;
+                        SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
+                        let sorted = SORT_COL.load(Relaxed) == i;
+                        let arrow = if !sorted { "" } else if SORT_ASC.load(Relaxed) { "  \u{2191}" } else { "  \u{2193}" };
+                        let f = font(13, if sorted { 600 } else { 400 }, ui_face()) as HFONT;
+                        let of = SelectObject(dc, f);
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        let align = if i == 3 { DT_RIGHT } else { DT_LEFT }; // the size column is right-aligned like its numbers
+                        let pad_l = if i == 0 { sc(26) } else { sc(10) };
+                        text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(r.left + pad_l, r.top, r.right - sc(12), r.bottom), if sorted { pal().text } else { pal().dim }, align);
+                        SelectObject(dc, of);
+                        DeleteObject(f);
+                        CDRF_SKIPDEFAULT as isize
+                    }
+                    _ => 0,
+                };
+            }
+        }
+        _ => {}
     }
     DefSubclassProc(h, m, wp, lp)
 }
@@ -1055,5 +1664,283 @@ mod nav_tests {
         assert_eq!(nav_clamp(0, 50, 900, 400), 50);
         assert_eq!(nav_clamp(480, 50, 900, 400), 500);
         assert_eq!(nav_clamp(500, 0, 300, 400), 0); // everything fits
+    }
+
+    #[test]
+    fn win10_and_win11_theme_mapping() {
+        use super::{list_themes, os_build, preferred_app_mode};
+        // Win10 1809 (build 17763): AllowDarkModeForApp(BOOL) -> 0 light, 1 dark
+        assert_eq!(preferred_app_mode(true, 17763), 0);
+        assert_eq!(preferred_app_mode(false, 17763), 1);
+        // Win10 1903..22H2 (18362, 19045) & Win11 (22000, 22631, 26100): SetPreferredAppMode -> 3 ForceLight, 2 ForceDark
+        for build in [18362, 19045, 22000, 22631, 26100] {
+            assert_eq!(preferred_app_mode(true, build), 3, "build {build} light");
+            assert_eq!(preferred_app_mode(false, build), 2, "build {build} dark");
+        }
+        assert_eq!(list_themes(true), ("Explorer", "ItemsView"));
+        assert_eq!(list_themes(false), ("DarkMode_Explorer", "DarkMode_ItemsView"));
+        assert!(os_build() >= 10240);
+    }
+
+    #[test]
+    fn scrollbar_theme_follows_light_and_dark_mode() {
+        use super::*;
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            });
+            let inst = GetModuleHandleW(ptr::null());
+            let cls = w("RxSbTestHost");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: inst,
+                lpszClassName: cls.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            let parent = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                cls.as_ptr(),
+                w("sb-test").as_ptr(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                -16000,
+                -16000,
+                340,
+                260,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                inst,
+                ptr::null(),
+            );
+            assert!(!parent.is_null());
+            let list = CreateWindowExW(
+                0,
+                w("SysListView32").as_ptr(),
+                ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LVS_REPORT | LVS_OWNERDATA,
+                0,
+                0,
+                340,
+                260,
+                parent,
+                ptr::null_mut(),
+                inst,
+                ptr::null(),
+            );
+            assert!(!list.is_null());
+            let mut col: LVCOLUMNW = std::mem::zeroed();
+            let mut hdr = w("Name");
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            col.pszText = hdr.as_mut_ptr();
+            col.cx = 280;
+            SendMessageW(list, LVM_INSERTCOLUMNW, 0, &col as *const _ as isize);
+            SendMessageW(list, LVM_SETITEMCOUNT, 200, 0);
+            ShowWindow(parent, SW_SHOWNOACTIVATE);
+            UpdateWindow(list);
+
+            let sample_vscroll_luma = |light: bool| -> f32 {
+                apply_app_mode(light);
+                apply_list_theme(list, light);
+                let mut wr: RECT = std::mem::zeroed();
+                let mut cr: RECT = std::mem::zeroed();
+                GetWindowRect(list, &mut wr);
+                GetClientRect(list, &mut cr);
+                let w_px = (wr.right - wr.left).max(1);
+                let h_px = (wr.bottom - wr.top).max(1);
+                let sb_left = cr.right.clamp(0, w_px - 2);
+                let sb_w = (w_px - sb_left).max(1);
+                let sdc = GetDC(ptr::null_mut());
+                let mdc = CreateCompatibleDC(sdc);
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w_px,
+                    biHeight: -h_px,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                };
+                let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+                let bmp = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+                let old = SelectObject(mdc, bmp as _);
+                let pxs = std::slice::from_raw_parts_mut(bits as *mut u32, (w_px * h_px) as usize);
+                pxs.fill(0x0080_8080);
+                // PRF_NONCLIENT (0x02) | PRF_CLIENT (0x04) | PRF_ERASEBKGND (0x08)
+                SendMessageW(list, 0x0317, mdc as usize, 0x0E);
+                let y0 = h_px / 3;
+                let y1 = (h_px * 2) / 3;
+                let x0 = sb_left + sb_w / 4;
+                let x1 = (sb_left + (sb_w * 3) / 4).max(x0 + 1).min(w_px);
+                let mut sum = 0.0f64;
+                let mut cnt = 0u64;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let p = pxs[(y * w_px + x) as usize];
+                        let r = ((p >> 16) & 0xFF) as f64;
+                        let g = ((p >> 8) & 0xFF) as f64;
+                        let b = (p & 0xFF) as f64;
+                        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        cnt += 1;
+                    }
+                }
+                SelectObject(mdc, old);
+                DeleteObject(bmp as _);
+                DeleteDC(mdc);
+                ReleaseDC(ptr::null_mut(), sdc);
+                (sum / cnt.max(1) as f64) as f32
+            };
+
+            let dark1 = sample_vscroll_luma(false);
+            let light = sample_vscroll_luma(true);
+            let dark2 = sample_vscroll_luma(false);
+            let build = os_build();
+            eprintln!("rust-explorer scrollbar check (OS build {build}): dark1={dark1:.1}, light={light:.1}, dark2={dark2:.1}");
+            assert!(dark1 < 100.0, "expected dark scrollbar < 100, got {dark1}");
+            assert!(light > 170.0, "expected light scrollbar > 170, got {light}");
+            assert!(dark2 < 100.0, "expected dark2 scrollbar < 100, got {dark2}");
+
+            DestroyWindow(parent);
+            UnregisterClassW(cls.as_ptr(), inst);
+            dark_mode();
+        }
+    }
+
+    #[test]
+    fn name_col_width_reserves_marquee_gutter_without_squishing() {
+        use super::name_col_width;
+        // Wide window (client=1000, rest=396): avail=604, spare=404, 404/3=134 -> clamped to max_gutter=120 => col0=484
+        assert_eq!(name_col_width(1000, 396, 200, 64, 120), 484);
+        // Medium window (client=700, rest=396): avail=304, spare=104, 104/3=34 -> min_gutter=64 => col0=240
+        assert_eq!(name_col_width(700, 396, 200, 64, 120), 240);
+        // Very narrow window (client=550, rest=396): avail=154 <= min_name=200 => clamps to 200
+        assert_eq!(name_col_width(550, 396, 200, 64, 120), 200);
+    }
+
+    #[test]
+    fn classify_details_click_distinguishes_gutters_blank_and_items() {
+        use super::{DetailsClickZone, classify_details_click};
+        assert_eq!(classify_details_click(10, Some(0), false, false, 18, 180, 600), DetailsClickZone::EmptyGutter);
+        assert_eq!(classify_details_click(610, Some(0), false, false, 18, 180, 600), DetailsClickZone::EmptyGutter);
+        assert_eq!(classify_details_click(100, None, false, false, 18, 180, 600), DetailsClickZone::EmptyGutter);
+        assert_eq!(classify_details_click(100, Some(2), false, true, 18, 180, 600), DetailsClickZone::EmptyGutter);
+        assert_eq!(classify_details_click(100, Some(3), false, false, 18, 180, 600), DetailsClickZone::NormalItem);
+        assert_eq!(classify_details_click(250, Some(3), false, false, 18, 180, 600), DetailsClickZone::BlankOnUnselectedRow(3));
+        // Already-selected row stays draggable from anywhere inside the row pill
+        assert_eq!(classify_details_click(250, Some(3), true, false, 18, 180, 600), DetailsClickZone::NormalItem);
+    }
+
+    #[test]
+    fn marquee_row_range_and_scroll_delta_work_across_bounds() {
+        use super::{marquee_row_range, marquee_scroll_delta};
+        // Normal downward & reverse upward drags
+        assert_eq!(marquee_row_range(10, 90, 36, 10, 50, 200, 18, 600), Some((0, 2)));
+        assert_eq!(marquee_row_range(90, 10, 36, 10, 50, 200, 18, 600), Some((0, 2)));
+        // Drag purely in the right gutter outside pill_right selects no rows
+        assert_eq!(marquee_row_range(10, 90, 36, 10, 620, 680, 18, 600), None);
+        // Drag below the last item ignores trailing empty space cleanly
+        assert_eq!(marquee_row_range(100, 600, 36, 5, 10, 300, 18, 600), Some((2, 4)));
+        assert_eq!(marquee_row_range(300, 600, 36, 5, 10, 300, 18, 600), None);
+        // Auto-scroll speed scales smoothly outside viewport
+        assert_eq!(marquee_scroll_delta(100, 28, 300, 18), 0);
+        assert!(marquee_scroll_delta(10, 28, 300, 18) < 0);
+        assert!(marquee_scroll_delta(330, 28, 300, 18) > 0);
+    }
+
+    #[test]
+    fn details_list_right_gutter_hittest_is_empty() {
+        use super::*;
+        unsafe {
+            init_scale();
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            });
+            let inst = GetModuleHandleW(ptr::null());
+            let cls = w("RxGutterTestHost");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: inst,
+                lpszClassName: cls.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            let parent = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                cls.as_ptr(),
+                w("gutter-test").as_ptr(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                -16000,
+                -16000,
+                900,
+                320,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                inst,
+                ptr::null(),
+            );
+            assert!(!parent.is_null());
+            let list = CreateWindowExW(
+                0,
+                w("SysListView32").as_ptr(),
+                ptr::null(),
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA,
+                0,
+                0,
+                900,
+                320,
+                parent,
+                ptr::null_mut(),
+                inst,
+                ptr::null(),
+            );
+            assert!(!list.is_null());
+            for (idx, width) in [360, 160, 140, 96].into_iter().enumerate() {
+                let mut col: LVCOLUMNW = std::mem::zeroed();
+                let mut hdr = w("Col");
+                col.mask = LVCF_TEXT | LVCF_WIDTH;
+                col.pszText = hdr.as_mut_ptr();
+                col.cx = width;
+                SendMessageW(list, LVM_INSERTCOLUMNW, idx, &col as *const _ as isize);
+            }
+            SendMessageW(list, LVM_SETITEMCOUNT, 10, 0);
+            style_list(list);
+            fit_columns(list);
+            ShowWindow(parent, SW_SHOWNOACTIVATE);
+            UpdateWindow(list);
+            let col_total: i32 = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(list, &mut cr);
+            assert!(cr.right - col_total >= sc(64), "expected right gutter >= 64px, got {} (cr={}, total={})", cr.right - col_total, cr.right, col_total);
+
+            let mut r0 = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+            SendMessageW(list, LVM_GETITEMRECT, 0, &mut r0 as *mut _ as isize);
+            let mut r2 = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+            SendMessageW(list, LVM_GETITEMRECT, 2, &mut r2 as *mut _ as isize);
+            let mid_y = (r0.top + r0.bottom) / 2;
+
+            let mut ht_in: LVHITTESTINFO = std::mem::zeroed();
+            ht_in.pt = POINT { x: 40, y: mid_y };
+            assert_eq!(SendMessageW(list, LVM_HITTEST, 0, &mut ht_in as *mut _ as isize), 0);
+
+            let mut ht_out: LVHITTESTINFO = std::mem::zeroed();
+            ht_out.pt = POINT { x: col_total + 12, y: mid_y };
+            assert_eq!(SendMessageW(list, LVM_HITTEST, 0, &mut ht_out as *mut _ as isize), -1);
+
+            // Real subclassed mouse messages + right-gutter marquee drag across rows 0..=2 must not crash and must select them
+            let pack = |x: i32, y: i32| ((y as u16 as isize) << 16) | (x as u16 as isize);
+            SendMessageW(list, WM_MOUSEMOVE, 0, pack(col_total + 12, mid_y));
+            assert_eq!(row_hot(), -1);
+            SendMessageW(list, WM_LBUTTONDOWN, 1, pack(col_total + 12, mid_y));
+            SendMessageW(list, WM_MOUSEMOVE, 1, pack(120, (r2.top + r2.bottom) / 2));
+            SendMessageW(list, WM_LBUTTONUP, 0, pack(120, (r2.top + r2.bottom) / 2));
+            for idx in 0..=2usize {
+                assert_ne!(SendMessageW(list, LVM_GETITEMSTATE, idx, LVIS_SELECTED as isize) & LVIS_SELECTED as isize, 0, "row {idx} should be marquee-selected");
+            }
+            assert_eq!(SendMessageW(list, LVM_GETITEMSTATE, 3, LVIS_SELECTED as isize) & LVIS_SELECTED as isize, 0);
+
+            DestroyWindow(parent);
+            UnregisterClassW(cls.as_ptr(), inst);
+            dark_mode();
+        }
     }
 }

@@ -30,13 +30,14 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
+mod fences; // desktop organizer fences (virtual groups, folder portals, auto-organize)
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
 const CLR_NONE: isize = 0xFFFF_FFFF; // list background / text background: let the parent's wallpaper show through
 thread_local! { static WALL: std::cell::Cell<(isize, i32, i32)> = const { std::cell::Cell::new((0, 0, 0)) }; } // (HBITMAP, w, h)
 /// The virtual screen (every monitor): x, y, width, height. The desktop window covers it so each monitor gets its wallpaper.
-fn virt() -> (i32, i32, i32, i32) {
+pub(crate) fn virt() -> (i32, i32, i32, i32) {
     unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) }
 }
 /// The desktop's icon list covers every monitor (#125); the icons then keep to the monitors' areas (desk::Grid).
@@ -104,7 +105,7 @@ fn saved_place() -> Option<(bool, RECT)> {
 /// The bar's actual edge wins over a stale work area left by its previous position.
 fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::Style, autohide: bool, b: RECT, sh: i32) -> (i32, i32) {
     use winrust_common::style::{Side, Style};
-    if autohide || (theme == Style::Dock && side == Side::Bottom) { return (0, 0); }
+    if autohide { return (0, 0); }
     if side == Side::Top || (side == Side::Bottom && theme == Style::Tiling) {
         (b.bottom.max(0), 0)
     } else if side == Side::Bottom {
@@ -114,35 +115,77 @@ fn bar_strips(side: winrust_common::style::Side, theme: winrust_common::style::S
     }
 }
 
+/// Computes `(top_strip, bottom_strip)` while filtering out hidden/offscreen animations and Glass/Clear magnification padding.
+#[allow(clippy::too_many_arguments)]
+fn effective_bar_strips(
+    side: winrust_common::style::Side,
+    theme: winrust_common::style::Style,
+    autohide: bool,
+    bar_visible: bool,
+    b: RECT,
+    fallback: (i32, i32),
+    sw: i32,
+    sh: i32,
+    max_dock_strip: i32,
+) -> (i32, i32) {
+    use winrust_common::style::{Side, Style};
+    if autohide {
+        return (0, 0);
+    }
+    if !bar_visible || b.right <= 0 || b.left >= sw || b.bottom <= 0 || b.top >= sh {
+        return fallback;
+    }
+    if matches!(theme, Style::Dock | Style::Glass | Style::Clear) {
+        let max_fb = (sh / 4).max(1);
+        if side == Side::Top && fallback.0 > 0 && fallback.0 <= max_fb {
+            return (fallback.0, 0);
+        }
+        if side == Side::Bottom && fallback.1 > 0 && fallback.1 <= max_fb {
+            return (0, fallback.1);
+        }
+        let (t, bot) = bar_strips(side, theme, autohide, b, sh);
+        return (t.min(max_dock_strip), bot.min(max_dock_strip));
+    }
+    bar_strips(side, theme, autohide, b, sh)
+}
+
 /// What the bar reserves at the top and bottom of the screen.
-fn work_strips() -> (i32, i32) {
+pub(crate) fn work_strips() -> (i32, i32) {
     let mut r: RECT = unsafe { std::mem::zeroed() };
     if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as *mut _, 0) } == 0 { return (0, 0); }
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let fallback = (r.top.max(0), (sh - r.bottom).max(0));
     let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
     if bar.is_null() { return fallback; }
     use winrust_common::style;
     let mut b: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetWindowRect(bar, &mut b) } == 0 { return fallback; }
-    bar_strips(style::side(), style::style(), style::autohide(), b, sh)
+    let visible = unsafe { IsWindowVisible(bar) != 0 };
+    effective_bar_strips(style::side(), style::style(), style::autohide(), visible, b, fallback, sw, sh, ui::sc(68))
 }
 /// What a side bar covers on the left and right (#295).
-fn desk_sides() -> (i32, i32) {
+pub(crate) fn desk_sides() -> (i32, i32) {
     use winrust_common::style::{self, Side};
     let bar = unsafe { FindWindowW(w("topbar").as_ptr(), ptr::null()) };
     let mut b: RECT = unsafe { std::mem::zeroed() };
-    if bar.is_null() || style::autohide() || unsafe { GetWindowRect(bar, &mut b) } == 0 { return (0, 0); }
+    if bar.is_null() || style::autohide() || unsafe { IsWindowVisible(bar) == 0 || GetWindowRect(bar, &mut b) == 0 } {
+        return (0, 0);
+    }
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    if b.right <= 0 || b.left >= sw {
+        return (0, 0);
+    }
+    let max_side = (sw / 4).max(1);
     match style::side() {
-        Side::Left => (b.right.max(0), 0),
-        Side::Right => (0, (unsafe { GetSystemMetrics(SM_CXSCREEN) } - b.left).max(0)),
+        Side::Left => (b.right.clamp(0, max_side), 0),
+        Side::Right => (0, (sw - b.left).clamp(0, max_side)),
         _ => (0, 0),
     }
 }
 /// Margins of the desktop's icon list, from the bar's real size: its reserved strip (any height, top or bottom).
 /// The dock style reserves nothing but floats over the bottom edge, so it gets a fixed gap while topbar runs.
-fn desk_top() -> i32 { work_strips().0 + ui::sc(8) }
-fn desk_bottom() -> i32 {
+pub(crate) fn desk_top() -> i32 { work_strips().0 + ui::sc(8) }
+pub(crate) fn desk_bottom() -> i32 {
     let (top, reserved) = work_strips();
     if reserved > 0 { return reserved + ui::sc(4); }
     if top > 0 { return 0; } // a top bar leaves the bottom edge available for desktop icons
@@ -156,12 +199,13 @@ static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> =
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
+static DESK_LIST_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// The Recycle Bin's shell address: the name of its row on the desktop.
-const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+pub(crate) const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 fn is_bin(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n| n == BIN) }
 /// Whether the bin holds anything: 0 not known yet, 1 empty, 2 full. Asked off the UI thread (a big bin is slow to count).
-static BIN_FULL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) static BIN_FULL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static BIN_ASKING: AtomicBool = AtomicBool::new(false);
 thread_local! { static BIN_SHOWN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
 /// The desktop's 2 s timer: the bin icon turns empty / full when its contents change, whoever emptied or filled it.
@@ -179,7 +223,8 @@ fn follow_bin(list: HWND) {
     let i = ST.with_borrow_mut(|st| st.rows.iter_mut().position(|r| r.name == BIN).inspect(|&i| st.rows[i].icon = -1));
     if let Some(i) = i { put(list, LVM_REDRAWITEMS, i, i as isize); }
 }
-struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
+#[derive(Clone)]
+pub(crate) struct Row { pub(crate) name: String, pub(crate) dir: bool, pub(crate) size: u64, pub(crate) time: u64, icon: i32, thumb: i32, pub(crate) hdr: bool } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
 
 /// Back / forward trail of visited folders (one for the whole window, not per tab).
 #[derive(Default)]
@@ -195,9 +240,9 @@ impl Hist {
     fn forward(&mut self) -> Option<PathBuf> { if self.pos + 1 < self.v.len() { self.pos += 1; Some(self.v[self.pos].clone()) } else { None } }
 }
 
-struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, active: usize, hist: Hist }
+pub(crate) struct State { pub(crate) list: HWND, tab: HWND, edit: HWND, pub(crate) dir: PathBuf, pub(crate) rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, active: usize, hist: Hist }
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
+    pub(crate) static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -317,14 +362,14 @@ fn add_headers(rows: &mut Vec<Row>) {
 }
 
 /// Explorer's "Type" column in short form: "File folder", "TXT file", "File".
-fn type_text(name: &str, dir: bool) -> String {
+pub(crate) fn type_text(name: &str, dir: bool) -> String {
     if dir { return t!("Папка с файлами", "File folder", ja: "ファイル フォルダー", pt: "Pasta de arquivos", zh: "文件夹").into(); }
     let file = name.rsplit('\\').next().unwrap_or(name);
     match file.rsplit_once('.') { Some((stem, e)) if !stem.is_empty() && !e.is_empty() => tf!("Файл {}", "{} file", ja: "{} ファイル", pt: "Arquivo {}", zh: "{} 文件", e.to_uppercase()), _ => t!("Файл", "File", ja: "ファイル", pt: "Arquivo", zh: "文件").into() }
 }
 
 /// Explorer shows file sizes in KB; the bigger ones read better in MB / GB.
-fn size_text(b: u64) -> String {
+pub(crate) fn size_text(b: u64) -> String {
     const MB: u64 = 1 << 20;
     if b < MB { format!("{} KB", b.div_ceil(1024)) } else if b < 1 << 30 { format!("{:.1} MB", b as f64 / MB as f64) } else { format!("{:.2} GB", b as f64 / (1u64 << 30) as f64) }
 }
@@ -358,7 +403,7 @@ fn is_pic(p: &std::path::Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "avif"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn properties(path: &PathBuf) {
+pub(crate) fn properties(path: &PathBuf) {
     let (f, v) = (w(&path.to_string_lossy()), w("properties"));
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -368,7 +413,7 @@ fn properties(path: &PathBuf) {
 }
 
 /// New folder / new empty file with a free name ("New folder", "New folder (2)", ...); returns the name it got.
-fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Option<String> {
+pub(crate) fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Option<String> {
     if zipx::split_zip(dir).is_some() { return None; }
     let (stem, ext) = match base.rsplit_once('.') { Some((s, e)) if !folder => (s.to_string(), format!(".{e}")), _ => (base.to_string(), String::new()) };
     let path = (1..).map(|n| dir.join(if n == 1 { base.to_string() } else { format!("{stem} ({n}){ext}") })).find(|p| !p.exists());
@@ -388,7 +433,7 @@ fn rename_new(name: Option<String>) {
 /// Pastes what is on the system clipboard (files copied or cut here or in any other file manager).
 /// Copies and moves to another drive run in our own copier (jobs.rs: parallel on SSDs, unbuffered for big files); moves on the
 /// same drive (a rename), shell items, and folders that need elevation go through the shell.
-fn paste(h: HWND, dir: &PathBuf) {
+pub(crate) fn paste(h: HWND, dir: &PathBuf) {
     if zipx::split_zip(dir).is_some() { return; } // an archive is read-only here
     // shortcut: "cut" on a phone pastes as a copy, the originals stay
     let Some((paths, cut)) = sh::clip_get() else { let _ = sh::paste_items(h, dir); return };
@@ -401,10 +446,10 @@ fn paste(h: HWND, dir: &PathBuf) {
     if cut { sh::clip_clear(); }
 }
 
-const MENU_ZIP: u32 = 0x9001;
-const MENU_EXTRACT: u32 = 0x9002;
+pub(crate) const MENU_ZIP: u32 = 0x9001;
+pub(crate) const MENU_EXTRACT: u32 = 0x9002;
 const MENU_PIN: u32 = 0x9003;
-const MENU_RENAME: u32 = 0x9004;
+pub(crate) const MENU_RENAME: u32 = 0x9004;
 const MENU_CMD: u32 = 0x9005;
 const MENU_TERM: u32 = 0x9006;
 const MENU_CODE: u32 = 0x9007;
@@ -454,7 +499,7 @@ fn real_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Enter / double click on a row.
-unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
+pub(crate) unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     // a file inside a zip: a real copy in the temp folder first
     let p = match zip_names(std::slice::from_ref(&p)) {
         Some((arc, names)) if !is_dir => match materialize(&arc, &names) {
@@ -625,7 +670,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
 fn icons_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\desktop-icons-hidden.txt") }
 fn small_marker() -> PathBuf { icons_marker().with_file_name("small-icons") }
 fn desktop_scale_file() -> PathBuf { icons_marker().with_file_name("desktop-scale.txt") }
-fn desktop_scale() -> u32 {
+pub(crate) fn desktop_scale() -> u32 {
     fs::read_to_string(desktop_scale_file()).ok().and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|v| [75, 85, 100, 125].contains(v))
         .unwrap_or(if small_marker().exists() { 75 } else { 100 })
@@ -692,7 +737,10 @@ fn set_icons_hidden(hide: bool) {
     let m = icons_marker();
     if hide { if let Some(d) = m.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&m, "1"); } else { let _ = fs::remove_file(&m); }
     let list = ST.with_borrow(|st| st.list);
-    unsafe { ShowWindow(list, if hide { SW_HIDE } else { SW_SHOW }) };
+    unsafe {
+        ShowWindow(list, if hide { SW_HIDE } else { SW_SHOW });
+        fences::set_hidden(hide);
+    }
 }
 
 /// Right click on empty space: the folder's own menu.
@@ -746,6 +794,7 @@ unsafe fn bg_menu(h: HWND) {
         menu::item(m, 12, "\u{E8A9}", lbl, false);
         let lbl = if icons_hidden() { t!("Показать значки рабочего стола", "Show desktop icons", ja: "デスクトップ アイコンを表示", pt: "Mostrar ícones da área de trabalho", zh: "显示桌面图标") } else { t!("Скрыть значки рабочего стола", "Hide desktop icons", ja: "デスクトップ アイコンを非表示", pt: "Ocultar ícones da área de trabalho", zh: "隐藏桌面图标") };
         menu::item(m, 7, "\u{E7B3}", lbl, false);
+        fences::append_desktop_menu(m);
         menu::sep(m);
         menu::item(m, 35, "\u{E7F4}", t!("Параметры экрана", "Display settings", ja: "ディスプレイ設定", pt: "Configurações de exibição", zh: "显示设置"), false);
         menu::item(m, 36, "\u{E771}", t!("Персонализация", "Personalize", ja: "個人用設定", pt: "Personalizar", zh: "个性化"), false);
@@ -778,6 +827,7 @@ unsafe fn bg_menu(h: HWND) {
             if let Some(parent) = k.parent() { let _ = fs::create_dir_all(parent); }
             let _ = fs::write(k, size.to_string());
             apply_icon_size(ST.with_borrow(|st| st.list));
+            fences::on_icon_scale_changed();
         }
         12 => { // the grid changes with the size: icons are laid out again
             let size = if desktop_scale() < 100 { 100 } else { 75 };
@@ -785,7 +835,9 @@ unsafe fn bg_menu(h: HWND) {
             if let Some(parent) = k.parent() { let _ = fs::create_dir_all(parent); }
             let _ = fs::write(k, size.to_string());
             apply_icon_size(ST.with_borrow(|st| st.list));
+            fences::on_icon_scale_changed();
         }
+        100..=199 => { fences::on_desktop_menu(h, id); return; }
         8..=11 => { // the saved cells are dropped: reload lays every icon out again, down the columns in sort order
             if id != 11 { SORT_COL.store([0, 1, 3][id as usize - 8], Relaxed); SORT_ASC.store(true, Relaxed); }
             let _ = fs::remove_file(desk::pos_file());
@@ -884,9 +936,9 @@ fn nav(h: HWND, back: bool) {
     }
 }
 
-fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+pub(crate) fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
-fn put(h: HWND, msg: u32, wp: usize, lp: isize) -> isize { unsafe { SendMessageW(h, msg, wp, lp) } }
+pub(crate) fn put(h: HWND, msg: u32, wp: usize, lp: isize) -> isize { unsafe { SendMessageW(h, msg, wp, lp) } }
 
 fn wstr(p: *const u16) -> String {
     let mut n = 0;
@@ -923,7 +975,7 @@ fn tab_text(tab: HWND, _i: usize, _text: &str, _insert: bool) {
 
 /// The text of a desktop row. Rows from the public desktop carry absolute paths: only the file name is shown, and shortcuts
 /// lose their ".lnk" / ".url" like in Explorer. Other windows show the row as it is.
-fn shown_name(name: &str, desktop: bool) -> String {
+pub(crate) fn shown_name(name: &str, desktop: bool) -> String {
     if !desktop { return name.to_string(); }
     if name == BIN { return t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").to_string(); }
     let file = std::path::Path::new(name).file_name().map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
@@ -946,7 +998,7 @@ fn label(dir: &PathBuf) -> String {
 
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
-fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+pub(crate) fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
     if sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -981,7 +1033,8 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
 /// Loads `dir` into the virtual list and the active tab. Unreadable dir (access denied, gone) leaves the view unchanged.
 /// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
 fn load(h: HWND, dir: PathBuf) {
-    let Some(rows) = rows_of(&dir) else { return };
+    let Some(mut rows) = rows_of(&dir) else { return };
+    if desk() { fences::partition_desktop_rows(&mut rows, &dir); }
     if !desk() { unsafe { SetWindowTextW(h, w(&dir.to_string_lossy()).as_ptr()) }; }
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
@@ -1126,7 +1179,7 @@ fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
     });
 }
 
-fn reload(h: HWND) { load(h, cur_dir()); }
+pub(crate) fn reload(h: HWND) { load(h, cur_dir()); }
 
 /// (list, current dir, full paths of the selected rows)
 fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
@@ -1693,7 +1746,7 @@ mod sh {
         }
     }
 
-    fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
+    pub(crate) fn hdrop_paths(o: &IDataObject) -> Result<Vec<PathBuf>> {
         unsafe {
             let fmt = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0 as u32, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
             let mut med = o.GetData(&fmt)?;
@@ -1803,6 +1856,11 @@ mod sh {
                 unsafe { *e = DROPEFFECT_NONE };
                 return Ok(());
             }
+            if super::fences::is_dragging_from_fence() {
+                super::fences::take_dropped_to_free((pt.x, pt.y));
+                unsafe { *e = DROPEFFECT_NONE };
+                return Ok(());
+            }
             let Some(to) = to else {
                 unsafe { *e = DROPEFFECT_NONE };
                 return Ok(());
@@ -1897,7 +1955,7 @@ mod desk {
 
     /// Where the primary monitor's icon area starts in list pixels. Positions are relative to it, so a monitor plugged in on
     /// the left or a bar on top does not shift the saved icons.
-    fn origin() -> (i32, i32) {
+    pub(crate) fn origin() -> (i32, i32) {
         let (vx, vy, ..) = virt();
         (-vx + desk_sides().0, -vy + desk_top())
     }
@@ -2020,6 +2078,7 @@ mod desk {
 
     /// Our own drag of desktop icons starts (`from` in list coordinates).
     pub fn drag_start(from: (i32, i32)) { DRAG_FROM.set(Some(from)); DROP_AT.set(None); }
+    pub fn drag_cancel() { DRAG_FROM.set(None); DROP_AT.set(None); }
     /// Moves icons that OLE cannot drag: waits for the button, then places them.
     pub fn drag_icon(h: HWND, list: HWND) {
         unsafe {
@@ -2049,6 +2108,9 @@ mod desk {
             (GetAncestor(WindowFromPoint(c), GA_ROOT) == h).then_some((c.x, c.y))
         });
         let Some(at) = at else { return false };
+        if unsafe { fences::try_drop_from_free_at(at) } {
+            return true;
+        }
         let mut pt = POINT { x: at.0, y: at.1 };
         unsafe { ScreenToClient(list, &mut pt) };
         let (_, dir, paths) = selected();
@@ -2188,7 +2250,7 @@ fn drag_log(s: &str) {
 }
 
 /// Ctrl+Backspace in an edit box (it arrives as WM_CHAR 0x7F): deletes back to the start of the previous word.
-unsafe fn delete_word(h: HWND) {
+pub(crate) unsafe fn delete_word(h: HWND) {
     unsafe {
         let (mut a, mut b) = (0u32, 0u32);
         SendMessageW(h, EM_GETSEL, &mut a as *mut u32 as usize, &mut b as *mut u32 as isize);
@@ -2225,12 +2287,36 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+/// Desktop ListView subclass: double click on empty space toggles desktop icons + fences visibility.
+unsafe extern "system" fn desk_list_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+            fences::clear_all_selections();
+        }
+        if m == WM_LBUTTONDBLCLK && fences::double_click_hide_enabled() {
+            let mut ht: LVHITTESTINFO = std::mem::zeroed();
+            ht.pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            if SendMessageW(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize) < 0 {
+                set_icons_hidden(!icons_hidden());
+                return 0;
+            }
+        }
+        CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(DESK_LIST_OLD.load(Relaxed)), h, m, wp, lp)
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if m == winrust_common::style::msg() {
             // the topbar switched the WinRust style: take it now (the desktop's list keeps its see-through colours)
             winrust_common::style::reload();
-            if desk() { InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); }
+            if desk() {
+                ui::dark_mode();
+                InvalidateRect(h, ptr::null(), 1);
+                fences::on_style_changed();
+            } else {
+                ui::restyle(h);
+            }
             return 0;
         }
         match m {
@@ -2244,6 +2330,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                     ui::nav_init(CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));
                     edit = CreateWindowExW(0, w("EDIT").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, tab, 0 as _, inst, ptr::null());
+                    ui::style_edit_theme(edit);
                     put(edit, WM_SETFONT, ui::font(14, 400, ui::ui_face()) as usize, 1);
                     EDIT_OLD.store(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2269,7 +2356,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 } else {
                     let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-                    put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
+                    put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 46) << 16) | (THUMB as isize + 44));
                     let _ = TX.set(sh::start_thumbs(h as isize));
                     ST.with_borrow_mut(|st| st.himl = himl as isize);
                     // the same columns, in the same order, as Explorer's details view
@@ -2286,6 +2373,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let _ = sh::register_drop(list as _, h as isize);
                 if !desk() { let _ = sh::register_drop(ui::nav_window() as _, h as isize); } // drops onto the left pane's folders
                 if desk() && icons_hidden() { ShowWindow(list, SW_HIDE); }
+                if desk() {
+                    DESK_LIST_OLD.store(SetWindowLongPtrW(list, GWLP_WNDPROC, desk_list_proc as *const () as isize), Relaxed);
+                    fences::init(h);
+                }
                 // live wallpaper: the list is see-through (colour key), so over empty desktop OLE finds the wallpaper window under it,
                 // and walks up from there to the desktop window: it must accept the drop too
                 if desk() { let _ = sh::register_drop(h as _, h as isize); }
@@ -2311,10 +2402,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let (vx, vy, vw, vh) = virt();
                     SetWindowPos(h, HWND_BOTTOM, vx, vy, vw, vh, SWP_NOACTIVATE); // WM_SIZE lays out
                     InvalidateRect(h, ptr::null(), 1);
+                    fences::on_display_or_workarea_changed();
                 } else if wp == SPI_SETDESKWALLPAPER as usize {
                     follow_wallpaper(h);
                 } else if wp == SPI_SETWORKAREA as usize {
                     place_desk_list(ST.with_borrow(|st| st.list));
+                    fences::on_display_or_workarea_changed();
                 }
                 0
             }
@@ -2341,6 +2434,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if desk() {
                     place_desk_list(list);
                     desk::size_workerw(cw, ch);
+                    fences::sync_windows();
                 } else {
                     ui::layout_children(cw, ch);
                     InvalidateRect(h, ptr::null(), 0);
@@ -2517,9 +2611,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             let r = sh::drag(h, &paths);
                             drag_log(&format!("drag finished: {r:?}"));
                             // dropped on the desktop itself: the icons were moved (or went into a folder icon), no reload needed
-                            let handled = desk() && desk::drag_end(h, list);
+                            let handled = desk() && if fences::was_dropped_into_fence() { desk::drag_cancel(); true } else { desk::drag_end(h, list) };
                             drag_log(&format!("moved on the desktop: {handled}"));
-                            if !handled { reload(h); }
+                            if !handled || fences::is_dragging_from_fence() { reload(h); }
                         }
                     }
                     LVN_KEYDOWN => {
@@ -2673,15 +2767,31 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_TIMER if desk() && wp == 7 => {
                 follow_wallpaper(h);
                 let list = ST.with_borrow(|st| st.list);
+                if fences::check_geometry_changed() {
+                    place_desk_list(list);
+                }
                 if set_desktop_spacing(list) { reload(h); }
                 desk::check_live(list);
                 follow_bin(list);
                 0
             }
+            fences::WM_FENCE_PORTAL_CHANGED if desk() => { fences::on_portal_changed(wp as u32); 0 }
+            fences::WM_FENCE_RELOAD_DESK if desk() => { reload(h); 0 }
+            fences::WM_FENCE_ORGANIZE if desk() => { fences::one_click_organize(h); 0 }
+            fences::WM_FENCE_TOGGLE_HIDE if desk() => { set_icons_hidden(!icons_hidden()); 0 }
+            WM_TIMER if desk() && wp == fences::TIMER_SAVE_DEBOUNCE => { fences::on_save_timer(); 0 }
+            WM_TIMER if desk() && wp == fences::TIMER_PORTAL_DEBOUNCE => { fences::on_portal_debounce_timer(); 0 }
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if desk() && wp != 0 {
+                    fences::flush_save_now();
+                }
+                0
+            }
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => { if !desk() { save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { if desk() { fences::shutdown(); } else { save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -2722,6 +2832,7 @@ fn main() {
         }
         return;
     }
+    if fences::try_cli_command() { return; }
     if !bin && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
     unsafe {
@@ -2828,10 +2939,38 @@ mod tests {
         use winrust_common::style::{Side, Style};
         let top = super::RECT { left: 0, top: 0, right: 1920, bottom: 34 };
         let bottom = super::RECT { left: 0, top: 1046, right: 1920, bottom: 1080 };
+        let dock_bottom = super::RECT { left: 384, top: 1032, right: 1536, bottom: 1072 };
         assert_eq!(super::bar_strips(Side::Top, Style::Normal, false, top, 1080), (34, 0));
         assert_eq!(super::bar_strips(Side::Bottom, Style::Normal, false, bottom, 1080), (0, 34));
+        assert_eq!(super::bar_strips(Side::Bottom, Style::Dock, false, dock_bottom, 1080), (0, 48));
         assert_eq!(super::bar_strips(Side::Bottom, Style::Tiling, false, top, 1080), (34, 0));
         assert_eq!(super::bar_strips(Side::Top, Style::Normal, true, top, 1080), (0, 0));
+    }
+
+    #[test]
+    fn effective_bar_strips_ignore_glass_magnify_pad_and_hidden_bars() {
+        use winrust_common::style::{Side, Style};
+        // Glass dock with magnification overhang (e.g. top=976..1080 -> raw 104px), but SPI_GETWORKAREA reports 48px
+        let glass_tall = super::RECT { left: 200, top: 976, right: 1720, bottom: 1080 };
+        assert_eq!(
+            super::effective_bar_strips(Side::Bottom, Style::Glass, false, true, glass_tall, (0, 48), 1920, 1080, 68),
+            (0, 48)
+        );
+        // Without valid fallback, Glass/Dock still caps strip at max_dock_strip instead of 104px
+        assert_eq!(
+            super::effective_bar_strips(Side::Bottom, Style::Glass, false, true, glass_tall, (0, 0), 1920, 1080, 68),
+            (0, 68)
+        );
+        // Hidden / off-screen bar uses workarea fallback
+        let offscreen = super::RECT { left: 200, top: 1120, right: 1720, bottom: 1200 };
+        assert_eq!(
+            super::effective_bar_strips(Side::Bottom, Style::Glass, false, false, glass_tall, (0, 48), 1920, 1080, 68),
+            (0, 48)
+        );
+        assert_eq!(
+            super::effective_bar_strips(Side::Bottom, Style::Glass, false, true, offscreen, (0, 48), 1920, 1080, 68),
+            (0, 48)
+        );
     }
 
     #[test]

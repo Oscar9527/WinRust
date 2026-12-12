@@ -42,20 +42,23 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
         let down0 = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
         // without explorer nobody handles the volume keys, and Surface's power + volume-up arrives as an injected Win+PrtSc
         // (the injected events are skipped below, so these two are taken before that check)
-        if !EXPLORER_UP.load(Relaxed) {
-            let vol = [(VK_VOLUME_UP, 0), (VK_VOLUME_DOWN, 1), (VK_VOLUME_MUTE, 2)].into_iter().find(|&(vk, _)| k.vkCode == vk as u32);
-            if let Some((_, v)) = vol {
+        let vol = [(VK_VOLUME_UP, 0), (VK_VOLUME_DOWN, 1), (VK_VOLUME_MUTE, 2)].into_iter().find(|&(vk, _)| k.vkCode == vk as u32);
+        if let Some((_, v)) = vol {
+            if !EXPLORER_UP.load(Relaxed) {
                 if down0 {
                     PostMessageW(BAR.load(Relaxed) as HWND, VOLKEY, v, 0);
                 }
                 return 1;
             }
-            if k.vkCode == VK_SNAPSHOT as u32 && k.flags & LLKHF_INJECTED != 0 {
-                if down0 {
-                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 1, 0);
-                }
-                return 1;
+            if down0 {
+                PostMessageW(BAR.load(Relaxed) as HWND, VOLKEY, 3, 0);
             }
+        }
+        if !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_SNAPSHOT as u32 && k.flags & LLKHF_INJECTED != 0 {
+            if down0 {
+                PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 1, 0);
+            }
+            return 1;
         }
         let win_bit = match k.vkCode as u16 { VK_LWIN => 1, VK_RWIN => 2, _ => 0 };
         if win_bit != 0 {

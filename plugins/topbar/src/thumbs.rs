@@ -59,22 +59,65 @@ pub(crate) fn card_at(rects: &[RECT], x: i32, y: i32) -> Option<usize> {
 thread_local! {
     // Each popup owns copies of its icons until it is relaid out or closed.
     static CARD_ICONS: RefCell<HashMap<usize, Vec<HICON>>> = RefCell::new(HashMap::new());
+    static CARD_EXE_ICONS: RefCell<HashMap<(String, i32), HICON>> = RefCell::new(HashMap::new());
+    static CARD_TITLES: RefCell<HashMap<usize, Vec<String>>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) unsafe fn clear_icon_cache() {
+    CARD_EXE_ICONS.with_borrow_mut(|m| {
+        for (_, ic) in m.drain() {
+            if !ic.is_null() {
+                DestroyIcon(ic);
+            }
+        }
+    });
 }
 
 unsafe fn load_card_icon(w: HWND) -> HICON {
     let exe = exe_of(w);
-    // Generic hosts represent many unrelated applications; preserve the window's icon.
-    let shell_icon = if exe.is_empty() || is_host(&exe) { null_mut() } else { item_icon(&exe, sc(48)) };
-    if !shell_icon.is_null() { return shell_icon; }
+    let px = sc(48);
+    if !exe.is_empty() && !is_host(&exe) {
+        let cached = CARD_EXE_ICONS.with_borrow(|m| m.get(&(exe.clone(), px)).copied());
+        if let Some(ic) = cached {
+            return if ic.is_null() { null_mut() } else { CopyIcon(ic) };
+        }
+        let fresh = item_icon(&exe, px);
+        if !fresh.is_null() {
+            CARD_EXE_ICONS.with_borrow_mut(|m| {
+                if m.len() >= 128 {
+                    for (_, old) in m.drain() {
+                        if !old.is_null() {
+                            DestroyIcon(old);
+                        }
+                    }
+                }
+                m.insert((exe, px), fresh);
+            });
+            return CopyIcon(fresh);
+        }
+    } else if exe.ends_with("applicationframehost.exe") {
+        let sc_ic = store_icon(w);
+        if !sc_ic.is_null() {
+            return CopyIcon(sc_ic);
+        }
+    }
     let window_icon = icon_of(w);
     if window_icon.is_null() { null_mut() } else { CopyIcon(window_icon) }
+}
+
+unsafe fn window_title_of(w: HWND) -> String {
+    let mut b = [0u16; 256];
+    let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
+    String::from_utf16_lossy(&b[..n])
 }
 
 /// Live previews of `wins` drawn by DWM into `host` over the cards. 0 where there is none (minimized windows show
 /// nothing in DWM: their card keeps the big icon painted underneath).
 pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<isize> {
     let icons = wins.iter().map(|&w| load_card_icon(w)).collect();
+    let titles = wins.iter().map(|&w| window_title_of(w)).collect();
     CARD_ICONS.with_borrow_mut(|all| { all.insert(host as usize, icons); });
+    CARD_TITLES.with_borrow_mut(|all| { all.insert(host as usize, titles); });
     wins.iter().zip(rects).map(|(&w, r)| {
         let mut id = 0isize;
         if IsIconic(w) != 0 || DwmRegisterThumbnail(host, w, &mut id) != 0 {
@@ -101,8 +144,14 @@ pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<
 }
 
 pub(crate) unsafe fn unregister(host: HWND, ids: &mut Vec<isize>) {
+    CARD_TITLES.with_borrow_mut(|all| { all.remove(&(host as usize)); });
     if let Some(icons) = CARD_ICONS.with_borrow_mut(|all| all.remove(&(host as usize))) {
-        for icon in icons { if !icon.is_null() { DestroyIcon(icon); } }
+        for icon in icons {
+            if !icon.is_null() {
+                crate::evict_icon_cache(icon);
+                DestroyIcon(icon);
+            }
+        }
     }
     ids.drain(..).filter(|&id| id != 0).for_each(|id| {
         DwmUnregisterThumbnail(id);
@@ -133,10 +182,9 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
         let ic = if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic };
         let t = sc(TITLE);
         DrawIconEx(mem, c.left + sc(8), c.top + (t - sc(16)) / 2, ic, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
-        let mut b = [0u16; 256];
-        let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
+        let title = CARD_TITLES.with_borrow(|all| all.get(&(host as usize)).and_then(|v| v.get(k)).cloned()).unwrap_or_else(|| window_title_of(w));
         let x = close_rect(c);
-        text(mem, &String::from_utf16_lossy(&b[..n]), RECT { left: c.left + sc(30), top: c.top, right: x.left - sc(4), bottom: c.top + t }, pal().text, 0);
+        text(mem, &title, RECT { left: c.left + sc(30), top: c.top, right: x.left - sc(4), bottom: c.top + t }, pal().text, 0);
         if on {
             text(mem, "\u{2715}", x, pal().text, DT_CENTER);
         }
@@ -277,6 +325,22 @@ mod tests {
             assert!(CARD_ICONS.with_borrow(|all| !all.contains_key(&(host as usize))));
             let mut info: ICONINFO = zeroed();
             assert_eq!(GetIconInfo(icon, &mut info), 0);
+        }
+    }
+
+    #[test]
+    fn card_icon_cache_clears_stored_handles() {
+        unsafe {
+            use super::*;
+            let cached = CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION));
+            assert!(!cached.is_null());
+            CARD_EXE_ICONS.with_borrow_mut(|m| {
+                m.insert(("c:\\fake\\app.exe".to_string(), 48), cached);
+            });
+            clear_icon_cache();
+            assert!(CARD_EXE_ICONS.with_borrow(|m| m.is_empty()));
+            let mut info: ICONINFO = zeroed();
+            assert_eq!(GetIconInfo(cached, &mut info), 0);
         }
     }
 

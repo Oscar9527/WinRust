@@ -42,6 +42,11 @@ fn source() -> Option<PathBuf> {
     value().map(PathBuf::from).into_iter().chain(transcoded).find(|p| p.is_file())
 }
 
+/// Public path to the active system wallpaper image (if an image file is set).
+pub fn source_path() -> Option<PathBuf> {
+    source()
+}
+
 fn copy_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("rs-shell").join("wallpaper.bmp"))
 }

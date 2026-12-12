@@ -102,9 +102,13 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
     let (pt, pb) = (top + sc(4), bot - sc(4));
     for s in &t {
         let w = text_size(dc, f_small, s).0 + 2 * sc(PAD);
-        fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        if crate::glass() {
+            crate::fill_a(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, rgb(255, 255, 255), 76, sc(8));
+        } else if !crate::clear() {
+            fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        }
         SelectObject(dc, f_small);
-        text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
+        text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, crate::bar_ink(), DT_CENTER);
         x += w + sc(GAP);
     }
 }
