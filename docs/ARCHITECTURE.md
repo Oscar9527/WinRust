@@ -131,7 +131,16 @@ flowchart TD
 - **解析距离场抗锯齿**：`sdf_capsule` / `sdf_rounded_rect` 计算每个像素到胶囊边界的有符号距离与单位法向量 `(d, nx, ny)`，实现亚像素级平滑边缘、顶部折射高光带、方向性玻璃边缘高光（`spec_a`）及高斯衰减外阴影。
 - **GDI+ 文字与自愈提交**：通过 `FRAME_GP`（`TextRenderingHintAntiAlias`）绘制所有字体并在 `commit_pargb_frame` 中检测 `UpdateLayeredWindow` 返回值；若 `WS_EX_LAYERED` 状态在显示器热插拔/锁屏后失效，自动重建分层属性并重试提交。
 
-### 5.2 实时液态毛玻璃背景采集线程（`run_live_capture_worker`）
+### 5.2 主屏横向毛玻璃 Dock 的实时背景
+
+`plugins/topbar/src/native_glass.rs` 在图标窗口后放置一个鼠标穿透、不激活的合成窗口。Windows 10 使用 DWM 背景模糊，Windows 11 尝试使用 Acrylic。前景窗口绘制浅色半透明底、深色文字、圆角高光、阴影与图标。背后的窗口移动时由系统更新模糊，Dock 无需重新抓图或混合旧帧。合成窗口跟随悬停时的宽度变化，自动隐藏时同步隐藏，退出主题时销毁。
+
+系统合成可用时，主屏横向 Dock 停用 `PrintWindow` 采集线程。远程桌面、原生接口不可用或创建失败时使用下方的软件路径。部分系统会按矩形边界模糊，合成区域两端略向内收，边缘的模糊范围可能与前景圆角略有差异。
+
+在已解锁且启用透明效果的本地桌面上，可运行 `cargo test -p topbar compositor_tracks -- --ignored --nocapture`。测试只绘制一次前景，再交替改变底层窗口的颜色，检查交界处的混色、背景更新、窗口层级、尺寸变化和隐藏行为。
+
+#### 软件兼容路径（`run_live_capture_worker`）
+
 后台线程采集 Dock 后方的窗口，用互斥锁保护最新帧，通过窗口消息通知界面重绘。胶囊直边按行复用距离、法向量和阴影计算结果，圆角保留逐像素计算。
 1. **自适应采样间隔（`live_cap_wait_ms`）**
    - 画面变化后的 300 毫秒内，每轮等待 45 毫秒。窗口切换等事件可以提前唤醒采集线程。

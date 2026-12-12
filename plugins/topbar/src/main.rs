@@ -21,6 +21,7 @@ use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 mod clip;
 mod dock_blur;
+mod native_glass;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
@@ -210,6 +211,7 @@ pub(crate) unsafe fn apply_bar_backdrop(hwnd: HWND) {
     }
     GLASS_LUMA_EMA.set(-1.0);
     GLASS_DARK_AT.set(0);
+    native_glass::configure(glass() && dock());
     sync_live_capture_state(hwnd, true);
 }
 /// Transparent click-through margin around the visual dock pill `(left, top, right, bottom)`.
@@ -2811,6 +2813,7 @@ unsafe fn bar_step(hwnd: HWND) {
         KillTimer(hwnd, 5);
         BAR_ANIM_DIR.set(0);
         if p == 0.0 {
+            native_glass::hide();
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
             sync_live_capture_state(hwnd, false);
         } else if glass() {
@@ -4875,7 +4878,7 @@ unsafe fn update_live_capture_rect(hwnd: HWND, rect: (i32, i32, i32, i32), enabl
 }
 
 unsafe fn sync_live_capture_state(hwnd: HWND, nudge: bool) {
-    if !glass() {
+    if !glass() || native_glass::active() {
         LIVE_CAP_PAUSED.store(true, Relaxed);
         LIVE_READY.with_borrow_mut(|r| *r = None);
         LAST_LIVE_RECT.set((0, 0, 0, 0));
@@ -5163,8 +5166,20 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
         return;
     }
 
-    if !glass() {
-        let key = bg_cache_key(win_w, win_h, pill_x, pill_y, pill_w, pill_h, wx, wy, 0);
+    let native = native_glass::active() && glass() && is_dock;
+    if native {
+        let bar = BAR.load(Relaxed) as HWND;
+        if native_glass::place_behind(bar, wx + pill_x, wy + pill_y, pill_w, pill_h) {
+            GLASS_DARK_BG.set(false);
+            GLASS_DARK_T.set(0.0);
+        } else {
+            sync_live_capture_state(bar, true);
+        }
+    }
+    let native = native && native_glass::active();
+    if !glass() || native {
+        // DWM owns the moving background. Cache just the translucent foreground.
+        let key = bg_cache_key(win_w, win_h, pill_x, pill_y, pill_w, pill_h, 0, 0, native as u64);
         let hit = GLASS_BG_CACHE.with_borrow(|c| {
             if c.key == key && c.pixels.len() == pxs.len() {
                 pxs.copy_from_slice(&c.pixels);
@@ -5177,11 +5192,11 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
             return;
         }
         pxs.fill(0);
-        // Style::Dock (floating capsule): smooth SDF anti-aliased dark capsule + subtle sheen + soft drop shadow.
-        let opacity = (i18n::style::bar_opacity().clamp(15, 100) as f32) / 100.0;
-        let bg_top = colorref_rgb(mix(pal().bg, pal().text, 0.055));
+        let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
+        let opacity = if native { 0.25 + 0.22 * opacity } else { opacity };
+        let bg_top = if native { [255.0; 3] } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
         let bg_bot = colorref_rgb(pal().bg);
-        let line_rgb = colorref_rgb(pal().line);
+        let line_rgb = if native { [255.0; 3] } else { colorref_rgb(pal().line) };
         let sh_off_y = sc(2) as f32;
         let sh_sigma = (sc(4) as f32).max(2.0);
         let sh_r = 3.6 * sh_sigma + 1.0;
@@ -5222,7 +5237,9 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
                 let r = base[0] + (line_rgb[0] - base[0]) * rim;
                 let g = base[1] + (line_rgb[1] - base[1]) * rim;
                 let b = base[2] + (line_rgb[2] - base[2]) * rim;
-                let fg_a = opacity * cov;
+                let fg_a = if native { (opacity + (1.0 - opacity) * rim) * cov } else { opacity * cov };
+                // A shadow under the translucent interior would darken the live view.
+                let sh_a = if native { sh_a * (1.0 - cov) } else { sh_a };
                 let out_a = fg_a + sh_a * (1.0 - fg_a);
                 pxs[row + x as usize] = if out_a <= 0.002 {
                     0
@@ -7354,6 +7371,7 @@ unsafe fn win_start_press(hwnd: HWND) {
 }
 
 unsafe fn recover_after_display_reset(hwnd: HWND) {
+    native_glass::reset();
     let sdc = GetDC(null_mut());
     if !sdc.is_null() {
         SCALE.set(GetDeviceCaps(sdc, LOGPIXELSX as i32) as f32 / 96.0);
@@ -7417,6 +7435,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     match msg {
         WM_PAINT => paint(hwnd),
+        WM_SHOWWINDOW => {
+            if wp == 0 {
+                native_glass::hide();
+            } else if native_glass::active() {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
@@ -7494,6 +7520,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
         LIVE_BG_MSG => {
+            if native_glass::active() {
+                return 0;
+            }
             if let Some(hub) = LIVE_CAP.get() {
                 if let Some(opt_rb) = hub.0.lock().unwrap().ready.take() {
                     LIVE_READY.with_borrow_mut(|slot| *slot = opt_rb);
@@ -7683,6 +7712,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
         WM_DESTROY => {
+            native_glass::reset();
             if let Some(hub) = LIVE_CAP.get() {
                 {
                     let mut g = hub.0.lock().unwrap();
