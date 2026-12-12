@@ -7777,6 +7777,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
+        WM_SETTINGCHANGE if glass() && dock() => {
+            let was_native = native_glass::active();
+            native_glass::configure(true);
+            if was_native != native_glass::active() {
+                sync_live_capture_state(hwnd, true);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_DESTROY => {
             native_glass::reset();
             if let Some(hub) = LIVE_CAP.get() {
