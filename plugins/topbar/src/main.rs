@@ -1862,6 +1862,23 @@ thread_local! {
     static PRIMARY_N: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
+/// A web-app shortcut may target a browser proxy while the actual window
+/// belongs to the browser itself. Prefer its explicit ID over a generic pin.
+fn window_pin(pins: &[Pin], exe: &str, id: &str) -> Option<usize> {
+    let same_exe = |p: &Pin| !exe.is_empty() && p.target == exe;
+    if !id.is_empty() {
+        if let Some(i) = pins.iter().position(|p| same_exe(p) && p.aumid == id)
+            .or_else(|| pins.iter().position(|p| p.aumid == id))
+        {
+            return Some(i);
+        }
+    }
+    if pins.iter().any(same_exe) {
+        return pins.iter().position(|p| same_exe(p) && (p.aumid.is_empty() || id.is_empty()));
+    }
+    pins.iter().position(|p| pin_of_other_exe(&p.target, &p.args, &p.aumid, exe, id))
+}
+
 fn refresh_buttons() {
     let mut wins: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
@@ -1873,16 +1890,8 @@ fn refresh_buttons() {
     for w in wins {
         let exe = unsafe { exe_of(w) };
         let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
-        // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin or window without one
-        // takes any window of its exe
-        let pin = PINS.with_borrow(|p| {
-            let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].target.is_empty() && p[i].target == exe).collect();
-            let id = unsafe { win_meta(w).0 };
-            if mine.is_empty() {
-                return (0..p.len()).find(|&i| pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
-            }
-            mine.iter().copied().find(|&i| !id.is_empty() && p[i].aumid == id).or_else(|| mine.iter().copied().find(|&i| id.is_empty() || p[i].aumid.is_empty()))
-        });
+        let id = unsafe { win_meta(w).0 };
+        let pin = PINS.with_borrow(|p| window_pin(p, &exe, &id));
         match pin {
             Some(i) => btns[1 + i].wins.push(w),
             None => loose.push(w),
@@ -3249,11 +3258,31 @@ unsafe fn note_minimize(w: HWND) {
     });
 }
 
+/// The task button represents an owner even when a modal dialog has
+/// disabled it. A newly opened dialog may never have been active yet.
+unsafe fn activation_target(owner: HWND) -> HWND {
+    if IsWindowEnabled(owner) != 0 {
+        return owner;
+    }
+    let last = GetLastActivePopup(owner);
+    for popup in [last, GetWindow(owner, GW_ENABLEDPOPUP)] {
+        if !popup.is_null() && popup != owner && IsWindowVisible(popup) != 0
+            && IsWindowEnabled(popup) != 0 && GetWindowLongW(popup, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0
+        {
+            return popup;
+        }
+    }
+    owner
+}
+
 /// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
 /// other minimized one goes through SwitchToThisWindow, the call Windows' own Alt+Tab makes: it activates and restores in one
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
 pub(crate) unsafe fn bring(w: HWND) {
+    if w.is_null() || IsWindow(w) == 0 {
+        return;
+    }
     // WPF_RESTORETOMAXIMIZED: the window was maximized before it was minimized, so it must come back maximized.
     const RESTORE_TO_MAX: u32 = 0x0002;
     let mut wp: WINDOWPLACEMENT = zeroed();
@@ -3279,8 +3308,10 @@ pub(crate) unsafe fn bring(w: HWND) {
             ShowWindow(w, SW_RESTORE);
         }
     }
-    if GetForegroundWindow() != w {
-        force_fg(w); // the click that called us owns the foreground, so showing it may not have taken it
+    // Restore the owner first; its dialog may be hidden while minimized.
+    let target = activation_target(w);
+    if GetForegroundWindow() != target {
+        force_fg(target);
     }
 }
 
@@ -5582,6 +5613,11 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     if ev != 0x0003 && is_task_view_or_switcher_window(w) {
         return;
     }
+    // A browser can assign the app ID after creating its window. Forget
+    // startup metadata on show/destruction, including reused HWNDs.
+    if matches!(ev, 0x8001 | 0x8002) {
+        META.with_borrow_mut(|m| m.remove(&(w as usize)));
+    }
     let known = || BTNS.with_borrow(|b| b.iter().any(|b| b.wins.contains(&w)));
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
@@ -7164,6 +7200,31 @@ fn pill_text(q: &str) -> String {
     format!("{}|", q.chars().skip(skip).collect::<String>())
 }
 
+/// A startup window can disappear during the window-event debounce. Re-find
+/// the pin on its original monitor; an old index could now point to another app.
+unsafe fn resolve_app_click(index: i32) -> Option<i32> {
+    let (pin, mon, stale, empty) = BTNS.with_borrow(|buttons| {
+        let b = buttons.get(index as usize)?;
+        Some((b.pin, b.mon, b.wins.iter().any(|&w| IsWindow(w) == 0 || IsWindowVisible(w) == 0), b.wins.is_empty()))
+    })?;
+    let Some(pin) = pin else { return Some(index) };
+    if !stale && !empty {
+        return Some(index);
+    }
+    // An app may publish its window identity after its icon. Only recheck
+    // missing IDs on an unmatched app click, not on every background poll.
+    if empty && PINS.with_borrow(|p| p.get(pin).is_some_and(|p| !p.aumid.is_empty())) {
+        META.with_borrow_mut(|m| m.retain(|_, entry| !entry.2.is_empty()));
+    } else if !stale && !WIN_DIRTY.get() {
+        return Some(index);
+    }
+    refresh_buttons();
+    BTNS.with_borrow(|buttons| {
+        buttons.iter().position(|b| b.pin == Some(pin) && b.mon == mon && (!stale || !b.wins.is_empty()))
+            .map(|i| i as i32)
+    })
+}
+
 unsafe fn click(h: i32, left: bool, mid: bool) {
     match h {
         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
@@ -7245,6 +7306,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         0 if left => fly::toggle_click(fly::Kind::Start),
         0 => start_menu(),
         1.. => {
+            let h = if left {
+                let Some(index) = resolve_app_click(h) else { return };
+                index
+            } else { h };
             let (wins, lnk) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| x.lnk.clone()))))).unwrap_or_default());
             match (wins.first(), left) {
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
@@ -7261,6 +7326,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     }
                 }
                 (Some(&w), true) => {
+                    thumbs::hide_preview();
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
@@ -7929,7 +7995,20 @@ fn main() {
 
 #[cfg(test)]
 mod pin_match_tests {
-    use super::pin_of_other_exe;
+    use super::{Pin, pin_of_other_exe, window_pin};
+
+    #[test]
+    fn a_web_app_id_beats_the_browsers_generic_exe_match() {
+        let pin = |exe: &str, id: &str| Pin {
+            lnk: vec![], target: exe.into(), args: String::new(), aumid: id.into(), icon: std::ptr::null_mut(),
+        };
+        let pins = [pin("chrome.exe", ""), pin("chrome_proxy.exe", "web.gemini"), pin("chrome.exe", "profile.work")];
+        assert_eq!(window_pin(&pins, "chrome.exe", "web.gemini"), Some(1));
+        assert_eq!(window_pin(&pins, "chrome.exe", "profile.work"), Some(2));
+        assert_eq!(window_pin(&pins, "chrome.exe", ""), Some(0));
+        assert_eq!(window_pin(&pins, "chrome.exe", "other"), Some(0));
+        assert_eq!(window_pin(&pins[1..], "chrome.exe", "other"), None);
+    }
 
     #[test]
     fn windows_find_their_pin_across_exes() {
@@ -8017,6 +8096,7 @@ mod tests {
         assert_eq!(super::meta_ttl_ms(true, true), 60_000);
         assert_eq!(super::meta_ttl_ms(true, false), 4_000);
         assert_eq!(super::meta_ttl_ms(false, false), 4_000);
+        assert_eq!(super::meta_ttl_ms(false, true), 60_000);
     }
 
     /// The clock cell is measured from the time and the date in the bar's own fonts, so the air around the block is the
@@ -8903,6 +8983,93 @@ mod sdf_glass_magnify_tests {
         assert!(super::bar_needs_recovery(true, (100, 1000, 790, 48), r, false, true));
         assert!(super::bar_needs_recovery(true, r, r, true, true));
         assert!(super::bar_needs_recovery(true, r, r, false, false));
+    }
+
+    #[test]
+    #[ignore = "requires a foreground-capable interactive Windows desktop"]
+    fn dock_click_rebinds_a_closed_splash_to_the_new_main_window() {
+        use super::*;
+        unsafe {
+            let hi = GetModuleHandleW(null());
+            let class = wide("Static");
+            let make = |ex| {
+                let w = CreateWindowExW(ex, class.as_ptr(), wide("Dock launch test").as_ptr(),
+                    WS_POPUP | WS_CAPTION, 180, 180, 260, 140, null_mut(), null_mut(), hi, null());
+                assert!(!w.is_null());
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                w
+            };
+            let splash = make(0);
+            let main = make(0);
+            let cover = make(WS_EX_TOOLWINDOW);
+            force_fg(cover);
+            assert_eq!(GetForegroundWindow(), cover);
+            PINS.set(vec![Pin {
+                lnk: wide("Dock launch test.lnk"), target: exe_of(main), args: String::new(),
+                aumid: String::new(), icon: null_mut(),
+            }]);
+            BTNS.set(vec![
+                Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0 },
+                Btn { pin: Some(0), wins: vec![splash], icon: null_mut(), mon: 0 },
+            ]);
+            DestroyWindow(splash);
+            click(1, true, false);
+            let activated = GetForegroundWindow() == main;
+            force_fg(cover);
+            click(1, true, false);
+            let raised_again = GetForegroundWindow() == main;
+            click(1, true, false);
+            let minimized = IsIconic(main) != 0;
+            click(1, true, false);
+            let restored = GetForegroundWindow() == main && IsIconic(main) == 0;
+            DestroyWindow(cover);
+            DestroyWindow(main);
+            BTNS.set(Vec::new());
+            PINS.set(Vec::new());
+            assert!(activated, "Dock used the closed startup window instead of the new main window");
+            assert!(raised_again && minimized && restored, "raise={raised_again}, minimize={minimized}, restore={restored}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a foreground-capable interactive Windows desktop"]
+    fn dock_click_raises_the_enabled_dialog_before_first_manual_activation() {
+        use super::*;
+        unsafe {
+            let class = wide("WinRust_Activation_Test");
+            let hi = GetModuleHandleW(null());
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: hi,
+                lpszClassName: class.as_ptr(),
+                ..zeroed()
+            });
+            let make = |owner| {
+                let w = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_CAPTION,
+                    180, 180, 260, 140, owner, null_mut(), hi, null());
+                assert!(!w.is_null());
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                w
+            };
+            let main = make(null_mut());
+            let dialog = make(main);
+            EnableWindow(main, 0);
+            let cover = make(null_mut());
+            force_fg(cover);
+            assert_eq!(GetForegroundWindow(), cover);
+            BTNS.set(vec![
+                Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0 },
+                Btn { pin: None, wins: vec![main], icon: null_mut(), mon: 0 },
+            ]);
+            click(1, true, false);
+            let activated = GetForegroundWindow() == dialog;
+            EnableWindow(main, 1);
+            DestroyWindow(dialog);
+            DestroyWindow(cover);
+            DestroyWindow(main);
+            BTNS.set(Vec::new());
+            assert!(activated, "Dock left the disabled owner's dialog behind the covering window");
+        }
     }
 
     #[test]
