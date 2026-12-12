@@ -1,15 +1,18 @@
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
-<h1 align="center">WinRust</h1>
+<h1 align="center">WinRust（桌面整理 & 液态毛玻璃 Dock 增强版）</h1>
 
-**用 Rust 编写的 Windows 外壳：比系统自带的更快、更轻。** 一批原生小程序（不用 .NET，不用 Electron）替换掉 Windows 的部件：任务栏、资源管理器、文件搜索、任务管理器，另外还有磁盘清理、磁盘占用图和图片查看器。一个安装程序全部装好，一个按钮全部卸掉。
+> [!NOTE]
+> **原作者与上游项目声明**：本项目 Fork 自 **[@Lemxy](https://github.com/Lemxy)** 的开源项目 **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)**（对齐上游提交 `c46def6`，v0.8.1），完整保留原作者版权、贡献者列表（[CONTRIBUTORS.md](CONTRIBUTORS.md)）与 **MIT / Apache-2.0** 双许可证。  
+> **二次开发仓库**：**[Oscar9527/WinRust](https://github.com/Oscar9527/WinRust)** · 📖 **[完整项目架构文档](docs/ARCHITECTURE.md)** · 📝 **[二次开发全部改动清单](docs/FORK_CHANGES.md)**
+
+**用 Rust 编写的 Windows 外壳：比系统自带的更快、更轻。** 一批原生小程序（不用 .NET，不用 Electron）替换掉 Windows 的部件：任务栏 / macOS 液态毛玻璃 Dock、桌面整理分区盒子、资源管理器、文件搜索、任务管理器，另外还有磁盘清理、磁盘占用图和图片查看器。一个安装程序全部装好，一个按钮全部卸掉。
 
 [English](README.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Português (Brasil)](README.pt-BR.md) | **简体中文**
 
 <p align="center">
-  <a href="https://github.com/Lemxy/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Lemxy/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
-  <a href="https://github.com/Lemxy/WinRust/releases"><img src="https://img.shields.io/github/downloads/Lemxy/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
-  <a href="https://github.com/Lemxy/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lemxy/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
+  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Oscar9527/WinRust?style=for-the-badge&logo=github&label=fork%20release&color=B7410E" alt="Fork release"></a>
+  <a href="https://github.com/Lemxy/WinRust"><img src="https://img.shields.io/badge/Upstream-Lemxy%2FWinRust-0078D4?style=for-the-badge&logo=github" alt="Upstream Lemxy/WinRust"></a>
   <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 <p align="center">
@@ -17,15 +20,16 @@
   <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/no-.NET%20%C2%B7%20Electron-6E5494?style=flat-square" alt="No .NET, no Electron">
   <img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-555?style=flat-square" alt="License">
-  <a href="https://github.com/Lemxy/WinRust/stargazers"><img src="https://img.shields.io/github/stars/Lemxy/WinRust?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
+  <a href="https://github.com/Oscar9527/WinRust/stargazers"><img src="https://img.shields.io/github/stars/Oscar9527/WinRust?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lemxy/WinRust/releases/latest"><b>⬇ 下载 WinRust.exe</b></a> ·
+  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><b>⬇ 下载本分支安装包 WinRust-DesktopOrganizer.exe</b></a> ·
+  <a href="docs/ARCHITECTURE.md"><b>📖 项目架构文档</b></a> ·
+  <a href="docs/FORK_CHANGES.md"><b>📝 二次开发改动</b></a> ·
   <a href="#安装">安装</a> ·
   <a href="#装了些什么">包含什么</a> ·
-  <a href="#社区">社区</a> ·
-  <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
+  <a href="https://github.com/Lemxy/WinRust">原仓库</a>
 </p>
 
 <p align="center"><img src="assets/th.jpg" alt="WinRust" width="480"></p>
@@ -86,6 +90,8 @@ Windows 搜索是可选项：在精简过的 Windows 上（例如去掉 Windows 
 | **正常** | Windows 11 蓝，栏在底部 |
 | **终端** | 黑底绿字，Consolas，直角 |
 | **悬浮停靠** | 居中的胶囊形浮动栏；最大化的窗口占满整屏，浮动栏滑到它们上面再回到下边缘 |
+| **苹果毛玻璃** | *(本分支新增)* 实时液态毛玻璃悬浮 Dock（32bpp PARGB + SDF 抗锯齿边缘 + 动态模糊窗口/壁纸取色 + macOS 波浪放大与去抖 + 边缘距离/紧凑度调节） |
+| **全透明** | *(本分支新增)* 纯净全透明浮动 Dock，带高对比度投影衬底 |
 | **平铺** | 顶部一条细栏，琥珀色点缀，圆角同「正常」；「平铺窗口」把打开的窗口并排放好 |
 | **白色道路** | 浅象牙色配金色：栏、面板和 rust-settings 背后是淡淡的多边形三角形，有些用金色勾边 |
 | **红宝石** | 深石榴红配明亮的红宝石色点缀：平滑的上下渐变，带一层柔和光泽，出现在栏和面板背后 |

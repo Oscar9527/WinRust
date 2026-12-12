@@ -1,13 +1,16 @@
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
 
-<h1 align="center">WinRust</h1>
+<h1 align="center">WinRust (Desktop Organizer & Liquid Glass Dock Fork)</h1>
 
-<p align="center"><b>Your Windows, minus the bloat.</b><br>The taskbar, File Explorer, file search and Task Manager rebuilt in Rust: native, tiny and fast.</p>
+> [!NOTE]
+> **Upstream Attribution**: Forked from **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)** by original author **[@Lemxy](https://github.com/Lemxy)** (rebased on upstream `c46def6`, v0.8.1), preserving all upstream copyrights, [CONTRIBUTORS.md](CONTRIBUTORS.md), and dual licensing under **MIT / Apache-2.0**.  
+> **Fork Repository**: **[Oscar9527/WinRust](https://github.com/Oscar9527/WinRust)** · 📖 **[Architecture Docs (zh-CN)](docs/ARCHITECTURE.md)** · 📝 **[Detailed Fork Changes (zh-CN)](docs/FORK_CHANGES.md)**
+
+<p align="center"><b>Your Windows, minus the bloat.</b><br>The taskbar, Liquid Glass macOS-style Dock, Desktop Organizer fences, File Explorer, file search and Task Manager rebuilt in Rust: native, tiny and fast.</p>
 
 <p align="center">
-  <a href="https://github.com/Lemxy/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Lemxy/WinRust?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
-  <a href="https://github.com/Lemxy/WinRust/releases"><img src="https://img.shields.io/github/downloads/Lemxy/WinRust/total?style=for-the-badge&label=downloads&color=0078D4" alt="Downloads"></a>
-  <a href="https://github.com/Lemxy/WinRust/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lemxy/WinRust/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
+  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Oscar9527/WinRust?style=for-the-badge&logo=github&label=fork%20release&color=B7410E" alt="Fork release"></a>
+  <a href="https://github.com/Lemxy/WinRust"><img src="https://img.shields.io/badge/Upstream-Lemxy%2FWinRust-0078D4?style=for-the-badge&logo=github" alt="Upstream Lemxy/WinRust"></a>
   <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 <p align="center">
@@ -15,15 +18,16 @@
   <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?style=flat-square&logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/no-.NET%20%C2%B7%20Electron-6E5494?style=flat-square" alt="No .NET, no Electron">
   <img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-555?style=flat-square" alt="License">
-  <a href="https://github.com/Lemxy/WinRust/stargazers"><img src="https://img.shields.io/github/stars/Lemxy/WinRust?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
+  <a href="https://github.com/Oscar9527/WinRust/stargazers"><img src="https://img.shields.io/github/stars/Oscar9527/WinRust?style=flat-square&logo=github&color=E3B341" alt="Stars"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lemxy/WinRust/releases/latest"><b>⬇ Download WinRust.exe</b></a> ·
+  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><b>⬇ Download WinRust-DesktopOrganizer.exe</b></a> ·
+  <a href="docs/ARCHITECTURE.md"><b>📖 Architecture</b></a> ·
+  <a href="docs/FORK_CHANGES.md"><b>📝 Fork Changes</b></a> ·
   <a href="#install">Install</a> ·
   <a href="#what-gets-installed">What's inside</a> ·
-  <a href="#community">Community</a> ·
-  <a href="https://discord.gg/5H4r7kBsxP">Discord</a>
+  <a href="https://github.com/Lemxy/WinRust">Upstream</a>
 </p>
 
 <p align="center">English | <a href="README.ru.md">Русский</a> | <a href="README.ja.md">日本語</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh.md">简体中文</a></p>
@@ -111,6 +115,8 @@ The gear at the left end of the bar opens **Bar settings**; a style picked on it
 | **Normal** | Windows 11 blue, the bar at the bottom |
 | **Terminal** | Green on black, Consolas, square corners |
 | **Floating dock** | A pill-shaped bar in the middle; maximized windows get the whole screen, the dock slides away over them and comes back at the bottom edge |
+| **Apple Glass** | *(Added in fork)* Real-time Liquid Glass floating Dock (32bpp PARGB + SDF anti-aliased edges + live blurred window/wallpaper sampling + macOS wave magnification & debouncing + compactness/gap controls) |
+| **Clear** | *(Added in fork)* Transparent floating Dock with high-contrast drop-shadowed glyphs |
 | **Tiling** | A thin bar at the top, amber accent, rounded like Normal; "Tile the windows" puts the open windows side by side |
 | **White road** | Light ivory with gold: faint low-poly triangles, some traced in gold, behind the bar, its panels and rust-settings |
 | **Ruby** | Deep garnet with a bright ruby accent: a smooth top-to-bottom gradient with a soft gloss, behind the bar and its panels |
