@@ -132,17 +132,18 @@ flowchart TD
 - **GDI+ 文字与自愈提交**：通过 `FRAME_GP`（`TextRenderingHintAntiAlias`）绘制所有字体并在 `commit_pargb_frame` 中检测 `UpdateLayeredWindow` 返回值；若 `WS_EX_LAYERED` 状态在显示器热插拔/锁屏后失效，自动重建分层属性并重试提交。
 
 ### 5.2 实时液态毛玻璃背景采集线程（`run_live_capture_worker`）
-为确保在 Windows 10（DWM 不对经典 Win32 开放 `HostBackdropBrush`）与 Windows 11 上都能 100% 稳定呈现实时毛玻璃且绝不黑框，项目采用独立的低开销后台采集线程 + 无锁帧投递管线：
-1. **自适应采样步调（`live_cap_wait_ms`）**：
-   - 画面变化活跃窗口期（900ms 内）：`45ms`（约 22 FPS 丝滑跟随拖动/滚动/视频），窗口切换通知 `16ms` 合并防抖。
-   - 有静止窗口压在 Dock 后：`140ms`。
-   - 纯桌面壁纸静止状态：`250ms`（直接复用模糊壁纸 `WALL_RAW` / `BLUR_WALL`，跳过 `PrintWindow`，接近 0% CPU）。
+后台线程采集 Dock 后方的窗口，用互斥锁保护最新帧，通过窗口消息通知界面重绘。胶囊直边按行复用距离、法向量和阴影计算结果，圆角保留逐像素计算。
+1. **自适应采样间隔（`live_cap_wait_ms`）**
+   - 画面变化后的 300 毫秒内，每轮等待 45 毫秒。窗口切换等事件可以提前唤醒采集线程。
+   - 背后有静止窗口时，每轮等待 360 毫秒。窗口刚移开时，下一轮只等待 45 毫秒以确认变化。
+   - 仅显示静态壁纸时，每轮等待 500 毫秒，跳过 `PrintWindow`。壁纸缓存每秒最多检查一次文件变化，收到系统壁纸变更消息后立即失效。
 2. **干扰窗口过滤（`collect_overlapping_windows`）**：跳过不可见/最小化/无响应/DWM Cloak 窗口、`WS_EX_TRANSPARENT` 透明点击穿透层、Shell 切换器与 `SysShadow`、`tooltips_class32`、`#32768` 菜单、`IME`、`MSCTFIME UI`、`EdgeUiInputWndClass` 等浮层。
 3. **哨兵空白判定与防闪烁状态机**：
    - 调用 `PrintWindow(w, dc, 2)`（`PW_RENDERFULLCONTENT`）前先以 `PRINT_SENTINEL = 0xFE5A_A55A` 填充目标条带区域；`composite_window_into_strip_with_sentinel` 仅跳过未绘制的 `PRINT_SENTINEL` 像素，从而让纯黑/深色应用窗口（`RGB(0,0,0)`）也能被准确采样而不会被误判为空白。
    - 若存在重叠窗口但 `PrintWindow` 瞬时失败，保留上一帧 `LIVE_READY` 不回闪壁纸；连续 2 帧（`empty_streak >= 2`）确认无重叠窗口后才切回壁纸。
 4. **帧间 EMA 平滑与自适应文字对比度**：
-   - 使用统一模糊半径 `radius = 5` 与饱和度 `boost_vibrancy_bgra(..., 1.40, 0.0)`，配合 `blend_bgra_ema`（`6/10` 权重混帧 + 静止后 2 帧完全收敛）抹平单帧跳闪。
+   - 逐字节比较半分辨率背景条带，内容改变时再将宽高各减半。`dock_blur::blur` 依次用半径 2、3、2 做三轮可分离盒式模糊。壁纸缓存仍在半分辨率下使用半径 5，两者的屏幕模糊范围接近。
+   - 实时背景与壁纸的饱和度系数均为 1.18。`blend_bgra_ema` 每次混入 60% 的新帧，画面静止后再用两帧收敛。
    - `paint_glass_pixels` 计算采样区平均亮度并经 `GLASS_LUMA_EMA`（`0.65 * prev + 0.35 * avg`）和宽迟滞区间 `128.0..162.0`（`glass_dark_from_luma`）得出黑白字决策，再通过 `step_glass_dark_t`（`160ms` 线性渐变）平滑过渡 `bar_ink()` / `bar_dim()`。
 
 ### 5.3 Dock 波浪放大与去抖、图标紧凑度及布局控制

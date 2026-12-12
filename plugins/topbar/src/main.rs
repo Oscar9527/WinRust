@@ -20,6 +20,7 @@ extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 mod clip;
+mod dock_blur;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
@@ -4110,7 +4111,6 @@ unsafe fn draw_icon_f(dc: HDC, x: f32, y: f32, ic: HICON, sz: f32) {
 }
 
 /// Downsamples a `sw x sh` 32bpp BGRA byte slice (with `stride` bytes per row) by 2x2 integer block averaging into `dst` (alpha pinned to 255).
-#[cfg(test)]
 fn downsample_bgra_2x_bytes(src: &[u8], sw: usize, sh: usize, stride: usize, dst: &mut Vec<u8>) -> (usize, usize) {
     if sw == 0 || sh == 0 || stride < sw * 4 || src.len() < (sh - 1) * stride + sw * 4 {
         dst.clear();
@@ -4141,21 +4141,13 @@ fn downsample_bgra_2x_bytes(src: &[u8], sw: usize, sh: usize, stride: usize, dst
     (bw, bh)
 }
 
-fn stride_rgb_hash_bytes(src: &[u8], sw: usize, sh: usize, stride: usize) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    if sw == 0 || sh == 0 || stride < sw * 4 || src.len() < (sh - 1) * stride + sw * 4 {
-        return h;
-    }
-    for y in (0..sh).step_by(4) {
-        let row = y * stride;
-        for x in (0..sw).step_by(17) {
-            let off = row + x * 4;
-            let px = (src[off] as u64) | ((src[off + 1] as u64) << 8) | ((src[off + 2] as u64) << 16);
-            h ^= px;
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    h ^ ((sw as u64) << 32) ^ (sh as u64)
+// The compositor already averages 2x2 screen pixels. Average once more before
+// filtering. Three boxes at 4px/texel keep the old ~11px Gaussian falloff.
+fn blur_live_strip(src: &[u8], w: usize, h: usize, small: &mut Vec<u8>, out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> (usize, usize) {
+    let (bw, bh) = downsample_bgra_2x_bytes(src, w, h, w * 4, small);
+    dock_blur::blur(small, bw, bh, out, tmp);
+    boost_vibrancy_bgra(out, 1.18, 0.0);
+    (bw, bh)
 }
 
 /// Three-pass separable sliding-window box blur writing into caller-owned `cur` and `tmp` scratch buffers.
@@ -4267,6 +4259,31 @@ struct BackdropView<'a> {
     origin_y: f32,
     scale_x: f32,
     scale_y: f32,
+}
+
+#[inline]
+fn sample_glass_row(b: &BackdropView<'_>, u: f32, v: f32, dy: f32) -> [f32; 3] {
+    if b.bw <= 0 || b.bh <= 0 || b.pixels.len() < (b.bw * b.bh * 4) as usize {
+        return [238.0, 244.0, 252.0];
+    }
+    let width = b.bw as usize;
+    let u = u.clamp(0.0, (b.bw - 1) as f32);
+    let x = u as usize;
+    let next = (x + 1).min(width - 1);
+    let tx = u - x as f32;
+    let channel = |c: usize, y: f32| {
+        let y = y.clamp(0.0, (b.bh - 1) as f32);
+        let row = y as usize;
+        let ty = y - row as f32;
+        let lerp = |r: usize| {
+            let a = b.pixels[(r * width + x) * 4 + c] as f32;
+            let z = b.pixels[(r * width + next) * 4 + c] as f32;
+            a + (z - a) * tx
+        };
+        let top = lerp(row);
+        top + (lerp((row + 1).min(b.bh as usize - 1)) - top) * ty
+    };
+    [channel(2, v - dy), channel(1, v), channel(0, v + dy)]
 }
 
 pub(crate) struct WallRaw {
@@ -4615,9 +4632,9 @@ fn live_cap_wait_ms(has_overlap: bool, active: bool) -> u64 {
     if active {
         45
     } else if has_overlap {
-        140
+        360
     } else {
-        250
+        500
     }
 }
 
@@ -4637,6 +4654,9 @@ pub(crate) fn blend_bgra_ema(prev: &mut Vec<u8>, next: &[u8], alpha_num: u32, al
 unsafe fn run_live_capture_worker() {
     let hub = live_cap_hub();
     let mut print_dib = PrintDib::empty();
+    let mut spare = PrintDib::empty();
+    let mut small = Vec::new();
+    let mut previous = Vec::new();
     let mut down = Vec::new();
     let mut tmp = Vec::new();
     let mut last_blur: Vec<u8> = Vec::new();
@@ -4645,9 +4665,9 @@ unsafe fn run_live_capture_worker() {
     let mut has_overlap = false;
     let mut empty_streak: u8 = 0;
     let mut settle_ticks: u8 = 0;
+    let mut output_size = (0, 0);
     let mut active_until: u64 = 0;
     let mut last_rect = (0, 0, 0, 0);
-    let mut last_hash = 0u64;
     let mut rev = 0u64;
     let mut last_seq = 0u64;
 
@@ -4673,7 +4693,9 @@ unsafe fn run_live_capture_worker() {
                         }
                         continue;
                     }
-                    let wait_ms = live_cap_wait_ms(has_overlap, now_ms() < active_until || settle_ticks > 0);
+                    // Confirm disappearance quickly even after a long idle period.
+                    let active = now_ms() < active_until || settle_ticks > 0 || (was_live && empty_streak == 1);
+                    let wait_ms = live_cap_wait_ms(has_overlap, active);
                     let (ng, _res) = cv.wait_timeout(g, std::time::Duration::from_millis(wait_ms)).unwrap();
                     g = ng;
                     if g.quit {
@@ -4684,6 +4706,10 @@ unsafe fn run_live_capture_worker() {
                         break (g.dock_hwnd, g.want_rect);
                     }
                 } else {
+                    previous.clear();
+                    settle_ticks = 0;
+                    print_dib = PrintDib::empty();
+                    spare = PrintDib::empty();
                     g = cv.wait(g).unwrap();
                 }
             }
@@ -4698,14 +4724,18 @@ unsafe fn run_live_capture_worker() {
             empty_streak = 0;
         } else {
             empty_streak = empty_streak.saturating_add(1);
+            if empty_streak == 2 {
+                print_dib = PrintDib::empty();
+                spare = PrintDib::empty();
+            }
             if empty_streak >= 2 && was_live {
                 was_live = false;
                 settle_ticks = 0;
                 smooth_blur.clear();
                 last_blur.clear();
-                active_until = now_ms().saturating_add(900);
+                active_until = now_ms().saturating_add(180);
                 last_rect = (0, 0, 0, 0);
-                last_hash = 0;
+                previous.clear();
                 {
                     let (lock, _) = &**hub;
                     let mut g = lock.lock().unwrap();
@@ -4731,6 +4761,11 @@ unsafe fn run_live_capture_worker() {
             }
             let ww = wr.right - wr.left;
             let wh = wr.bottom - wr.top;
+            // Two overlapping windows of different sizes used to allocate and
+            // destroy full-size DIBs on every poll. Bound the spare to 16 MiB.
+            if (print_dib.w, print_dib.h) != (ww, wh) && print_dib.w * print_dib.h <= 4096 * 1024 {
+                std::mem::swap(&mut print_dib, &mut spare);
+            }
             let Some((dc, bits)) = print_dib.ensure(ww, wh) else {
                 continue;
             };
@@ -4751,8 +4786,9 @@ unsafe fn run_live_capture_worker() {
             // Transient PrintWindow failure while overlapping: keep the previous LIVE_READY intact instead of flashing wallpaper.
             continue;
         }
-        let h = stride_rgb_hash_bytes(&down, bw, bh, bw * 4);
-        if was_live && last_rect == rect && last_hash == h {
+        // Compare the complete strip. A sparse hash can miss narrow moving
+        // edges indefinitely. Swap buffers on change instead of copying.
+        if was_live && last_rect == rect && down == previous {
             if settle_ticks == 0 || smooth_blur.len() != last_blur.len() {
                 continue;
             }
@@ -4763,9 +4799,9 @@ unsafe fn run_live_capture_worker() {
             }
             settle_ticks -= 1;
         } else {
-            active_until = now_ms().saturating_add(900);
-            box_blur_rgba_into(&down, bw, bh, 5, &mut last_blur, &mut tmp);
-            boost_vibrancy_bgra(&mut last_blur, 1.40, 0.0);
+            active_until = now_ms().saturating_add(300);
+            output_size = blur_live_strip(&down, bw, bh, &mut small, &mut last_blur, &mut tmp);
+            std::mem::swap(&mut previous, &mut down);
             if !was_live || last_rect != rect || smooth_blur.len() != last_blur.len() {
                 smooth_blur.clear();
                 smooth_blur.extend_from_slice(&last_blur);
@@ -4776,7 +4812,6 @@ unsafe fn run_live_capture_worker() {
             }
             was_live = true;
             last_rect = rect;
-            last_hash = h;
         }
         rev = rev.wrapping_add(1).max(1);
         let rb = ReadyBackdrop {
@@ -4784,15 +4819,16 @@ unsafe fn run_live_capture_worker() {
             cap_y: cy,
             cap_w: cw,
             cap_h: ch,
-            bw: bw as i32,
-            bh: bh as i32,
+            bw: output_size.0 as i32,
+            bh: output_size.1 as i32,
             blur: smooth_blur.clone(),
             rev,
         };
         {
             let (lock, _) = &**hub;
             let mut g = lock.lock().unwrap();
-            if g.quit || !g.enabled {
+            if g.quit || !g.enabled || g.want_rect != rect || g.dock_hwnd != dock_hwnd {
+                previous.clear();
                 continue;
             }
             g.ready = Some(Some(rb));
@@ -4817,6 +4853,9 @@ unsafe fn update_live_capture_rect(hwnd: HWND, rect: (i32, i32, i32, i32), enabl
     let should_notify = {
         let mut g = lock.lock().unwrap();
         let changed = g.enabled != enabled || g.want_rect != rect || g.dock_hwnd != hwnd as isize;
+        if changed {
+            g.ready = None;
+        }
         g.enabled = enabled;
         g.dock_hwnd = hwnd as isize;
         g.want_rect = rect;
@@ -4870,6 +4909,8 @@ unsafe fn sync_live_capture_state(hwnd: HWND, nudge: bool) {
 }
 
 struct BlurWall {
+    checked_ms: u64,
+    generation: u64,
     stamp: (Option<PathBuf>, Option<std::time::SystemTime>),
     sw: i32,
     sh: i32,
@@ -4929,6 +4970,7 @@ pub(crate) fn boost_vibrancy_bgra(pixels: &mut [u8], sat: f32, lift: f32) {
 }
 
 /// Bilinear sample of `[r, g, b]` in `0.0..=255.0` from a 4-byte BGRA buffer.
+#[inline]
 pub(crate) fn sample_bgra_bilinear(pixels: &[u8], bw: i32, bh: i32, u: f32, v: f32) -> [f32; 3] {
     if bw <= 0 || bh <= 0 || pixels.len() < (bw * bh * 4) as usize {
         return [238.0, 244.0, 252.0];
@@ -4961,11 +5003,18 @@ pub(crate) fn sample_bgra_bilinear(pixels: &[u8], bw: i32, bh: i32, u: f32, v: f
 }
 
 pub(crate) unsafe fn with_blurred_wallpaper<R>(sw: i32, sh: i32, f: impl FnOnce(&[u8], i32, i32) -> R) -> Option<R> {
-    let stamp = winrust_common::wallpaper::stamp();
     BLUR_WALL.with_borrow_mut(|slot| {
-        let fresh = slot.as_ref().is_some_and(|w| w.stamp == stamp && w.sw == sw && w.sh == sh);
-        if !fresh {
-            *slot = None;
+        let now = now_ms();
+        if let Some(w) = slot.as_mut().filter(|w| (w.sw, w.sh) == (sw, sh)) {
+            if now.saturating_sub(w.checked_ms) < 1000 {
+                return (!w.pixels.is_empty()).then(|| f(&w.pixels, w.bw, w.bh));
+            }
+            w.checked_ms = now;
+        }
+        let stamp = winrust_common::wallpaper::stamp();
+        if !slot.as_ref().is_some_and(|w| w.stamp == stamp && (w.sw, w.sh) == (sw, sh)) {
+            let generation = key_of((&stamp, sw, sh));
+            let mut wall_raw = None;
             let bw = (sw / 2).max(1);
             let bh = (sh / 2).max(1);
             let mut pixels: Vec<u8> = Vec::new();
@@ -4993,29 +5042,31 @@ pub(crate) unsafe fn with_blurred_wallpaper<R>(sw: i32, sh: i32, f: impl FnOnce(
                                 GdipDeleteGraphics(g);
                             }
                             GdipDisposeImage(src_bmp as *mut GpImage);
-                            *WALL_RAW.lock().unwrap() = Some(std::sync::Arc::new(WallRaw { sw, sh, bw, bh, pixels: raw.clone() }));
                             pixels = box_blur_rgba(&raw, bw as usize, bh as usize, 5);
-                            boost_vibrancy_bgra(&mut pixels, 1.40, 0.0);
+                            wall_raw = Some(std::sync::Arc::new(WallRaw { sw, sh, bw, bh, pixels: raw }));
+                            boost_vibrancy_bgra(&mut pixels, 1.18, 0.0);
                         }
                     }
                     GdipDisposeImage(img);
                 }
             }
-            *slot = Some(BlurWall { stamp, sw, sh, bw, bh, pixels });
+            *WALL_RAW.lock().unwrap() = wall_raw;
+            *slot = Some(BlurWall { checked_ms: now, generation, stamp, sw, sh, bw, bh, pixels });
         }
         let w = slot.as_ref()?;
         (!w.pixels.is_empty()).then(|| f(&w.pixels, w.bw, w.bh))
     })
 }
 
+#[inline]
 pub(crate) fn pack_pargb(r: f32, g: f32, b: f32, a: f32) -> u32 {
-    let alpha = (a * 255.0).round().clamp(0.0, 255.0) as u32;
+    let alpha = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
     if alpha == 0 {
         return 0;
     }
-    let pr = ((r.clamp(0.0, 255.0) * alpha as f32) / 255.0).round().clamp(0.0, alpha as f32) as u32;
-    let pg = ((g.clamp(0.0, 255.0) * alpha as f32) / 255.0).round().clamp(0.0, alpha as f32) as u32;
-    let pb = ((b.clamp(0.0, 255.0) * alpha as f32) / 255.0).round().clamp(0.0, alpha as f32) as u32;
+    let pr = ((r.clamp(0.0, 255.0) * alpha as f32) / 255.0 + 0.5) as u32;
+    let pg = ((g.clamp(0.0, 255.0) * alpha as f32) / 255.0 + 0.5) as u32;
+    let pb = ((b.clamp(0.0, 255.0) * alpha as f32) / 255.0 + 0.5) as u32;
     (alpha << 24) | (pr << 16) | (pg << 8) | pb
 }
 
@@ -5202,7 +5253,8 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
     let sh_sigma = (sc(5) as f32).max(2.5);
     let fallback_bg = [228.0f32, 236.0, 246.0];
 
-    let wall_gen = with_blurred_wallpaper(sw, sh, |_, bw, bh| key_of((sw, sh, bw, bh))).unwrap_or(0);
+    let _ = with_blurred_wallpaper(sw, sh, |_, _, _| ());
+    let wall_gen = BLUR_WALL.with_borrow(|slot| slot.as_ref().map_or(0, |w| w.generation));
     let pad = if is_dock { sc(14) } else { 0 };
     let want_rect = live_capture_rect(wx, wy, win_w, win_h, pill_y, pill_h, is_dock, pad, sw, sh);
     let bar = BAR.load(Relaxed) as HWND;
@@ -5239,8 +5291,9 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
                 pixels: &rb.blur,
                 bw: rb.bw,
                 bh: rb.bh,
-                origin_x: rb.cap_x as f32,
-                origin_y: rb.cap_y as f32,
+                // Align pixel centers, including odd capture sizes.
+                origin_x: rb.cap_x as f32 + 0.5 * rb.cap_w as f32 / rb.bw as f32,
+                origin_y: rb.cap_y as f32 + 0.5 * rb.cap_h as f32 / rb.bh as f32,
                 scale_x: rb.bw as f32 / rb.cap_w.max(1) as f32,
                 scale_y: rb.bh as f32 / rb.cap_h.max(1) as f32,
             });
@@ -5252,8 +5305,8 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
                 pixels: &w.pixels,
                 bw: w.bw,
                 bh: w.bh,
-                origin_x: 0.0,
-                origin_y: 0.0,
+                origin_x: 0.5 * sw as f32 / w.bw as f32,
+                origin_y: 0.5 * sh as f32 / w.bh as f32,
                 scale_x: w.bw as f32 / sw as f32,
                 scale_y: w.bh as f32 / sh as f32,
             });
@@ -5297,22 +5350,25 @@ fn paint_glass_pixels(
         let sheen = (1.0 - vt / 0.32).clamp(0.0, 1.0);
         let sheen_add = 18.0 * sheen * sheen;
         let row = (y * win_w) as usize;
+        // The straight span of the capsule has identical distance, normal and
+        // shadow along a scanline. Only the two end caps need the full SDF.
+        let geometry = |px_c: f32| {
+            let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, glass_rad);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let sh_a = if d <= -sh_off_y {
+                0.36
+            } else {
+                let (d_sh, _, _) = sdf_rounded_rect(px_c, py - sh_off_y, rx, ry, rw, rh, glass_rad);
+                let sh_d = d_sh.max(0.0) / sh_sigma;
+                if sh_d < 3.6 { 0.36 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
+            };
+            (d, nx, ny, cov, sh_a)
+        };
+        let center = if is_dock { geometry(rx + rw * 0.5) } else { (-10.0, 0.0, 0.0, 1.0, 0.0) };
         for x in x0..x1 {
             let px_c = x as f32 + 0.5;
-            let (d, nx, ny, cov, sh_a) = if is_dock {
-                let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, glass_rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let sh_a = if d <= -sh_off_y {
-                    0.36
-                } else {
-                    let (d_sh, _, _) = sdf_rounded_rect(px_c, py - sh_off_y, rx, ry, rw, rh, glass_rad);
-                    let sh_d = d_sh.max(0.0) / sh_sigma;
-                    if sh_d < 3.6 { 0.36 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
-                };
-                (d, nx, ny, cov, sh_a)
-            } else {
-                (-10.0, 0.0, 0.0, 1.0, 0.0)
-            };
+            let straight = is_dock && px_c >= rx + glass_rad && px_c <= rx + rw - glass_rad;
+            let (d, nx, ny, cov, sh_a) = if straight || !is_dock { center } else { geometry(px_c) };
             if cov <= 0.0 && sh_a <= 0.002 {
                 continue;
             }
@@ -5330,12 +5386,22 @@ fn paint_glass_pixels(
                     let disp = bend * 0.9;
                     let sx = scr_x - nx * shift;
                     let sy = scr_y - ny * shift;
-                    let cr = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx - nx * disp - b.origin_x) * b.scale_x, (sy - ny * disp - b.origin_y) * b.scale_y)[0];
-                    let cg = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx - b.origin_x) * b.scale_x, (sy - b.origin_y) * b.scale_y)[1];
-                    let cb = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx + nx * disp - b.origin_x) * b.scale_x, (sy + ny * disp - b.origin_y) * b.scale_y)[2];
-                    ([cr, cg, cb], bend * 18.0)
+                    if straight {
+                        // Only vertical displacement here. Reuse horizontal weights and
+                        // read one channel per displaced coordinate instead of three.
+                        let u = (sx - b.origin_x) * b.scale_x;
+                        let v = (sy - b.origin_y) * b.scale_y;
+                        (sample_glass_row(b, u, v, ny * disp * b.scale_y), bend * 18.0)
+                    } else {
+                        let cr = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx - nx * disp - b.origin_x) * b.scale_x, (sy - ny * disp - b.origin_y) * b.scale_y)[0];
+                        let cg = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx - b.origin_x) * b.scale_x, (sy - b.origin_y) * b.scale_y)[1];
+                        let cb = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx + nx * disp - b.origin_x) * b.scale_x, (sy + ny * disp - b.origin_y) * b.scale_y)[2];
+                        ([cr, cg, cb], bend * 18.0)
+                    }
                 } else {
-                    (sample_bgra_bilinear(b.pixels, b.bw, b.bh, (scr_x - b.origin_x) * b.scale_x, (scr_y - b.origin_y) * b.scale_y), 0.0)
+                    let u = (scr_x - b.origin_x) * b.scale_x;
+                    let v = (scr_y - b.origin_y) * b.scale_y;
+                    (sample_bgra_bilinear(b.pixels, b.bw, b.bh, u, v), 0.0)
                 }
             } else {
                 (fallback_bg, 0.0)
@@ -7606,6 +7672,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DISPLAYCHANGE | 0x031E => recover_after_display_reset(hwnd),
         0x0218 if wp == 7 || wp == 18 => recover_after_display_reset(hwnd),
+        WM_SETTINGCHANGE if wp == SPI_SETDESKWALLPAPER as usize => {
+            BLUR_WALL.with_borrow_mut(|slot| *slot = None);
+            if glass() {
+                InvalidateRect(hwnd, null(), 0);
+                sync_live_capture_state(hwnd, true);
+            }
+        }
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
@@ -8352,12 +8425,44 @@ mod sdf_glass_magnify_tests {
         let (bw, bh) = super::downsample_bgra_2x_bytes(&src, 3, 3, 16, &mut dst);
         assert_eq!((bw, bh), (1, 1));
         assert_eq!(dst, vec![60, 50, 40, 255]);
+    }
 
-        let h1 = super::stride_rgb_hash_bytes(&src, 3, 3, 16);
-        src[3] = 250; // alpha change must be ignored by hash
-        assert_eq!(super::stride_rgb_hash_bytes(&src, 3, 3, 16), h1);
-        src[0] = 31; // blue change alters hash
-        assert_ne!(super::stride_rgb_hash_bytes(&src, 3, 3, 16), h1);
+    #[test]
+    fn straight_edge_refraction_matches_three_bilinear_samples() {
+        let pixels: Vec<u8> = (0..9 * 5 * 4).map(|n| (n * 73) as u8).collect();
+        let b = super::BackdropView {
+            pixels: &pixels, bw: 9, bh: 5, origin_x: 0.0, origin_y: 0.0, scale_x: 0.25, scale_y: 0.25,
+        };
+        for (u, v, dy) in [(-1.0, 0.1, -0.3), (4.25, 2.6, 0.2), (8.5, 4.0, 0.4)] {
+            let got = super::sample_glass_row(&b, u, v, dy);
+            for (c, y) in [v - dy, v, v + dy].into_iter().enumerate() {
+                let expected = super::sample_bgra_bilinear(&pixels, 9, 5, u, y)[c];
+                assert!((got[c] - expected).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn live_blur_keeps_the_screen_space_soft_edge() {
+        // A black-to-white step. Compare the reconstructed profile at screen
+        // pixel centers, including the tails, against the half-size filter.
+        let (w, h) = (96, 24);
+        let mut strip = vec![255; w * h * 4];
+        for row in strip.chunks_exact_mut(w * 4) {
+            for px in row[..w * 2].chunks_exact_mut(4) {
+                px[..3].fill(0);
+            }
+        }
+        let reference = super::box_blur_rgba(&strip, w, h, 5);
+        let (mut small, mut out, mut tmp) = (vec![], vec![], vec![]);
+        let size = super::blur_live_strip(&strip, w, h, &mut small, &mut out, &mut tmp);
+        assert_eq!(size, (48, 12));
+        for x in 0..192 {
+            let px = x as f32 + 0.5;
+            let old = super::sample_bgra_bilinear(&reference, 96, 24, px * 0.5 - 0.5, 6.0)[0];
+            let new = super::sample_bgra_bilinear(&out, 48, 12, px * 0.25 - 0.5, 3.0)[0];
+            assert!((old - new).abs() <= 6.0, "x={x}, old={old}, new={new}");
+        }
     }
 
     #[test]
@@ -8510,8 +8615,8 @@ mod sdf_glass_magnify_tests {
     fn live_cap_wait_ms_paces_active_overlap_and_idle() {
         assert_eq!(super::live_cap_wait_ms(true, true), 45);
         assert_eq!(super::live_cap_wait_ms(false, true), 45);
-        assert_eq!(super::live_cap_wait_ms(true, false), 140);
-        assert_eq!(super::live_cap_wait_ms(false, false), 250);
+        assert_eq!(super::live_cap_wait_ms(true, false), 360);
+        assert_eq!(super::live_cap_wait_ms(false, false), 500);
     }
 
     #[test]
