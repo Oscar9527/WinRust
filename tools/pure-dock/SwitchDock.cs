@@ -2,6 +2,8 @@
 // tasks and processes need elevation. The Dock and its startup entry do not.
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
+using System.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -68,8 +70,64 @@ static class SwitchDock {
                 throw new Exception("请在旧 Dock 空白处右键选择退出，然后重试。");
         }
     }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool MoveFileEx(string from,string to,int flags);
+    static bool NeedsRestart;
+    static void CheckDirectory(string path) {
+        if(Directory.Exists(path) && (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+            throw new IOException("拒绝清理重定向目录："+path);
+    }
+    static void RemoveProgram(string path) {
+        if(!File.Exists(path)) return;
+        try { File.Delete(path); return; }
+        catch(IOException) {}
+        catch(UnauthorizedAccessException) {}
+        // Only queue an opaque retired filename, never a future installation.
+        string retired=path+"."+Guid.NewGuid().ToString("N")+".old";
+        File.Move(path,retired);
+        if(!MoveFileEx(retired,null,4)) {
+            int error=Marshal.GetLastWin32Error();
+            File.Move(retired,path);
+            throw new System.ComponentModel.Win32Exception(error);
+        }
+        NeedsRestart=true;
+    }
+    static void RemoveEmpty(string path) {
+        if(Directory.Exists(path) && Directory.GetFileSystemEntries(path).Length==0)
+            Directory.Delete(path);
+    }
+    // Run without elevation. Remove only the exact managed block, preserving
+    // surrounding profile bytes, BOM, line endings and user customizations.
+    static void CleanProfiles() {
+        string block;
+        using(var stream=typeof(SwitchDock).Assembly.GetManifestResourceStream("ProfileBlock"))
+        using(var reader=new StreamReader(stream)) block=reader.ReadToEnd().Replace("\r\n","\n").TrimEnd();
+        var bytes=Encoding.GetEncoding(28591);
+        foreach(string shell in new[]{"WindowsPowerShell","PowerShell"}) {
+            string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),shell,"Microsoft.PowerShell_profile.ps1");
+            if(!File.Exists(path) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) continue;
+            string old=bytes.GetString(File.ReadAllBytes(path)), text=old;
+            foreach(string eol in new[]{"\r\n","\n"}) {
+                string match=block.Replace("\n",eol);
+                text=text.Replace(match+"\r\n","").Replace(match+"\n","");
+                if(text.EndsWith(match,StringComparison.Ordinal)) text=text.Substring(0,text.Length-match.Length);
+            }
+            if(text==old) continue;
+            string body=text.StartsWith("\u00ef\u00bb\u00bf",StringComparison.Ordinal) ? text.Substring(3) : text;
+            if(body.Trim().Length==0) File.Delete(path);
+            else {
+                string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+                try {
+                    File.WriteAllBytes(temp,bytes.GetBytes(text));
+                    File.Replace(temp,path,null);
+                } finally { if(File.Exists(temp)) File.Delete(temp); }
+            }
+        }
+    }
     static int RetireLegacy() {
-        // Restrict changes to tasks created by this installer for the current user.
+        CheckDirectory(Legacy);
+        if(!File.Exists(Old("topbar")) && !File.Exists(Old("reshell"))) return 0;
+        var tasks=new List<string>();
         dynamic scheduler=Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
         scheduler.Connect();
         dynamic root=scheduler.GetFolder(@"\");
@@ -79,20 +137,40 @@ static class SwitchDock {
             dynamic def=task.Definition;
             if(def.Actions.Count!=1 || (int)def.Actions[1].Type!=0 || !Same((string)def.Actions[1].Path,Old(name))) continue;
             string id=def.Principal.UserId;
-            if(String.IsNullOrEmpty(id)) continue;
+            if(String.IsNullOrEmpty(id)) throw new Exception("无法确认旧任务所属账户，已保留旧程序。");
             var sid=id.StartsWith("S-1-") ? new SecurityIdentifier(id) : (SecurityIdentifier)new NTAccount(id).Translate(typeof(SecurityIdentifier));
-            if(sid.Equals(User) && task.Enabled) task.Enabled=false;
+            if(!sid.Equals(User)) throw new Exception("其他账户仍在使用旧版 Dock，已保留旧程序。");
+            tasks.Add(name);
         }
-        // Never take down the current shell helpers if we cannot verify the
-        // native tray. Disabled tasks take effect on the next sign-in instead.
-        if(!HasExplorerTray()) return SwitchAtSignIn;
-        foreach(var p in Process.GetProcessesByName("reshell")) using(p) {
-            if(p.SessionId!=Session || !Same(p.MainModule.FileName,Old("reshell"))) continue;
-            p.Kill();
-            if(!p.WaitForExit(5000)) throw new Exception("旧版 reshell 仍在运行。");
+        foreach(string name in new[]{"topbar","reshell"}) {
+            string path=Old(name);
+            if(!File.Exists(path)) continue;
+            if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) throw new IOException("拒绝清理链接："+path);
+            if(!tasks.Contains(name)) {
+                string binary=Encoding.ASCII.GetString(File.ReadAllBytes(path));
+                if(!binary.Contains("WinRust") || !binary.Contains("Shell_TrayWnd"))
+                    throw new Exception("无法确认文件属于旧版 WinRust，已保留："+path);
+            }
         }
-        CloseDock(Old("topbar"));
-        return 0;
+        bool live=HasExplorerTray();
+        if(live) {
+            foreach(var p in Process.GetProcessesByName("reshell")) using(p) {
+                if(p.SessionId!=Session || !Same(p.MainModule.FileName,Old("reshell"))) continue;
+                p.Kill();
+                if(!p.WaitForExit(5000)) throw new Exception("旧版 reshell 仍在运行。");
+            }
+            CloseDock(Old("topbar"));
+        }
+        foreach(string name in tasks) root.DeleteTask(name,0);
+        foreach(string name in new[]{"topbar","reshell"}) RemoveProgram(Old(name));
+        RemoveEmpty(Legacy);
+        string tm=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"rtaskmgr");
+        if(Directory.Exists(tm) && !File.Exists(Path.Combine(tm,"rtaskmgr-win32.exe"))) {
+            CheckDirectory(tm);
+            RemoveProgram(Path.Combine(tm,"rs-du.exe"));
+            RemoveEmpty(tm);
+        }
+        return NeedsRestart ? 11 : live ? 0 : SwitchAtSignIn;
     }
     static bool Install() {
         bool deferred=false;
@@ -101,24 +179,27 @@ static class SwitchDock {
         try {
             using(var src=typeof(SwitchDock).Assembly.GetManifestResourceStream("PureDock"))
             using(var dst=new FileStream(temp,FileMode.CreateNew,FileAccess.Write)) src.CopyTo(dst);
+            bool samePayload=File.Exists(Dock) && System.Linq.Enumerable.SequenceEqual(File.ReadAllBytes(temp),File.ReadAllBytes(Dock));
+            if(!samePayload) {
+                if(File.Exists(Dock)) {
+                    CloseDock(Dock);
+                    File.Replace(temp,Dock,null);
+                } else File.Move(temp,Dock);
+            }
             if(File.Exists(Old("topbar")) || File.Exists(Old("reshell"))) {
                 var info=new ProcessStartInfo(Application.ExecutablePath,"--retire "+User.Value);
                 info.Verb="runas"; info.UseShellExecute=true;
                 using(var worker=Process.Start(info)) {
                     worker.WaitForExit();
-                    if(worker.ExitCode==SwitchAtSignIn) deferred=true;
-                    else if(worker.ExitCode!=0) throw new Exception("旧版未完全退出，请检查管理员授权和任务栏状态。");
+                    if(worker.ExitCode==11) { NeedsRestart=true; deferred=true; }
+                    else if(worker.ExitCode==SwitchAtSignIn) deferred=true;
+                    else if(worker.ExitCode!=0) throw new Exception("旧版卸载未完成，请检查管理员授权和文件占用。");
                 }
             }
             // A portable Dock can also own the single-instance mutex. Leave
             // it alone and let the installed copy start on the next sign-in.
-            if(!deferred && HasExplorerTray()) CloseDock(Dock);
-            bool startNow=FindWindow("topbar",null)==IntPtr.Zero;
-            if(File.Exists(Dock)) {
-                // An already running copy may have the destination locked.
-                if(!System.Linq.Enumerable.SequenceEqual(File.ReadAllBytes(temp),File.ReadAllBytes(Dock)))
-                    File.Replace(temp,Dock,null);
-            } else File.Move(temp,Dock);
+            IntPtr existing=FindWindow("topbar",null);
+            bool startNow=existing==IntPtr.Zero;
             using(var run=Registry.CurrentUser.CreateSubKey(Run)) {
                 foreach(string name in new[]{"topbar","reshell"}) {
                     string path=run.GetValue(name) as string;
@@ -126,7 +207,15 @@ static class SwitchDock {
                 }
                 run.SetValue("WinRustPureDock","\""+Dock+"\"");
             }
-            if(!startNow) return false;
+            try { CleanProfiles(); }
+            catch(Exception e) { MessageBox.Show("旧版 PowerShell 配置未完全清理："+e.Message,Title); }
+            if(!startNow) {
+                if(deferred) return false;
+                try {
+                    using(var current=Process.GetProcessById(Owner(existing)))
+                        return Same(current.MainModule.FileName,Dock);
+                } catch(Exception) { return false; }
+            }
             var start=new ProcessStartInfo(Dock){UseShellExecute=false,WorkingDirectory=Home};
             using(var p=Process.Start(start)) {
                 bool ready=false;
@@ -147,9 +236,11 @@ static class SwitchDock {
                 if(User.Value!=args[1]) throw new Exception("请使用当前登录账户授权，未修改其他账户。");
                 return RetireLegacy();
             }
-            if(!unattended && MessageBox.Show("安装纯 Dock，保留 Windows 桌面和任务栏。将停用旧版 topbar 和 reshell 的启动项，开启新版登录启动。检测到原生任务栏时会退出标准安装的旧版，否则保留旧进程至注销。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
+            if(!unattended && MessageBox.Show("安装纯 Dock 并开启登录启动，同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
             bool started=Install();
-            if(!unattended) MessageBox.Show(started
+            if(!unattended) MessageBox.Show(NeedsRestart
+                ? "纯 Dock 已安装。旧文件正在使用，请保存工作后重启电脑，完成卸载并启动新版。"
+                : started
                 ? "纯 Dock 已安装并启动。请测试点击桌面时应用是否还会被遮挡。"
                 : "纯 Dock 已安装。当前 Dock 仍在运行，请保存工作后注销 Windows 再登录，新版将自动启动。无需运行桌面恢复工具。",Title);
             return 0;
