@@ -664,6 +664,7 @@ fn font_file(name: &str) -> bool {
 }
 
 const SANS_CANDIDATES: [&str; 10] = [
+    "Microsoft YaHei UI",
     "PingFang SC",
     "苹方-简",
     "SF Pro SC",
@@ -671,7 +672,6 @@ const SANS_CANDIDATES: [&str; 10] = [
     "HarmonyOS Sans SC",
     "MiSans",
     "Noto Sans SC",
-    "Microsoft YaHei UI",
     "Segoe UI Variable Text",
     "Segoe UI",
 ];
@@ -736,7 +736,11 @@ fn installed_font_names() -> &'static [String] {
         let face = unsafe { &(*lpelfe).lfFaceName };
         let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
         if len > 0 {
-            let name = String::from_utf16_lossy(&face[..len]);
+            let mut name = String::from_utf16_lossy(&face[..len]);
+            // GDI can enumerate the localized family name on Chinese Windows.
+            if name.eq_ignore_ascii_case("微软雅黑 UI") {
+                name = "Microsoft YaHei UI".to_owned();
+            }
             if !name.starts_with('@') {
                 let list = unsafe { &mut *(lparam as *mut Vec<String>) };
                 if !list.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
@@ -765,6 +769,9 @@ fn installed_font_names() -> &'static [String] {
 fn detect_installed_sans() -> &'static str {
     let names = installed_font_names();
     if names.is_empty() {
+        if font_file("msyh.ttc") {
+            return "Microsoft YaHei UI";
+        }
         return if font_file("SegUIVar.ttf") { "Segoe UI Variable Text" } else { "Segoe UI" };
     }
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -774,7 +781,7 @@ fn detect_installed_sans() -> &'static str {
 static FONT_IDX: AtomicU8 = AtomicU8::new(u8::MAX);
 static FONT_AT: AtomicU64 = AtomicU64::new(0);
 
-/// Lists installed clean UI fonts available on this machine, in priority order.
+/// Lists installed clean UI fonts available on this machine, in menu order.
 pub fn installed_ui_fonts() -> Vec<&'static str> {
     let names = installed_font_names();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -816,7 +823,7 @@ pub fn set_ui_font_choice(face: &str) {
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }
 
-/// The proportional UI font: uses user override if valid & installed, else PingFang SC / modern CJK UI fonts, then YaHei / Segoe UI.
+/// The proportional UI font: uses user override if valid & installed, else prefer Microsoft YaHei UI, then other CJK families and Segoe UI.
 pub fn sans_face() -> &'static str {
     static AUTO: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
     let custom = ui_font_choice();
@@ -903,11 +910,13 @@ mod tests {
     }
 
     #[test]
-    fn sans_face_prefers_pingfang_then_modern_cjk_fallbacks() {
-        assert_eq!(pick_sans_face(&["Microsoft YaHei UI", "Noto Sans SC", "PingFang SC"]), "PingFang SC");
-        assert_eq!(pick_sans_face(&["Segoe UI", "苹方-简", "Microsoft YaHei UI"]), "苹方-简");
-        assert_eq!(pick_sans_face(&["Microsoft YaHei UI", "Noto Sans SC"]), "Noto Sans SC");
-        assert_eq!(pick_sans_face(&["Microsoft YaHei UI", "Segoe UI"]), "Microsoft YaHei UI");
+    fn automatic_ui_font_prefers_yahei_and_keeps_cjk_fallbacks() {
+        let installed = ["Noto Sans SC", "PingFang SC", "Microsoft YaHei UI"];
+        assert_eq!(pick_sans_face(&installed), "Microsoft YaHei UI");
+        assert_eq!(resolve_ui_font_choice("Noto Sans SC", &installed), "Noto Sans SC");
+        assert_eq!(pick_sans_face(&["Segoe UI", "苹方-简"]), "苹方-简");
+        assert_eq!(pick_sans_face(&["Noto Sans SC", "PingFang SC"]), "PingFang SC");
+        assert_eq!(pick_sans_face(&["Segoe UI", "Noto Sans SC"]), "Noto Sans SC");
         assert_eq!(pick_sans_face(&["Arial"]), "Segoe UI");
         assert!(!sans_face().is_empty());
     }

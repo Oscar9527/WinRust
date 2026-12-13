@@ -533,7 +533,12 @@ pub unsafe fn fit_columns(list: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
-    let w0 = name_col_width(cr.right, rest, sc(200), sc(64), sc(120));
+    // Before first show the list may still report its full width even when
+    // the rows already require a vertical scrollbar.
+    let pending_scroll = GetWindowLongW(list, GWL_STYLE) as u32 & WS_VSCROLL == 0
+        && SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) > SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0);
+    let width = cr.right - if pending_scroll { GetSystemMetrics(SM_CXVSCROLL) } else { 0 };
+    let w0 = name_col_width(width, rest, sc(200), sc(64), sc(120));
     SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, w0 as isize);
 }
 
