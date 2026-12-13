@@ -12,13 +12,13 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyProduct("WinRust Dock")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.1")]
 [assembly: System.Reflection.AssemblyTitle("WinRust Dock Setup")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
 
 static class SwitchDock {
-    const string Title = "WinRust Dock 1.0.0";
+    const string Title = "WinRust Dock 1.0.1";
     const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static readonly string Legacy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "topbar");
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"WinRust\PureDock");
@@ -251,11 +251,10 @@ static class SwitchDock {
             }
             if(!unattended && MessageBox.Show("安装纯 Dock 并开启登录启动。运行时默认隐藏 Windows 任务栏，退出后恢复。同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
             bool started=Install();
-            if(!unattended) MessageBox.Show(NeedsRestart
-                ? "纯 Dock 已安装。旧文件正在使用，请保存工作后重启电脑，完成卸载并启动新版。"
-                : started
-                ? "纯 Dock 已安装并启动。请测试点击桌面时应用是否还会被遮挡。"
-                : "纯 Dock 已安装。当前 Dock 仍在运行，请保存工作后注销 Windows 再登录，新版将自动启动。无需运行桌面恢复工具。",Title);
+            if(!unattended && NeedsRestart)
+                MessageBox.Show("旧版文件仍在使用。请保存工作后重启电脑，完成更新。",Title);
+            else if(!unattended && !started)
+                MessageBox.Show("当前 Dock 仍在运行。请保存工作后注销并重新登录，新版将自动启动。",Title);
             return 0;
         } catch(Exception e) {
             if(unattended) File.WriteAllText(Path.Combine(Path.GetTempPath(),"WinRust-Dock-setup-error.txt"),e.ToString());
