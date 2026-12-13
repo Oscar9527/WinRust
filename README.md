@@ -1,14 +1,12 @@
-> **Dock preview** · [Download the standalone Dock and legacy desktop recovery tool](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3-preview.5). This branch keeps the Windows desktop. The original suite documentation below describes older releases. The Explorer replacement and rs-shell are no longer included.
-
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="140"></p>
 
-<h1 align="center">WinRust (Desktop Organizer & Liquid Glass Dock Fork)</h1>
+<h1 align="center">WinRust · Standalone Dock</h1>
 
 > [!NOTE]
 > **Upstream Attribution**: Forked from **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)** by original author **[@Lemxy](https://github.com/Lemxy)** (rebased on upstream `c46def6`, v0.8.1), preserving all upstream copyrights, [CONTRIBUTORS.md](CONTRIBUTORS.md), and dual licensing under **MIT / Apache-2.0**.  
 > **Fork Repository**: **[Oscar9527/WinRust](https://github.com/Oscar9527/WinRust)** · 📖 **[Architecture Docs (zh-CN)](docs/ARCHITECTURE.md)** · 📝 **[Detailed Fork Changes (zh-CN)](docs/FORK_CHANGES.md)**
 
-<p align="center"><b>Your Windows, minus the bloat.</b><br>The taskbar, Liquid Glass macOS-style Dock, Desktop Organizer fences, File Explorer, file search and Task Manager rebuilt in Rust: native, tiny and fast.</p>
+<p align="center">A standalone Dock for Windows 10 and 11 x64. Keep your Windows desktop, icons and File Explorer.</p>
 
 <p align="center">
   <a href="https://github.com/Oscar9527/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Oscar9527/WinRust?style=for-the-badge&logo=github&label=fork%20release&color=B7410E" alt="Fork release"></a>
@@ -24,15 +22,25 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><b>⬇ Download WinRust-DesktopOrganizer.exe</b></a> ·
+  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><b>⬇ Download the standalone Dock</b></a> ·
   <a href="docs/ARCHITECTURE.md"><b>📖 Architecture</b></a> ·
   <a href="docs/FORK_CHANGES.md"><b>📝 Fork Changes</b></a> ·
   <a href="#install">Install</a> ·
-  <a href="#what-gets-installed">What's inside</a> ·
   <a href="https://github.com/Lemxy/WinRust">Upstream</a>
 </p>
 
 <p align="center">English | <a href="README.ru.md">Русский</a> | <a href="README.ja.md">日本語</a> | <a href="README.pt-BR.md">Português (Brasil)</a> | <a href="README.zh.md">简体中文</a></p>
+
+## Install
+
+[Download topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/topbar.exe) and run it to start the Dock. It hides the Windows taskbar while running. Close the Dock to restore the taskbar. Startup and updates are manual.
+
+If a previous WinRust installation replaced your desktop, finish any file transfers and run [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/WinRust-RestoreDesktop.exe) first. Confirm the administrator prompt and recovery dialog. This closes legacy file manager windows and keeps your installed Dock. Exit the old Dock before replacing its executable.
+
+Both files are unsigned. Verify their SHA-256 hashes on the [release page](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3). To build both programs, run scripts/build-dock.ps1 and look in target/dock.
+
+<details>
+<summary>Historical reference for the older suite, including retired components</summary>
 
 ![The WinRust bar with its settings menu, Ruby theme](docs/screenshots/taskbar.webp)
 
@@ -242,3 +250,5 @@ Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at y
   <img src="assets/logo.svg" alt="" width="42"><br>
   <sub>Made with Rust · <a href="https://discord.gg/5H4r7kBsxP">Discord</a> · <a href="https://github.com/Lemxy/WinRust/issues/new">Report a bug</a> · Star the repo if WinRust helps you</sub>
 </p>
+
+</details>

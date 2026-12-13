@@ -1,4 +1,7 @@
-> **Dock preview** · [Download the standalone Dock and legacy desktop recovery tool](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3-preview.5). This branch keeps the Windows desktop. The original suite documentation below describes older releases. The Explorer replacement and rs-shell are no longer included.
+> **[WinRust v0.8.1-oscar.3 · Standalone Dock](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3)** · [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/topbar.exe) · [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/WinRust-RestoreDesktop.exe)
+
+<details>
+<summary>Legacy suite documentation · Previous releases</summary>
 
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
@@ -221,3 +224,5 @@ Licenciado sob [MIT](LICENSE-MIT) ou [Apache-2.0](LICENSE-APACHE), à sua escolh
   <img src="assets/logo.svg" alt="" width="42"><br>
   <sub>Feito com Rust · <a href="https://discord.gg/5H4r7kBsxP">Discord</a> · <a href="https://github.com/Lemxy/WinRust/issues/new">Reportar um bug</a> · Deixe uma estrela se o WinRust te ajudou</sub>
 </p>
+
+</details>

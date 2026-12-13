@@ -6,7 +6,7 @@
 > **原作者与上游项目声明**：本项目 Fork 自 **[@Lemxy](https://github.com/Lemxy)** 的开源项目 **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)**（对齐上游提交 `c46def6`，v0.8.1），完整保留原作者版权、贡献者列表（[CONTRIBUTORS.md](CONTRIBUTORS.md)）与 **MIT / Apache-2.0** 双许可证。  
 > **二次开发仓库**：**[Oscar9527/WinRust](https://github.com/Oscar9527/WinRust)** · 📖 **[完整项目架构文档](docs/ARCHITECTURE.md)** · 📝 **[二次开发全部改动清单](docs/FORK_CHANGES.md)**
 
-这个预览分支保留 Windows 桌面、图标、字体和文件夹窗口。独立 Dock 运行时隐藏系统任务栏，可搭配其他桌面整理软件。
+独立版保留 Windows 桌面、图标、字体和文件夹窗口。独立 Dock 运行时隐藏系统任务栏，可搭配其他桌面整理软件。
 
 [English](README.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Português (Brasil)](README.pt-BR.md) | **简体中文**
 
@@ -36,10 +36,10 @@
 
 ## 安装
 
-从[独立 Dock 预览版](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3-preview.5)下载 Windows x64 文件。程序没有代码签名，发布页提供 SHA-256 校验值。
+从[独立 Dock 正式版](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3)下载 Windows x64 文件。程序没有代码签名，发布页提供 SHA-256 校验值。
 
-- **正常使用 Windows 桌面**时，下载并运行 `topbar.exe` 即可。无需运行安装器。退出 Dock 后恢复系统任务栏。独立程序不会自行设置开机启动。
-- **旧版 WinRust 已接管桌面**时，先等文件操作结束，再运行 `WinRust-RestoreDesktop.exe`，确认管理员提示和恢复提示。工具卸载旧版桌面组件、还原已备份的文件夹关联及服务设置，保留 Dock、个人文件和分区配置。Windows 桌面不会沿用旧分区的排列方式。已有 Dock 仍在运行时不要重复启动。
+- **正常使用 Windows 桌面**时，下载并运行 [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/topbar.exe) 即可。无需运行安装器。退出 Dock 后恢复系统任务栏。独立程序不会自行设置开机启动。
+- **旧版 WinRust 已接管桌面**时，先等文件操作结束，再运行 [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/WinRust-RestoreDesktop.exe)，确认管理员提示和恢复提示。工具卸载旧版桌面组件、还原已备份的文件夹关联及服务设置，保留 Dock、个人文件和分区配置。Windows 桌面不会沿用旧分区的排列方式。已有 Dock 仍在运行时不要重复启动。
 - 如果需要更新已安装的 Dock，先退出它，再用新版覆盖 `%ProgramFiles%\topbar\topbar.exe`，然后重新启动。旧版开发脚本安装的用户请使用 `scripts\user-mode.ps1 -Undo` 并重新登录。
 
 ## 卸载
