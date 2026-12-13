@@ -36,11 +36,11 @@
 
 ## 纯 Dock 预览版 · Windows x64
 
-- 已安装旧版的用户请双击 [WinRust-PureDock-Setup.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/WinRust-PureDock-Setup.exe)。确认后会停用当前用户标准安装路径下旧版 topbar 和 reshell 的启动任务，退出旧进程，保留旧文件和配置。切换旧版时需要管理员确认。新版安装到 %LOCALAPPDATA%\WinRust\PureDock，并通过当前用户的 WinRustPureDock 启动项随登录运行。
-- 只想试用时，先退出已有 Dock，再运行 [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/topbar.exe)。便携版不会清理旧启动项，也不会自行设置开机启动。
-- 若旧版仍在接管 Windows 桌面，请先等文件操作结束，再运行 [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/WinRust-RestoreDesktop.exe)。已恢复 Windows 桌面的用户可跳过此步。
+- 已安装旧版的用户请双击 [WinRust-PureDock-Setup.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/WinRust-PureDock-Setup.exe)。确认后会停用当前用户标准安装路径下旧版 topbar 和 reshell 的启动任务，退出旧进程，保留旧文件和配置。切换旧版时需要管理员确认。新版安装到 %LOCALAPPDATA%\WinRust\PureDock，并通过当前用户的 WinRustPureDock 启动项随登录运行。
+- 只想试用时，先退出已有 Dock，再运行 [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/topbar.exe)。便携版不会清理旧启动项，也不会自行设置开机启动。
+- 若旧版仍在接管 Windows 桌面，请先等文件操作结束，再运行 [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/WinRust-RestoreDesktop.exe)。已恢复 Windows 桌面的用户可跳过此步。
 
-两个预览程序均未签名。可对照 [SHA256SUMS.txt](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/SHA256SUMS.txt) 校验。腾讯桌面整理的兼容性仍需在安装该软件的电脑上验证。
+发布页中的三个程序均未签名。可对照 [SHA256SUMS.txt](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/SHA256SUMS.txt) 校验。腾讯桌面整理的兼容性仍需在安装该软件的电脑上验证。
 
 ## 卸载与构建
 

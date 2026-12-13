@@ -33,11 +33,11 @@
 
 ## Pure Dock preview for Windows x64
 
-The native Windows taskbar stays visible. Run [WinRust-PureDock-Setup.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/WinRust-PureDock-Setup.exe) to stop the standard legacy topbar and reshell installation and disable its startup tasks for the current user. Approve elevation for that step. Existing files and settings are kept. The new Dock starts at sign-in from %LOCALAPPDATA%\WinRust\PureDock.
+The native Windows taskbar stays visible. Run [WinRust-PureDock-Setup.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/WinRust-PureDock-Setup.exe) to stop the standard legacy topbar and reshell installation and disable its startup tasks for the current user. Approve elevation for that step. Existing files and settings are kept. The new Dock starts at sign-in from %LOCALAPPDATA%\WinRust\PureDock.
 
-For portable use, exit any existing Dock and run [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/topbar.exe). This leaves startup entries unchanged. If the legacy suite still owns your desktop, finish any file transfers and run [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/WinRust-RestoreDesktop.exe) first.
+For portable use, exit any existing Dock and run [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/topbar.exe). This leaves startup entries unchanged. If the legacy suite still owns your desktop, finish any file transfers and run [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/WinRust-RestoreDesktop.exe) first.
 
-Both preview files are unsigned. Verify [checksums](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/SHA256SUMS.txt). To remove the installed preview, exit the Dock, disable WinRustPureDock in Startup apps and delete the PureDock folder. Build with scripts/build-pure-dock.ps1. Output is in target/dock.
+All three downloads are unsigned. Verify [checksums](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.2/SHA256SUMS.txt). To remove the installed preview, exit the Dock, disable WinRustPureDock in Startup apps and delete the PureDock folder. Build with scripts/build-pure-dock.ps1. Output is in target/dock.
 
 <details>
 <summary>Historical reference for the older suite, including retired components</summary>

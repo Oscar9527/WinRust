@@ -29,12 +29,40 @@ static class SwitchDock {
     }
     static bool Same(string a,string b) { return string.Equals(a.Trim('"'),b,StringComparison.OrdinalIgnoreCase); }
     static string Old(string name) { return Path.Combine(Legacy,name+".exe"); }
-    static void RequireExplorer() {
-        int pid=Owner(GetShellWindow());
-        if(pid!=0) using(var shell=Process.GetProcessById(pid)) {
-            if(shell.ProcessName.Equals("explorer",StringComparison.OrdinalIgnoreCase)) return;
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
+
+    static string OwnerName(IntPtr window) {
+        int pid=Owner(window);
+        if(pid!=0) try {
+            using(var process=Process.GetProcessById(pid)) {
+                if(process.SessionId==Session) return process.ProcessName.ToLowerInvariant();
+            }
+        } catch(ArgumentException) {
+            // Explorer may have restarted between querying the window and its owner.
+        } catch(InvalidOperationException) {}
+        return "";
+    }
+    static bool HasExplorerTray() {
+        // Legacy topbar creates a second, hidden Shell_TrayWnd. Check every owner.
+        IntPtr tray=IntPtr.Zero;
+        for(int i=0;i<64;i++) {
+            tray=FindWindowEx(IntPtr.Zero,tray,"Shell_TrayWnd",null);
+            if(tray==IntPtr.Zero) break;
+            if(OwnerName(tray)=="explorer") return true;
         }
-        throw new Exception("Windows 桌面尚未恢复。若装过旧版 WinRust 桌面，请先运行 WinRust-RestoreDesktop.exe。");
+        return false;
+    }
+    static void RequireExplorer() {
+        for(int attempt=0;attempt<6;attempt++) {
+            string shell=OwnerName(GetShellWindow());
+            if(shell=="explorer") return;
+            if(shell=="rust-explorer" || shell=="rs-shell")
+                throw new Exception("检测到旧版 WinRust 桌面正在运行。请等文件操作结束，再从本版发布页下载并运行 WinRust-RestoreDesktop.exe。");
+            if(HasExplorerTray()) return;
+            if(attempt<5) Thread.Sleep(500);
+        }
+        throw new Exception("未检测到 Windows 桌面或原生任务栏。请保存工作，注销后重新登录再试。此提示不能确认是否安装过旧版桌面，无需直接卸载。");
     }
     static void CloseDock(string exe) {
         IntPtr h=FindWindow("topbar",null);
