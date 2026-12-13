@@ -219,7 +219,7 @@ pub(crate) fn bar_idx() -> Vec<usize> {
 }
 /// Bar slots of the tray: the chevron plus the icons kept on the bar.
 pub(crate) fn tray_count() -> usize {
-    bar_idx().len() + 1
+    if LEGACY_TASKBAR { bar_idx().len() + 1 } else { 0 }
 }
 
 /// Indices into TAPPS of the icons only the flyout shows (everything not kept on the bar).

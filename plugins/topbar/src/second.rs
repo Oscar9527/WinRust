@@ -20,7 +20,7 @@ pub(crate) fn enabled() -> bool {
 
 pub(crate) fn set_enabled(on: bool) {
     let _ = if on { std::fs::remove_file(off_marker()) } else { std::fs::write(off_marker(), "1") };
-    if !on {
+    if LEGACY_TASKBAR && !on {
         for &t in unsafe { tray() }.iter().skip(1) {
             unsafe { ShowWindow(t, SW_SHOWNA) }; // our bars go: explorer's own come back on those monitors
         }
@@ -56,6 +56,18 @@ fn height() -> i32 {
     if vert() { sc(BAR_H) } else { bar_h() }
 }
 
+unsafe fn available(m: [i32; 4]) -> [i32; 4] {
+    if !LEGACY_TASKBAR {
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromRect(&rect(m), MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
+            let r = info.rcWork;
+            return [r.left, r.top, r.right, r.bottom];
+        }
+    }
+    m
+}
+
 /// The bar's rectangle on a monitor.
 fn bar_rect(m: [i32; 4], h: i32, top: bool) -> [i32; 4] {
     if top { [m[0], m[1], m[2], m[1] + h] } else { [m[0], m[3] - h, m[2], m[3]] }
@@ -79,9 +91,10 @@ pub(crate) unsafe fn sync() {
     }
     for (w, m) in bars() {
         apply_opacity(w);
-        let b = bar_rect(m, height(), at_top());
+        let area = available(m);
+        let b = bar_rect(area, height(), at_top());
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
-        set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())));
+        if LEGACY_TASKBAR { set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top()))); }
         InvalidateRect(w, null(), 0);
     }
     update(BAR.load(Relaxed) as HWND);
@@ -98,8 +111,9 @@ pub(crate) unsafe fn update(main: HWND) {
     GetCursorPos(&mut pt);
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
-        let b = bar_rect(m, height(), at_top());
-        let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
+        let area = available(m);
+        let b = bar_rect(area, height(), at_top());
+        let edge = if at_top() { pt.y == area[1] } else { pt.y == area[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
         let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
         if show != shown {
@@ -125,7 +139,7 @@ pub(crate) unsafe fn release() {
     for (w, _) in BARS.take() {
         DestroyWindow(w);
     }
-    restore_work_areas();
+    if LEGACY_TASKBAR { restore_work_areas(); }
 }
 
 /// Also for `--restore`: a killed bar's strips are still reserved.
@@ -240,7 +254,7 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
         return CLOCK;
     }
     let n_icons = icons(w).len();
-    if x >= tray_x(r.right, n_icons, 0) {
+    if LEGACY_TASKBAR && x >= tray_x(r.right, n_icons, 0) {
         let k = ((x - tray_x(r.right, n_icons, 0)) / sc(TRAY_W).max(1)) as usize;
         return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
     }
@@ -317,7 +331,7 @@ unsafe fn paint(hwnd: HWND) {
     if hot == CHEV {
         fill(dc, cell(0), pal().hover, sc(8));
     }
-    text(dc, if at_top() { "⌄" } else { "⌃" }, cell(0), pal().dim, DT_CENTER);
+    if LEGACY_TASKBAR { text(dc, if at_top() { "⌄" } else { "⌃" }, cell(0), pal().dim, DT_CENTER); }
     TAPPS.with_borrow(|t| {
         for (k, &i) in kept.iter().enumerate() {
             let r = cell(k + 1);

@@ -114,6 +114,14 @@ fn write_cfg(name: &str, val: &str) {
     }
 }
 
+// Only change the fallback of this process. Never write a preference during startup.
+static DOCK_DEFAULT: AtomicU8 = AtomicU8::new(0);
+
+pub fn prefer_glass_dock() {
+    DOCK_DEFAULT.store(1, Relaxed);
+    reload();
+}
+
 /// Reads the file again now (on the "style changed" broadcast).
 pub fn reload() {
     crate::reload_lang(); // the same broadcast also announces a language switch
@@ -122,7 +130,8 @@ pub fn reload() {
     DESK_DBLCLICK_HIDE_AT.store(0, Relaxed);
     // WINRUST_STYLE overrides the file for this process only (to look at a style without switching every window)
     let name = std::env::var("WINRUST_STYLE").ok().or_else(|| read_cfg("style.txt"));
-    store(Style::parse(&name.unwrap_or_default()));
+    let fallback = if DOCK_DEFAULT.load(Relaxed) != 0 { "glass" } else { "" };
+    store(Style::parse(name.as_deref().unwrap_or(fallback)));
 }
 
 /// The current style. The file is read again at most once a second, so a program that missed the broadcast still follows.

@@ -1,6 +1,4 @@
-// topbar: replaces the Windows taskbar with a panel on the chosen screen edge,
-// drawn in the Windows 11 taskbar palette: Start, pinned apps and open windows in the center; tray apps, language, wifi,
-// volume, battery and date/time on the right. `--restore` brings the normal taskbar back (used by uninstall).
+// Standalone Dock. Explorer owns the desktop, shortcuts, work area and system tray.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
 use std::{
@@ -19,6 +17,7 @@ use std::{
 extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
+const LEGACY_TASKBAR: bool = cfg!(feature = "legacy-taskbar");
 mod clip;
 mod dock_blur;
 mod native_glass;
@@ -232,10 +231,25 @@ fn dock_pad() -> (i32, i32, i32, i32) {
         (sc(10), sc(8), sc(10), sc(10))
     }
 }
+// Read only. The monitor work area already excludes native taskbars and appbars.
+unsafe fn usable_screen() -> (i32, i32, i32, i32) {
+    let area = BAR_WORK.get();
+    if !LEGACY_TASKBAR && area.2 > area.0 && area.3 > area.1 {
+        area
+    } else {
+        (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    }
+}
+
+fn edge_coord(near: i32, far: i32, size: i32, gap: i32, start: bool) -> i32 {
+    if start { near + gap } else { far - size - gap }
+}
+
 /// Window outer rect `(x, y, w, h)` in screen coordinates (includes transparent `dock_pad()` overhang).
 unsafe fn bar_win_rect() -> (i32, i32, i32, i32) {
     if vert() {
-        return (bar_x(), 0, bar_h(), GetSystemMetrics(SM_CYSCREEN));
+        let (_, top, _, bottom) = usable_screen();
+        return (bar_x(), top, bar_h(), bottom - top);
     }
     let (px, pw) = bar_x_w();
     let py = bar_y();
@@ -244,7 +258,8 @@ unsafe fn bar_win_rect() -> (i32, i32, i32, i32) {
 }
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 unsafe fn bar_x() -> i32 {
-    if i18n::style::side() == i18n::style::Side::Left { -bar_off() } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() + bar_off() }
+    let (left, _, right, _) = usable_screen();
+    edge_coord(left, right, bar_h(), -bar_off(), i18n::style::side() == i18n::style::Side::Left)
 }
 /// Top-left of the bar window now.
 unsafe fn bar_pos() -> (i32, i32) {
@@ -253,11 +268,13 @@ unsafe fn bar_pos() -> (i32, i32) {
 }
 /// Screen x of a popup of width `w` next to a side bar.
 unsafe fn side_x(w: i32) -> i32 {
-    if i18n::style::side() == i18n::style::Side::Left { bar_h() + sc(8) } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() - sc(8) - w }
+    let (left, _, right, _) = usable_screen();
+    edge_coord(left, right, w, bar_h() + sc(8), i18n::style::side() == i18n::style::Side::Left)
 }
 /// Length of the bar's long axis: the screen height for a side bar, the width otherwise.
 unsafe fn axis_len() -> i32 {
-    GetSystemMetrics(if vert() { SM_CYSCREEN } else { SM_CXSCREEN })
+    let (l, t, r, b) = usable_screen();
+    if vert() { b - t } else { r - l }
 }
 fn dock_gap_px(opt_val: u32) -> i32 {
     match opt_val {
@@ -308,7 +325,8 @@ fn dock_ideal_width(left_w: i32, icons_w: i32, right_w: i32, inner_pad: i32, min
 }
 /// Screen x and width of the bar: the whole screen, or the content-fitted dock along its edge.
 unsafe fn bar_x_w() -> (i32, i32) {
-    let cx = GetSystemMetrics(SM_CXSCREEN);
+    let (left, _, right, _) = usable_screen();
+    let cx = right - left;
     if dock() {
         let end_pad = dock_end_pad();
         let gear_w = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
@@ -331,9 +349,9 @@ unsafe fn bar_x_w() -> (i32, i32) {
         let min_w = (left_w + right_w + sc(60)).min(cx);
         let max_w = (cx - sc(24)).max(min_w);
         let w = dock_ideal_width(left_w, icons_w, right_w, sc(12), min_w, max_w);
-        (dock_x(cx, w, opt(Opt::DockAlign), sc(8)), w)
+        (left + dock_x(cx, w, opt(Opt::DockAlign), sc(8)), w)
     } else {
-        (0, cx)
+        (left, cx)
     }
 }
 /// Screen y of the bar's current top edge, slid away by the show/hide animation.
@@ -342,7 +360,7 @@ unsafe fn bar_y() -> i32 {
 }
 /// Screen y of a popup of height `h` next to the bar: above it, or below it when the bar is at the top.
 unsafe fn pop_y(h: i32) -> i32 {
-    if vert() { GetSystemMetrics(SM_CYSCREEN) - sc(8) - h } else if at_top() { bar_top() + bar_h() + sc(8) } else { bar_top() - sc(8) - h }
+    if vert() { usable_screen().3 - sc(8) - h } else if at_top() { bar_top() + bar_h() + sc(8) } else { bar_top() - sc(8) - h }
 }
 const GOOD: u32 = winrust_common::style::GOOD;
 const BAD: u32 = winrust_common::style::BAD;
@@ -590,7 +608,8 @@ fn clock_cell_w(tw: i32, dw: i32) -> i32 {
 }
 /// Screen y of the bar's top edge when it is in place (bottom of the primary monitor, or its top in the tiling style).
 unsafe fn bar_top() -> i32 {
-    if at_top() { dock_gap() } else { GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap() }
+    let (_, top, _, bottom) = usable_screen();
+    edge_coord(top, bottom, bar_h(), dock_gap(), at_top())
 }
 
 // ---------- taskbar / appbar ----------
@@ -1152,7 +1171,7 @@ unsafe fn show_taskbar(state: usize) {
 
 // explorer re-shows its taskbar on hover / restart; hide it again
 unsafe fn hide_taskbar_if_shown() {
-    if ours_to_hide().into_iter().any(|t| IsWindowVisible(t) != 0) {
+    if LEGACY_TASKBAR && ours_to_hide().into_iter().any(|t| IsWindowVisible(t) != 0) {
         hide_taskbar();
     }
 }
@@ -1162,9 +1181,54 @@ fn reserved_strip(autohide: bool, bar_h: i32, dock_gap: i32) -> i32 {
     if autohide { 0 } else { bar_h + dock_gap }
 }
 
+// Even nearly transparent shadow pixels intercept native taskbar clicks.
+fn work_clip((x, y, w, h): (i32, i32, i32, i32), (l, t, r, b): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    ((l - x).clamp(0, w), (t - y).clamp(0, h), (r - x).clamp(0, w), (b - y).clamp(0, h))
+}
+
+unsafe fn clip_to_work_area(hwnd: HWND, rect: (i32, i32, i32, i32)) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, CombineRgn, RGN_AND};
+    let (l, t, r, b) = work_clip(rect, usable_screen());
+    let region = CreateRectRgn(l, t, r, b);
+    if region.is_null() { return; }
+    if dock() && !pargb_bar() {
+        let round = CreateRoundRectRgn(0, 0, rect.2 + 1, rect.3 + 1, bar_h(), bar_h());
+        if !round.is_null() {
+            CombineRgn(region, region, round, RGN_AND);
+            DeleteObject(round);
+        }
+    }
+    if SetWindowRgn(hwnd, region, 1) == 0 { DeleteObject(region); }
+}
+
 /// Places the bar along its chosen edge.
 unsafe fn place(hwnd: HWND) {
     apply_bar_backdrop(hwnd);
+    if LEGACY_TASKBAR {
+        reserve_legacy_area(hwnd);
+    } else {
+        let mut r: RECT = zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut _ as _, 0) != 0 {
+            BAR_WORK.set((r.left, r.top, r.right, r.bottom));
+        }
+    }
+    let (wx, wy, ww, wh) = bar_win_rect();
+    let (_, w) = bar_x_w();
+    SetWindowPos(hwnd, null_mut(), wx, wy, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER);
+    // In PARGB mode (Dock, Glass, Clear), UpdateLayeredWindow's per-pixel alpha gives an SDF anti-aliased pill without a Win32 region;
+    // otherwise disable Win11 8px corner rounding cleanly.
+    let corner: i32 = if dock() || pargb_bar() { 1 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: do not round / default
+    let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
+    if LEGACY_TASKBAR {
+        SetWindowRgn(hwnd, if dock() && !pargb_bar() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    } else {
+        clip_to_work_area(hwnd, (wx, wy, ww, wh));
+    }
+    InvalidateRect(hwnd, null(), 0);
+    second::sync();
+}
+
+unsafe fn reserve_legacy_area(hwnd: HWND) {
     let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
@@ -1198,22 +1262,6 @@ unsafe fn place(hwnd: HWND) {
     let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
-    let (wx, wy, ww, wh) = bar_win_rect();
-    let (_, w) = bar_x_w();
-    if vert() {
-        SetWindowPos(hwnd, HWND_TOPMOST, wx, wy, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER);
-    } else {
-        // SWP_NOZORDER: the bar is topmost from its creation on. Raising it again here (this runs on every display change, which
-        // a game switching into fullscreen causes) put it over the game and knocked that out of fullscreen, in a loop.
-        SetWindowPos(hwnd, HWND_TOPMOST, wx, wy, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER);
-    }
-    // In PARGB mode (Dock, Glass, Clear), UpdateLayeredWindow's per-pixel alpha gives an SDF anti-aliased pill without a Win32 region;
-    // otherwise disable Win11 8px corner rounding cleanly.
-    let corner: i32 = if dock() || pargb_bar() { 1 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: do not round / default
-    let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
-    SetWindowRgn(hwnd, if dock() && !pargb_bar() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
-    InvalidateRect(hwnd, null(), 0);
-    second::sync();
 }
 
 /// How far from its screen edge the bar may sit after ABM_QUERYPOS (room left for other appbars). Explorer sometimes answers
@@ -1224,6 +1272,7 @@ fn sane_edge(offset: i32, size: i32) -> i32 {
 }
 
 unsafe fn set_work_area(mut want: RECT) {
+    if !LEGACY_TASKBAR { return; }
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     GetMonitorInfoW(MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST), &mut mi);
@@ -1990,6 +2039,7 @@ fn refresh() {
 /// The buttons: on window events (win_event) and every few seconds as a safety net.
 fn refresh_windows() {
     refresh_buttons();
+    if !LEGACY_TASKBAR { return; }
     BTNS.with_borrow(|b| b.iter().flat_map(|b| &b.wins).for_each(|&w| unsafe { hide_stub(w); fit_normal(w); fit_restored(w) }));
 }
 
@@ -2003,16 +2053,16 @@ fn refresh_status() {
         BAT.set(if ok { (p.BatteryLifePercent as i32, p.ACLineStatus == 1) } else { (-1, false) });
         read_volume();
         let up = !find_other("Shell_TrayWnd").is_null();
-        if EXPLORER_UP.swap(up, Relaxed) && !up {
+        if EXPLORER_UP.swap(up, Relaxed) && !up && LEGACY_TASKBAR {
             place(BAR.load(Relaxed) as HWND); // Explorer (started for Settings) is gone and took the reserved strip with it
             // icons that apps put into Explorer's (hidden) tray went with it: ask every app to register again, now with us.
             // The empty-tray check below misses this when some icons already reached the bar.
             announce();
         }
-        if !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
+        if LEGACY_TASKBAR && !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
             notif::poll(); // Explorer shows the pop-ups itself when it is there (#223)
         }
-        if TAPPS.with_borrow(|t| t.is_empty()) && n % 4 == 2 {
+        if LEGACY_TASKBAR && TAPPS.with_borrow(|t| t.is_empty()) && n % 4 == 2 {
             announce(); // no icons yet (apps started before us, or explorer restarted): ask them to register again
         }
         if n % 3 == 0 {
@@ -2031,6 +2081,7 @@ fn refresh_status() {
                 alive
             })
         });
+        if !LEGACY_TASKBAR { return; }
         // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first
         SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
@@ -2349,7 +2400,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
                     return NONE;
                 }
                 let rx = lx - rdx;
-                if rx >= l.clock.1 { return SHOWDESK; }
+                if rx >= l.clock.1 { return if LEGACY_TASKBAR { SHOWDESK } else { NONE }; }
                 if rx >= l.clock.0 { return CLOCK; }
                 if rx >= l.power.0 { return power_keys().get(((rx - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE); }
                 if rx >= l.sys.0 {
@@ -2388,7 +2439,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         return GEAR;
     }
     if x >= l.clock.1 {
-        return SHOWDESK;
+        return if LEGACY_TASKBAR { SHOWDESK } else { NONE };
     }
     if x >= l.clock.0 {
         return CLOCK;
@@ -2760,7 +2811,9 @@ unsafe fn bar_step(hwnd: HWND) {
         let changed = !got || r.left != px || r.top != py || (r.right - r.left) != nw || (r.bottom - r.top) != nh;
         let sized = !got || (r.right - r.left) != nw || (r.bottom - r.top) != nh;
         SetWindowPos(hwnd, HWND_TOPMOST, px, py, nw, nh, SWP_NOACTIVATE | z_flag);
-        if sized && !pargb_bar() {
+        if changed && !LEGACY_TASKBAR {
+            clip_to_work_area(hwnd, (px, py, nw, nh));
+        } else if sized && !pargb_bar() {
             SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, nw + 1, nh + 1, nh, nh), 1);
         }
         if changed && pargb_bar() {
@@ -2773,6 +2826,7 @@ unsafe fn bar_step(hwnd: HWND) {
         let got = GetWindowRect(hwnd, &mut r) != 0;
         let changed = !got || r.left != px || r.top != py;
         SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | z_flag);
+        if changed && !LEGACY_TASKBAR { clip_to_work_area(hwnd, bar_win_rect()); }
         changed || shown || (p == 1.0 && target == 1.0)
     };
     if pargb_bar() && p > 0.0 && ulw_sync && IsWindowVisible(hwnd) != 0 {
@@ -3012,8 +3066,8 @@ unsafe fn bar_covered(hwnd: HWND) -> bool {
     }
     let fr = frame(fg);
     let (bx, by, bw, bh) = if vert() {
-        let x = if i18n::style::side() == i18n::style::Side::Left { 0 } else { GetSystemMetrics(SM_CXSCREEN) - bar_h() };
-        (x, 0, bar_h(), GetSystemMetrics(SM_CYSCREEN))
+        let (l, t, r, b) = usable_screen();
+        (edge_coord(l, r, bar_h(), 0, i18n::style::side() == i18n::style::Side::Left), t, bar_h(), b - t)
     } else {
         let (px, pw) = bar_x_w();
         (px, bar_top(), pw, bar_h())
@@ -3038,19 +3092,19 @@ unsafe fn fs_update(hwnd: HWND) {
     GetCursorPos(&mut pt);
     // auto-hide: the bar leaves 2 s after the pointer does and comes back at the bottom edge (an open flyout keeps it)
     let now = now_ms();
-    let sh = GetSystemMetrics(SM_CYSCREEN);
-    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let (left, top, right, bottom) = usable_screen();
+    let (sw, sh) = (right - left, bottom - top);
     let (bx, bw) = bar_x_w();
     let over = pointer_over_bar(
-        pt.x,
-        pt.y,
+        pt.x - left,
+        pt.y - top,
         sw,
         sh,
         vert(),
         i18n::style::side() == i18n::style::Side::Left,
         at_top(),
         dock() && !vert(),
-        bx,
+        bx - left,
         bw,
         bar_h(),
         dock_gap(),
@@ -3256,7 +3310,7 @@ pub(crate) unsafe fn bring(w: HWND) {
         // show it maximized straight away: SwitchToThisWindow first restores it, and maximizing after visibly flickers
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        if LEGACY_TASKBAR && GetMonitorInfoW(MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
             clamp_rect(&mut wp.rcNormalPosition, workspace(mi.rcWork, mi.rcMonitor));
         }
         wp.showCmd = 3; // SW_SHOWMAXIMIZED
@@ -5540,7 +5594,9 @@ unsafe fn sync_dock_size(hwnd: HWND) {
     }
     if r.left != nx || r.top != ny || (r.right - r.left) != nw || (r.bottom - r.top) != nh {
         SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE | SWP_NOZORDER);
-        if !pargb_bar() {
+        if !LEGACY_TASKBAR {
+            clip_to_work_area(hwnd, (nx, ny, nw, nh));
+        } else if !pargb_bar() {
             SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, nw + 1, nh + 1, nh, nh), 1);
         }
         sync_live_capture_state(hwnd, true);
@@ -5690,9 +5746,11 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
     }
 
-    glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-    let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
-    chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
+    if LEGACY_TASKBAR {
+        glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+        let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
+        chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
+    }
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
@@ -6159,12 +6217,14 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
 
     // tray apps
     let rcell = |x: i32, w: i32| cell(x + right_dx, w);
-    glow(dc, TAPP, hot == TAPP, rcell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-    SelectObject(dc, f_glyph);
-    let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
-    let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
-    let cc = rcell(l.apps.0, sc(24));
-    chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
+    if LEGACY_TASKBAR {
+        glow(dc, TAPP, hot == TAPP, rcell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
+        SelectObject(dc, f_glyph);
+        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
+        let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
+        let cc = rcell(l.apps.0, sc(24));
+        chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
+    }
     SelectObject(dc, f_txt);
     let bar = bar_idx();
     TAPPS.with_borrow(|t| {
@@ -6967,7 +7027,7 @@ unsafe fn start_menu() {
                 open(&wide(if wt.is_some() { "wt.exe" } else { "powershell.exe" }));
             }
             "!run" => run_box(),
-            "!desktop" => winrust_common::desktop::toggle(),
+            "!desktop" => if LEGACY_TASKBAR { winrust_common::desktop::toggle() } else { keys(&[VK_LWIN, VK_D]) },
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
             "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
             "!sleep" => fly::sleep_now(),
@@ -7231,7 +7291,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 }
             });
         }
-        SHOWDESK if left => winrust_common::desktop::toggle(),
+        SHOWDESK if LEGACY_TASKBAR && left => winrust_common::desktop::toggle(),
         POW_R | POW_S if left => power_click(h),
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
         KEYB if left => fly::touch_keyboard(),
@@ -7407,7 +7467,7 @@ unsafe fn recover_after_display_reset(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg != 0 && msg == SH_MSG.get() {
+    if LEGACY_TASKBAR && msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
             min_rect(lp as *mut ShellHookInfo, hwnd); // HSHELL_GETMINRECT
             return 1;
@@ -7423,6 +7483,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return 0;
     }
     if msg != 0 && msg == TB_MSG.get() {
+        if !LEGACY_TASKBAR { place(hwnd); return 0; }
         // also our own announce(): act only when explorer's taskbar is a new window (explorer restarted / came back)
         let t = tray()[0];
         if !t.is_null() && t != EXP_TRAY.get() {
@@ -7500,9 +7561,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (x, w) = bar_x_w();
             hist::show(hwnd, x + w / 2);
         }
-        0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
+        0x031D if LEGACY_TASKBAR => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
-        TILE_WINDOWS => tile_windows(),
+        TILE_WINDOWS if LEGACY_TASKBAR => tile_windows(),
         ALT_UP if wp == 2 => alt_close(),
         ALT_UP => alt_done(wp == 1),
         TOAST => {
@@ -7557,7 +7618,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             hide_taskbar_if_shown();
-            if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            if work_area_drifted() && (!LEGACY_TASKBAR || may_fix_drift()) { place(hwnd); }
             refresh_status();
             if widgets::poll() {
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window
@@ -7706,7 +7767,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_CAPTURECHANGED => { if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
-        CALLBACK => {
+        CALLBACK if LEGACY_TASKBAR => {
             if wp == ABN_FULLSCREENAPP as usize {
                 fs_update(hwnd);
             } else if wp == ABN_POSCHANGED as usize && may_fix_drift() {
@@ -7723,7 +7784,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
-            if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            if work_area_drifted() && (!LEGACY_TASKBAR || may_fix_drift()) { place(hwnd); }
         }
         WM_SETTINGCHANGE if glass() && dock() => {
             let was_native = native_glass::active();
@@ -7751,16 +7812,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             thumbs::clear_icon_cache();
             LIVE_READY.with_borrow_mut(|r| *r = None);
             GLASS_BG_CACHE.with_borrow_mut(|c| *c = GlassBgCache { key: 0, pixels: Vec::new(), dark_bg: false });
-            let mut ab: APPBARDATA = zeroed();
-            ab.cbSize = size_of::<APPBARDATA>() as u32;
-            ab.hWnd = hwnd;
-            SHAppBarMessage(ABM_REMOVE, &mut ab);
-            set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
+            if LEGACY_TASKBAR {
+                let mut ab: APPBARDATA = zeroed();
+                ab.cbSize = size_of::<APPBARDATA>() as u32;
+                ab.hWnd = hwnd;
+                SHAppBarMessage(ABM_REMOVE, &mut ab);
+                set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
+                show_taskbar(OLD_STATE.get());
+                forget_taskbar_state();
+                DestroyWindow(HOST.replace(null_mut()));
+                announce(); // icons go back to explorer's tray
+            }
             second::release();
-            show_taskbar(OLD_STATE.get());
-            forget_taskbar_state();
-            DestroyWindow(HOST.replace(null_mut()));
-            announce(); // icons go back to explorer's tray
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -7771,6 +7834,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn main() {
     unsafe {
         if std::env::args().any(|a| a == "--restore") {
+            if !LEGACY_TASKBAR { return; }
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // a killed bar's reserved strip
@@ -7834,13 +7898,16 @@ fn main() {
             return; // already running
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // Without explorer nobody hides minimized windows: they sit as small caption stubs at the bottom left of the screen.
-        // ARW_HIDE moves them off screen (this session only: fWinIni 0 does not touch the saved setting).
-        let mut mm: MINIMIZEDMETRICS = zeroed();
-        mm.cbSize = size_of::<MINIMIZEDMETRICS>() as u32;
-        if SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as *mut _, 0) != 0 {
-            mm.iArrange |= ARW_HIDE as i32;
-            SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as *mut _, 0);
+        if !LEGACY_TASKBAR { i18n::style::prefer_glass_dock(); }
+        if LEGACY_TASKBAR {
+            // Without explorer nobody hides minimized windows: they sit as small caption stubs at the bottom left of the screen.
+            // ARW_HIDE moves them off screen (this session only: fWinIni 0 does not touch the saved setting).
+            let mut mm: MINIMIZEDMETRICS = zeroed();
+            mm.cbSize = size_of::<MINIMIZEDMETRICS>() as u32;
+            if SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as *mut _, 0) != 0 {
+                mm.iArrange |= ARW_HIDE as i32;
+                SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, mm.cbSize, &mut mm as *mut _ as *mut _, 0);
+            }
         }
         let (mut gtok, mut gin): (usize, GdiplusStartupInput) = (0, zeroed());
         gin.GdiplusVersion = 1;
@@ -7855,24 +7922,28 @@ fn main() {
         load_pins();
         fly::init(GetModuleHandleW(null()));
         thread::spawn(fly::load_apps);
-        thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
-        thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
+        if LEGACY_TASKBAR {
+            thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
+            thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
+        }
         let hi = GetModuleHandleW(null());
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
-        // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
-        let tc = wide("Shell_TrayWnd");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
-        HOST.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, tc.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hi, null()));
-        // The bar may run elevated while apps and explorer do not; UIPI would drop their messages to us (icon data, appbar callbacks).
-        ChangeWindowMessageFilterEx(HOST.get(), WM_COPYDATA, MSGFLT_ALLOW, null_mut());
-        // ITaskbarList::HrInit reads the task band from this property of the first Shell_TrayWnd, which is ours: without it
-        // HrInit failed (E_NOTIMPL) for every app while the bar ran. DeleteTab / AddTab then come here (tray_proc).
-        SetPropW(HOST.get(), wide("TaskbandHWND").as_ptr(), HOST.get());
-        ChangeWindowMessageFilterEx(HOST.get(), SH_MSG.get(), MSGFLT_ALLOW, null_mut());
-        ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
+        if LEGACY_TASKBAR {
+            // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
+            let tc = wide("Shell_TrayWnd");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
+            HOST.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, tc.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), hi, null()));
+            // The bar may run elevated while apps and explorer do not; UIPI would drop their messages to us (icon data, appbar callbacks).
+            ChangeWindowMessageFilterEx(HOST.get(), WM_COPYDATA, MSGFLT_ALLOW, null_mut());
+            // ITaskbarList::HrInit reads the task band from this property of the first Shell_TrayWnd, which is ours: without it
+            // HrInit failed (E_NOTIMPL) for every app while the bar ran. DeleteTab / AddTab then come here (tray_proc).
+            SetPropW(HOST.get(), wide("TaskbandHWND").as_ptr(), HOST.get());
+            ChangeWindowMessageFilterEx(HOST.get(), SH_MSG.get(), MSGFLT_ALLOW, null_mut());
+            ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
+        }
         ChangeWindowMessageFilterEx(hwnd, TB_MSG.get(), MSGFLT_ALLOW, null_mut()); // explorer restarted (it runs unelevated)
         // files dragged from a normal-rights app onto the (elevated) bar: Start button = add to Start, elsewhere = pin
         DragAcceptFiles(hwnd, 1);
@@ -7892,55 +7963,61 @@ fn main() {
         let pvc = wide("topbar_preview");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumbs::pv_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: pvc.as_ptr(), ..zeroed() });
         thumbs::PVWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, pvc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
-        OLD_STATE.set(remember_taskbar_state());
-        appbar_new(hwnd);
-        // Without explorer nobody is the "taskman" window, so Windows treats minimized windows as loose icons and leaves
-        // them as caption stubs on the desktop. Becoming that window (what explorer's taskbar does) makes them hide properly
-        // and gets us HSHELL_GETMINRECT. Only when explorer's taskbar is absent: with it running its own registration stays.
-        if find_other("Shell_TrayWnd").is_null() {
-            if let Some(f) = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), b"SetTaskmanWindow\0".as_ptr()) {
-                std::mem::transmute::<_, unsafe extern "system" fn(HWND) -> i32>(f)(hwnd);
+        if LEGACY_TASKBAR {
+            OLD_STATE.set(remember_taskbar_state());
+            appbar_new(hwnd);
+            // Without explorer nobody is the "taskman" window, so Windows treats minimized windows as loose icons and leaves
+            // them as caption stubs on the desktop. Becoming that window (what explorer's taskbar does) makes them hide properly
+            // and gets us HSHELL_GETMINRECT. Only when explorer's taskbar is absent: with it running its own registration stays.
+            if find_other("Shell_TrayWnd").is_null() {
+                if let Some(f) = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), b"SetTaskmanWindow\0".as_ptr()) {
+                    std::mem::transmute::<_, unsafe extern "system" fn(HWND) -> i32>(f)(hwnd);
+                }
             }
+            // window events for the shell (minimize target, HSHELL_FLASH): also next to explorer, whose taskbar we hide
+            RegisterShellHookWindow(hwnd);
+            hide_taskbar();
         }
-        // window events for the shell (minimize target, HSHELL_FLASH): also next to explorer, whose taskbar we hide
-        RegisterShellHookWindow(hwnd);
-        hide_taskbar();
         place(hwnd);
         refresh();
         BAR.store(hwnd as isize, Relaxed);
         sync_dock_size(hwnd);
-        announce(); // apps already running re-add their icons to us
+        if LEGACY_TASKBAR { announce(); }
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
-        hist::init(hwnd);
+        if LEGACY_TASKBAR { hist::init(hwnd); }
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
-        windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
+        if LEGACY_TASKBAR {
+            windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
+        }
         // foreground, minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
         // LOCATIONCHANGE: it fires for every caret and cursor move; a fullscreen switch comes as ABN_FULLSCREENAPP and the 1 s tick
         for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
-        thread::spawn(|| {
-            // every key waits for this thread: a game using all cores must not delay it (#308)
-            windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
-            let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
-            // Windows silently drops a low-level hook that once answers too slowly (busy boot), leaving Win+R, Start and
-            // Alt+Tab dead with no explorer to fall back on: set it again now and then. Callbacks run only inside
-            // GetMessageW on this thread, so swapping here never delivers a key twice.
-            SetTimer(null_mut(), 0, 30_000, None);
-            let mut m: MSG = zeroed();
-            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-                if m.message == WM_TIMER {
-                    let new = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
-                    if !new.is_null() {
-                        if !hook.is_null() {
-                            UnhookWindowsHookEx(hook);
+        if LEGACY_TASKBAR {
+            thread::spawn(|| {
+                // every key waits for this thread: a game using all cores must not delay it (#308)
+                windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
+                let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+                // Windows silently drops a low-level hook that once answers too slowly (busy boot), leaving Win+R, Start and
+                // Alt+Tab dead with no explorer to fall back on: set it again now and then. Callbacks run only inside
+                // GetMessageW on this thread, so swapping here never delivers a key twice.
+                SetTimer(null_mut(), 0, 30_000, None);
+                let mut m: MSG = zeroed();
+                while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                    if m.message == WM_TIMER {
+                        let new = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+                        if !new.is_null() {
+                            if !hook.is_null() {
+                                UnhookWindowsHookEx(hook);
+                            }
+                            hook = new;
                         }
-                        hook = new;
                     }
                 }
-            }
-        });
+            });
+        }
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);
@@ -7982,6 +8059,14 @@ mod pin_match_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dock_respects_native_taskbar_on_all_edges() {
+        assert_eq!(super::edge_coord(48, 1080, 60, 8, true), 56);
+        assert_eq!(super::edge_coord(0, 1032, 60, 8, false), 964);
+        assert_eq!(super::edge_coord(80, 1920, 60, 0, true), 80);
+        assert_eq!(super::edge_coord(0, 1840, 60, 0, false), 1780);
+    }
+
     #[test]
     fn dock_width_adapts_to_content_and_clamps_to_screen() {
         // Few items stay compact instead of stretching with big empty wings.
@@ -8307,6 +8392,12 @@ mod monitor_tests {
 
 #[cfg(test)]
 mod sdf_glass_magnify_tests {
+    #[test]
+    fn shadow_cannot_intercept_native_taskbar_clicks() {
+        assert_eq!(super::work_clip((249, 740, 1038, 107), (0, 0, 1536, 834)), (0, 0, 1038, 94));
+        assert_eq!(super::work_clip((-8, 20, 600, 80), (0, 40, 1920, 1080)), (8, 20, 600, 80));
+    }
+
     #[test]
     fn sdf_capsule_reports_interior_boundary_and_normals() {
         // Horizontal capsule [10..110] x [20..60], height=40 -> radius=20.

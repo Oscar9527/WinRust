@@ -6,7 +6,7 @@
 > **原作者与上游项目声明**：本项目 Fork 自 **[@Lemxy](https://github.com/Lemxy)** 的开源项目 **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)**（对齐上游提交 `c46def6`，v0.8.1），完整保留原作者版权、贡献者列表（[CONTRIBUTORS.md](CONTRIBUTORS.md)）与 **MIT / Apache-2.0** 双许可证。  
 > **二次开发仓库**：**[Oscar9527/WinRust](https://github.com/Oscar9527/WinRust)** · 📖 **[完整项目架构文档](docs/ARCHITECTURE.md)** · 📝 **[二次开发全部改动清单](docs/FORK_CHANGES.md)**
 
-独立版保留 Windows 桌面、图标、字体和文件夹窗口。独立 Dock 运行时隐藏系统任务栏，可搭配其他桌面整理软件。
+独立版保留 Windows 桌面、图标、字体和文件夹窗口。纯 Dock 预览版与 Windows 原生任务栏共存。
 
 [English](README.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Português (Brasil)](README.pt-BR.md) | **简体中文**
 
@@ -34,21 +34,19 @@
 
 <p align="center"><img src="assets/th.jpg" alt="WinRust" width="480"></p>
 
-## 安装
+## 纯 Dock 预览版 · Windows x64
 
-从[独立 Dock 正式版](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3)下载 Windows x64 文件。程序没有代码签名，发布页提供 SHA-256 校验值。
+- 已安装旧版的用户请双击 [WinRust-PureDock-Setup.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/WinRust-PureDock-Setup.exe)。确认后会停用当前用户标准安装路径下旧版 topbar 和 reshell 的启动任务，退出旧进程，保留旧文件和配置。切换旧版时需要管理员确认。新版安装到 %LOCALAPPDATA%\WinRust\PureDock，并通过当前用户的 WinRustPureDock 启动项随登录运行。
+- 只想试用时，先退出已有 Dock，再运行 [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/topbar.exe)。便携版不会清理旧启动项，也不会自行设置开机启动。
+- 若旧版仍在接管 Windows 桌面，请先等文件操作结束，再运行 [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/WinRust-RestoreDesktop.exe)。已恢复 Windows 桌面的用户可跳过此步。
 
-- **正常使用 Windows 桌面**时，下载并运行 [topbar.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/topbar.exe) 即可。无需运行安装器。退出 Dock 后恢复系统任务栏。独立程序不会自行设置开机启动。
-- **旧版 WinRust 已接管桌面**时，先等文件操作结束，再运行 [WinRust-RestoreDesktop.exe](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.3/WinRust-RestoreDesktop.exe)，确认管理员提示和恢复提示。工具卸载旧版桌面组件、还原已备份的文件夹关联及服务设置，保留 Dock、个人文件和分区配置。Windows 桌面不会沿用旧分区的排列方式。已有 Dock 仍在运行时不要重复启动。
-- 如果需要更新已安装的 Dock，先退出它，再用新版覆盖 `%ProgramFiles%\topbar\topbar.exe`，然后重新启动。旧版开发脚本安装的用户请使用 `scripts\user-mode.ps1 -Undo` 并重新登录。
+两个预览程序均未签名。可对照 [SHA256SUMS.txt](https://github.com/Oscar9527/WinRust/releases/download/v0.8.1-oscar.4-preview.1/SHA256SUMS.txt) 校验。腾讯桌面整理的兼容性仍需在安装该软件的电脑上验证。
 
-## 卸载
+## 卸载与构建
 
-独立版可在 Dock 菜单中关闭，随后删除下载的程序。旧版完整安装的用户可以使用安装器单独移除 topbar。若只需恢复 Windows 桌面，请使用上面的恢复工具。
+退出 Dock，在任务管理器的启动应用中禁用 WinRustPureDock，再删除上述 PureDock 目录。便携版只需退出并删除下载的程序。旧版任务不会自动重新启用。
 
-## 源码构建
-
-运行 `scripts\build-dock.ps1`，产物在 `target\dock`。下文列出的其他可选组件仅适用于从源码构建的多组件安装器。
+运行 scripts\build-pure-dock.ps1，产物位于 target\dock。下文是旧版套件的历史说明，不适用于纯 Dock 预览包。
 
 ## 装了些什么
 
