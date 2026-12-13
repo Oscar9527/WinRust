@@ -1,12 +1,9 @@
 [package]
 name = "topbar"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
-
-[features]
-# Only for building the old shell replacement explicitly.
-legacy-taskbar = []
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 winrust-common = { path = "../../common" }

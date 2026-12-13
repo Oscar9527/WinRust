@@ -17,10 +17,11 @@ use std::{
 extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
-const LEGACY_TASKBAR: bool = cfg!(feature = "legacy-taskbar");
+const LEGACY_TASKBAR: bool = false;
 mod clip;
 mod dock_blur;
 mod native_glass;
+mod native_taskbar;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
@@ -235,7 +236,7 @@ fn dock_pad() -> (i32, i32, i32, i32) {
 unsafe fn usable_screen() -> (i32, i32, i32, i32) {
     let area = BAR_WORK.get();
     if !LEGACY_TASKBAR && area.2 > area.0 && area.3 > area.1 {
-        area
+        native_taskbar::available(area, (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)))
     } else {
         (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
     }
@@ -457,8 +458,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact }
-pub(crate) const OPTS: [(Opt, &str); 20] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar }
+pub(crate) const OPTS: [(Opt, &str); 21] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -479,10 +480,11 @@ pub(crate) const OPTS: [(Opt, &str); 20] = [
     (Opt::DockAlign, "topbar-dock-align.txt"),
     (Opt::DockGap, "topbar-dock-gap.txt"),
     (Opt::IconCompact, "topbar-icon-compact.txt"),
+    (Opt::ShowWindowsBar, "topbar-show-windows-bar.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 20]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 21]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 20] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 21] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -1171,6 +1173,7 @@ unsafe fn show_taskbar(state: usize) {
 
 // explorer re-shows its taskbar on hover / restart; hide it again
 unsafe fn hide_taskbar_if_shown() {
+    if !LEGACY_TASKBAR { native_taskbar::sync(); return; }
     if LEGACY_TASKBAR && ours_to_hide().into_iter().any(|t| IsWindowVisible(t) != 0) {
         hide_taskbar();
     }
@@ -1203,6 +1206,7 @@ unsafe fn clip_to_work_area(hwnd: HWND, rect: (i32, i32, i32, i32)) {
 
 /// Places the bar along its chosen edge.
 unsafe fn place(hwnd: HWND) {
+    native_taskbar::sync();
     apply_bar_backdrop(hwnd);
     if LEGACY_TASKBAR {
         reserve_legacy_area(hwnd);
@@ -7796,6 +7800,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_DESTROY => {
+            native_taskbar::restore(std::process::id());
             native_glass::reset();
             if let Some(hub) = LIVE_CAP.get() {
                 {
@@ -7833,8 +7838,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn main() {
     unsafe {
+        if native_taskbar::guard_mode() { return; }
         if std::env::args().any(|a| a == "--restore") {
-            if !LEGACY_TASKBAR { return; }
+            if !LEGACY_TASKBAR { native_taskbar::restore(0); return; }
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // a killed bar's reserved strip

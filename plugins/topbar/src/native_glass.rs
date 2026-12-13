@@ -1,5 +1,5 @@
-//! A separate click-through DWM surface keeps the Dock's transparent animation
-//! margins out of the blur. The top window still owns input and draws the icons.
+//! Non-overlapping DWM surfaces approximate the capsule without blurring
+//! the foreground's transparent corners. Only the foreground accepts input.
 use super::*;
 use windows_sys::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
 
@@ -21,6 +21,7 @@ struct Attribute {
 type SetComposition = unsafe extern "system" fn(HWND, *const Attribute) -> i32;
 thread_local! {
     static SURFACE: Cell<HWND> = const { Cell::new(null_mut()) };
+    static CAPS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static LAST: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
 }
 
@@ -31,6 +32,9 @@ pub(super) fn active() -> bool {
 pub(super) unsafe fn reset() {
     let hw = SURFACE.replace(null_mut());
     LAST.set(None);
+    for cap in CAPS.take() {
+        DestroyWindow(cap);
+    }
     if !hw.is_null() {
         DestroyWindow(hw);
     }
@@ -39,6 +43,11 @@ pub(super) unsafe fn reset() {
 pub(super) unsafe fn hide() {
     if LAST.take().is_some() && active() {
         ShowWindow(SURFACE.get(), SW_HIDE);
+        CAPS.with_borrow(|caps| {
+            for &cap in caps {
+                ShowWindow(cap, SW_HIDE);
+            }
+        });
     }
 }
 
@@ -51,8 +60,11 @@ unsafe fn transparency_enabled() -> bool {
     let result = RegGetValueW(
         HKEY_CURRENT_USER,
         wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
-        wide("EnableTransparency").as_ptr(), RRF_RT_REG_DWORD, null_mut(),
-        (&mut value as *mut u32).cast(), &mut bytes,
+        wide("EnableTransparency").as_ptr(),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&mut value as *mut u32).cast(),
+        &mut bytes,
     );
     result != 0 || value != 0
 }
@@ -75,13 +87,23 @@ pub(super) unsafe fn configure(enabled: bool) {
         return;
     }
     let mut composed = 0;
-    if DwmIsCompositionEnabled(&mut composed) < 0 || composed == 0 || GetSystemMetrics(SM_REMOTESESSION) != 0 {
+    if DwmIsCompositionEnabled(&mut composed) < 0
+        || composed == 0
+        || GetSystemMetrics(SM_REMOTESESSION) != 0
+    {
         return;
     }
+    SURFACE.set(create_surface());
+}
+
+unsafe fn create_surface() -> HWND {
     // WCA_ACCENT_POLICY has no import library. Fall back to the CPU path
     // when the compositor or this optional entry point is unavailable.
-    let Some(proc) = GetProcAddress(GetModuleHandleW(wide("user32.dll").as_ptr()), c"SetWindowCompositionAttribute".as_ptr().cast()) else {
-        return;
+    let Some(proc) = GetProcAddress(
+        GetModuleHandleW(wide("user32.dll").as_ptr()),
+        c"SetWindowCompositionAttribute".as_ptr().cast(),
+    ) else {
+        return null_mut();
     };
     let set: SetComposition = std::mem::transmute(proc);
     let hi = GetModuleHandleW(null());
@@ -95,63 +117,139 @@ pub(super) unsafe fn configure(enabled: bool) {
     // Supply only a compositor effect. A normal redirected client bitmap
     // can otherwise leave a solid rectangle behind the translucent foreground.
     let hw = CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
-        cls.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null(),
+        WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST,
+        cls.as_ptr(),
+        null(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        hi,
+        null(),
     );
     if hw.is_null() {
-        return;
+        return null_mut();
     }
     // Windows 11 exposes DWMWA_WINDOW_CORNER_PREFERENCE. Its compositor
     // supports acrylic instead of the Windows 10 blur-behind effect.
     let mut corner = 0i32;
     let acrylic = DwmGetWindowAttribute(hw, 33, (&mut corner as *mut i32).cast(), 4) >= 0;
     let mut policy = if acrylic {
-        Accent { state: 4, flags: 2, color: 0x0100_0000, animation: 0 }
+        Accent {
+            state: 4,
+            flags: 2,
+            color: 0x0100_0000,
+            animation: 0,
+        }
     } else {
-        Accent { state: 3, flags: 0, color: 0, animation: 0 }
+        Accent {
+            state: 3,
+            flags: 0,
+            color: 0,
+            animation: 0,
+        }
     };
-    let attr = Attribute { id: 19, data: &mut policy, size: size_of::<Accent>() };
+    let attr = Attribute {
+        id: 19,
+        data: &mut policy,
+        size: size_of::<Accent>(),
+    };
     if set(hw, &attr) == 0 {
         DestroyWindow(hw);
-        return;
+        return null_mut();
     }
-    SURFACE.set(hw);
+    hw
 }
 
-/// DWM can composite the entire rectangular surface even with a window
-/// region. Keep its bounding box inside the capsule, including the first
-/// and last scanlines. A one-pixel inset leaves the antialiased rim alone.
-fn inner_rect(x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
-    if h < 4 || w < h {
-        return None;
+// Acrylic ignores the HRGN of a popup on some Windows builds. Keep one
+// central surface and tile just the two caps. Sampling in angle space gives
+// narrower strips near the tips where the circle is steepest.
+type Rect = (i32, i32, i32, i32);
+
+fn bands((x, y, w, h): Rect) -> Vec<Rect> {
+    let r = h as f64 / 2.0;
+    let steps = (h / 6).clamp(5, 14);
+    let mut out = Vec::with_capacity(1 + 2 * steps as usize);
+    let mut left = 1;
+    // Sample at pixel centers, as the foreground coverage shader does.
+    let center = ((r - (r * r - (r - 1.5).powi(2)).sqrt() - 0.5).ceil() as i32).max(1);
+    for i in 1..=steps {
+        let angle = std::f64::consts::FRAC_PI_2 * i as f64 / steps as f64;
+        let right = ((r * (1.0 - angle.cos())).round() as i32).min(center);
+        if right <= left {
+            continue;
+        }
+        let reach = (r * r - (r - left as f64 - 0.5).powi(2)).sqrt();
+        let top = ((r - reach - 0.5).ceil() as i32).max(1);
+        if top == 1 {
+            break;
+        }
+        out.push((x + left, y + top, right - left, h - 2 * top));
+        out.push((x + w - right, y + top, right - left, h - 2 * top));
+        left = right;
     }
-    let radius = h as f32 * 0.5;
-    // Horizontal reach of the circle at a distance of radius - 1 from its center.
-    let reach = (h as f32 - 1.0).sqrt();
-    let inset = (radius - reach).ceil() as i32;
-    Some((x + inset, y + 1, w - 2 * inset, h - 2))
+    // Put the largest surface furthest back so its blur kernel samples
+    // the desktop directly rather than the narrower cap surfaces.
+    out.push((x + left, y + 1, w - 2 * left, h - 2));
+    out
 }
 
-/// Place immediately behind the layered foreground, including its hover expansion.
 pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
     let hw = SURFACE.get();
     if hw.is_null() {
         return false;
     }
-    let Some(rect) = inner_rect(x, y, w, h) else {
-        hide();
-        return true;
-    };
-    if IsWindowVisible(bar) == 0 {
+    if h < 4 || w < h || IsWindowVisible(bar) == 0 {
         hide();
         return true;
     }
-    let old = LAST.get();
-    if old == Some(rect) && GetWindow(bar, GW_HWNDNEXT) == hw {
+    let rect = (x, y, w, h);
+    if LAST.get() == Some(rect) && GetWindow(bar, GW_HWNDNEXT) == hw {
         return true;
     }
-    let (left, top, width, height) = rect;
-    if SetWindowPos(hw, bar, left, top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER) == 0 {
+    let layout = bands(rect);
+    let mut caps = CAPS.take();
+    while caps.len() + 1 < layout.len() {
+        let cap = create_surface();
+        if cap.is_null() {
+            CAPS.set(caps);
+            reset();
+            return false;
+        }
+        caps.push(cap);
+    }
+    for &extra in &caps[layout.len() - 1..] {
+        ShowWindow(extra, SW_HIDE);
+    }
+    let mut batch = BeginDeferWindowPos(layout.len() as i32);
+    let mut prev = bar;
+    for (surface, (l, t, width, height)) in
+        std::iter::once(hw).chain(caps.iter().copied()).zip(layout)
+    {
+        if batch.is_null() {
+            break;
+        }
+        batch = DeferWindowPos(
+            batch,
+            surface,
+            prev,
+            l,
+            t,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+        );
+        prev = surface;
+    }
+    CAPS.set(caps);
+    if batch.is_null() || EndDeferWindowPos(batch) == 0 {
         reset();
         return false;
     }
@@ -168,17 +266,30 @@ mod tests {
     fn backdrop_bounds_stay_inside_the_capsule_at_every_scale() {
         for h in 4..=256 {
             for w in [h, 3 * h + 1, 1506] {
-                let (x, y, width, height) = inner_rect(-35, 11, w, h).unwrap();
-                assert!(width > 0 && height > 0);
-                for px in [x, x + width] {
-                    for py in [y, y + height] {
-                        let (d, _, _) = sdf_capsule(px as f32, py as f32, -35.0, 11.0, w as f32, h as f32);
-                        assert!(d <= 0.001, "{w}x{h} corner ({px}, {py}) outside by {d}");
+                let mut parts = bands((-35, 11, w, h));
+                parts.sort_by_key(|p| p.0);
+                let mut next = -34;
+                for (x, y, width, height) in parts {
+                    assert_eq!(x, next);
+                    assert!(width > 0 && height > 0);
+                    next += width;
+                    for px in [x, x + width - 1] {
+                        for py in [y, y + height - 1] {
+                            let (d, _, _) = sdf_capsule(
+                                px as f32 + 0.5,
+                                py as f32 + 0.5,
+                                -35.0,
+                                11.0,
+                                w as f32,
+                                h as f32,
+                            );
+                            assert!(d <= 0.001, "{w}x{h} corner ({px}, {py}) outside by {d}");
+                        }
                     }
                 }
+                assert_eq!(next, -35 + w - 1);
             }
         }
-        assert!(inner_rect(0, 0, 20, 40).is_none());
     }
 
     #[test]
@@ -194,11 +305,22 @@ mod tests {
                 lpszClassName: class.as_ptr(),
                 ..zeroed()
             });
-            let make = |extra| CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | extra,
-                class.as_ptr(), null(), WS_POPUP, 120, 150, 320, 100,
-                null_mut(), null_mut(), hi, null(),
-            );
+            let make = |extra| {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | extra,
+                    class.as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    120,
+                    150,
+                    320,
+                    100,
+                    null_mut(),
+                    null_mut(),
+                    hi,
+                    null(),
+                )
+            };
             let bg = make(0);
             let bar = make(WS_EX_LAYERED);
             assert!(!bg.is_null() && !bar.is_null());
@@ -207,9 +329,18 @@ mod tests {
             let foreground = std::slice::from_raw_parts_mut(bits, 320 * 100);
             for (i, pixel) in foreground.iter_mut().enumerate() {
                 let (x, y) = ((i % 320) as f32 + 0.5, (i / 320) as f32 + 0.5);
-                *pixel = if sdf_capsule(x, y, 0.0, 10.0, 320.0, 80.0).0 <= 0.0 { 0x605a_5b5e } else { 0 };
+                *pixel = if sdf_capsule(x, y, 0.0, 10.0, 320.0, 80.0).0 <= 0.0 {
+                    0x605a_5b5e
+                } else {
+                    0
+                };
             }
-            let r = RECT { left: 120, top: 150, right: 440, bottom: 250 };
+            let r = RECT {
+                left: 120,
+                top: 150,
+                right: 440,
+                bottom: 250,
+            };
             assert!(commit_pargb_frame(bar, dc, r, 320, 100));
             ShowWindow(bar, SW_SHOWNOACTIVATE);
             configure(true);
@@ -219,7 +350,16 @@ mod tests {
                 let dc = GetDC(bg);
                 for (x, color) in [(0, left), (160, right)] {
                     let brush = CreateSolidBrush(color);
-                    FillRect(dc, &RECT { left: x, top: 0, right: x + 160, bottom: 100 }, brush);
+                    FillRect(
+                        dc,
+                        &RECT {
+                            left: x,
+                            top: 0,
+                            right: x + 160,
+                            bottom: 100,
+                        },
+                        brush,
+                    );
                     DeleteObject(brush as _);
                 }
                 // Single-pixel contrast markers inside the old bounding box but
@@ -228,15 +368,38 @@ mod tests {
                 for (x, y) in corners {
                     SetPixel(dc, x, y, 0x00112233);
                 }
+                // A sharp black pixel on either cap must be blurred into its
+                // surroundings, not merely covered by the translucent foreground.
+                for x in [6, 313] {
+                    SetPixel(dc, x, 50, 0);
+                }
                 GdiFlush();
                 ReleaseDC(bg, dc);
-                DwmFlush();
-                DwmFlush();
+                // A flush can complete before the compositor samples the new
+                // scene. Wait for the unoccluded reference pixel, then allow
+                // one additional composition pass for acrylic.
                 let screen = GetDC(null_mut());
+                for _ in 0..12 {
+                    DwmFlush();
+                    if GetPixel(screen, 200, 154) == left { break; }
+                }
+                assert_eq!(GetPixel(screen, 200, 154), left);
+                DwmFlush();
+                DwmFlush();
                 let pixels = [240, 279, 320].map(|x| GetPixel(screen, x, 200));
                 let markers = corners.map(|(x, y)| GetPixel(screen, 120 + x, 150 + y));
+                let edges = [126, 433].map(|x| GetPixel(screen, x, 200));
                 ReleaseDC(null_mut(), screen);
-                assert_eq!(markers, [0x00112233; 4], "native glass extends beyond the four rounded corners");
+                assert!(
+                    edges
+                        .iter()
+                        .all(|&c| (c & 255).max((c >> 8) & 255).max((c >> 16) & 255) > 145),
+                    "unblurred edges: {edges:06x?}"
+                );
+                assert_eq!(
+                    markers, [0x00112233; 4],
+                    "native glass extends beyond the four rounded corners"
+                );
                 pixels
             };
             // No messages, capture thread or foreground updates between frames.
@@ -252,7 +415,10 @@ mod tests {
             assert!(place_behind(bar, 125, 163, 300, 70));
             let mut actual = zeroed();
             assert_ne!(GetWindowRect(SURFACE.get(), &mut actual), 0);
-            assert_eq!((actual.left, actual.top, actual.right, actual.bottom), (152, 164, 398, 232));
+            assert_eq!((actual.left, actual.top, actual.right, actual.bottom), {
+                let (x, y, w, h) = bands((125, 163, 300, 70))[0];
+                (x, y, x + w, y + h)
+            });
             hide();
             assert_eq!(IsWindowVisible(SURFACE.get()), 0);
             configure(false);

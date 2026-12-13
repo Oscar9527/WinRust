@@ -11,8 +11,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyProduct("WinRust Dock")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyTitle("WinRust Dock Setup")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+
 static class SwitchDock {
-    const string Title = "WinRust · 纯 Dock";
+    const string Title = "WinRust Dock 1.0.0";
     const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static readonly string Legacy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "topbar");
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"WinRust\PureDock");
@@ -183,7 +189,14 @@ static class SwitchDock {
             if(!samePayload) {
                 if(File.Exists(Dock)) {
                     CloseDock(Dock);
-                    File.Replace(temp,Dock,null);
+                    // The crash guard shares the executable until the previous
+                    // Dock exits and the native taskbar is visible again.
+                    for(int attempt=0;;attempt++) {
+                        try { File.Replace(temp,Dock,null); break; }
+                        catch(IOException) { if(attempt>=30) throw; }
+                        catch(UnauthorizedAccessException) { if(attempt>=30) throw; }
+                        Thread.Sleep(100);
+                    }
                 } else File.Move(temp,Dock);
             }
             if(File.Exists(Old("topbar")) || File.Exists(Old("reshell"))) {
@@ -236,7 +249,7 @@ static class SwitchDock {
                 if(User.Value!=args[1]) throw new Exception("请使用当前登录账户授权，未修改其他账户。");
                 return RetireLegacy();
             }
-            if(!unattended && MessageBox.Show("安装纯 Dock 并开启登录启动，同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
+            if(!unattended && MessageBox.Show("安装纯 Dock 并开启登录启动。运行时默认隐藏 Windows 任务栏，退出后恢复。同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
             bool started=Install();
             if(!unattended) MessageBox.Show(NeedsRestart
                 ? "纯 Dock 已安装。旧文件正在使用，请保存工作后重启电脑，完成卸载并启动新版。"

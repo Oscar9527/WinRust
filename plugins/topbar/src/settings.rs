@@ -297,6 +297,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             }
             vec![
                 head(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置")),
+                toggle(t!("Показывать панель задач Windows", "Show Windows taskbar", ja: "Windows タスクバーを表示", pt: "Mostrar barra de tarefas do Windows", zh: "同时显示 Windows 任务栏"), crate::opt(Opt::ShowWindowsBar) != 0, || {
+                    flip(Opt::ShowWindowsBar);
+                    relook(true);
+                }),
                 choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置"), &sides, st::side(), |s| {
                     st::set_side(s);
                     relook(true);

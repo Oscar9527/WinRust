@@ -62,7 +62,7 @@ unsafe fn available(m: [i32; 4]) -> [i32; 4] {
         info.cbSize = size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(MonitorFromRect(&rect(m), MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
             let r = info.rcWork;
-            return [r.left, r.top, r.right, r.bottom];
+            return native_taskbar::available((r.left, r.top, r.right, r.bottom), m.into()).into();
         }
     }
     m

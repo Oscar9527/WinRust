@@ -4,10 +4,16 @@ Push-Location (Split-Path $PSScriptRoot)
 try {
     cargo build --locked --release -p topbar
     if ($LASTEXITCODE) { throw 'Dock build failed' }
-    New-Item -ItemType Directory -Path 'target\dock' -Force | Out-Null
-    Copy-Item -LiteralPath 'target\release\topbar.exe' -Destination 'target\dock\topbar.exe' -Force
-    & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /out:target\dock\WinRust-PureDock-Setup.exe /resource:target\dock\topbar.exe,PureDock /resource:src\install\profile.ps1,ProfileBlock tools\pure-dock\SwitchDock.cs
+    New-Item -ItemType Directory -Path 'target\dist' -Force | Out-Null
+    Copy-Item -LiteralPath 'target\release\topbar.exe' -Destination 'target\dist\topbar.exe' -Force
+    & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /out:target\dist\WinRust-Dock-Setup.exe /resource:target\dist\topbar.exe,PureDock /resource:tools\pure-dock\legacy-profile.txt,ProfileBlock tools\pure-dock\SwitchDock.cs
     if ($LASTEXITCODE) { throw 'Migration helper build failed' }
+    $files = 'WinRust-Dock-Setup.exe', 'topbar.exe'
+    $files | ForEach-Object {
+        $file = Join-Path 'target\dist' $_
+        if ((Get-Item $file).VersionInfo.ProductVersion -ne '1.0.0') { throw "Unexpected version in $file" }
+        (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_
+    } | Set-Content 'target\dist\SHA256SUMS.txt' -Encoding ascii
 } finally {
     Pop-Location
 }
