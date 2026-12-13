@@ -1,17 +1,17 @@
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
-<h1 align="center">WinRust（桌面整理 & 液态毛玻璃 Dock 增强版）</h1>
+<h1 align="center">WinRust 独立 Dock</h1>
 
 > [!NOTE]
 > **原作者与上游项目声明**：本项目 Fork 自 **[@Lemxy](https://github.com/Lemxy)** 的开源项目 **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)**（对齐上游提交 `c46def6`，v0.8.1），完整保留原作者版权、贡献者列表（[CONTRIBUTORS.md](CONTRIBUTORS.md)）与 **MIT / Apache-2.0** 双许可证。  
 > **二次开发仓库**：**[Oscar9527/WinRust](https://github.com/Oscar9527/WinRust)** · 📖 **[完整项目架构文档](docs/ARCHITECTURE.md)** · 📝 **[二次开发全部改动清单](docs/FORK_CHANGES.md)**
 
-**用 Rust 编写的 Windows 外壳：比系统自带的更快、更轻。** 一批原生小程序（不用 .NET，不用 Electron）替换掉 Windows 的部件：任务栏 / macOS 液态毛玻璃 Dock、桌面整理分区盒子、资源管理器、文件搜索、任务管理器，另外还有磁盘清理、磁盘占用图和图片查看器。一个安装程序全部装好，一个按钮全部卸掉。
+这个预览分支保留 Windows 桌面、图标、字体和文件夹窗口。独立 Dock 运行时隐藏系统任务栏，可搭配其他桌面整理软件。
 
 [English](README.md) | [Русский](README.ru.md) | [日本語](README.ja.md) | [Português (Brasil)](README.pt-BR.md) | **简体中文**
 
 <p align="center">
-  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><img src="https://img.shields.io/github/v/release/Oscar9527/WinRust?style=for-the-badge&logo=github&label=fork%20release&color=B7410E" alt="Fork release"></a>
+  <a href="https://github.com/Oscar9527/WinRust/releases"><img src="https://img.shields.io/github/v/release/Oscar9527/WinRust?style=for-the-badge&logo=github&label=fork%20release&color=B7410E" alt="Fork release"></a>
   <a href="https://github.com/Lemxy/WinRust"><img src="https://img.shields.io/badge/Upstream-Lemxy%2FWinRust-0078D4?style=for-the-badge&logo=github" alt="Upstream Lemxy/WinRust"></a>
   <a href="https://discord.gg/5H4r7kBsxP"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Oscar9527/WinRust/releases/latest"><b>⬇ 下载本分支安装包 WinRust-DesktopOrganizer.exe</b></a> ·
+  <a href="https://github.com/Oscar9527/WinRust/releases"><b>⬇ 下载独立 Dock 和旧版恢复工具</b></a> ·
   <a href="docs/ARCHITECTURE.md"><b>📖 项目架构文档</b></a> ·
   <a href="docs/FORK_CHANGES.md"><b>📝 二次开发改动</b></a> ·
   <a href="#安装">安装</a> ·
@@ -34,35 +34,21 @@
 
 <p align="center"><img src="assets/th.jpg" alt="WinRust" width="480"></p>
 
-> [!WARNING]
-> **请先读这里。** WinRust 会关闭 Windows 搜索、隐藏任务栏，还可以把资源管理器当作外壳关掉。exe 没有代码签名，SmartScreen 会报警。安装前会创建还原点，但仍建议先在一台备用机器或虚拟机里试。
-
 ## 安装
 
-1. 从[最新版本](https://github.com/Lemxy/WinRust/releases/latest)下载 `WinRust.exe`（Windows 10/11，x64）。
-2. 以管理员身份运行它。
-3. 勾选需要的组件，然后按安装按钮。全新安装时 `rust-explorer` 默认不勾选，勾上它才会替换 Windows 资源管理器外壳（也可以在 topbar 那一行的齿轮里打开 **Shell: rust-explorer** 开关）。组件会按正确顺序安装；某个失败或被跳过不会中断其它组件，窗口里会列出哪里出了问题。
+从[独立 Dock 预览版](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3-preview.5)下载 Windows x64 文件。程序没有代码签名，发布页提供 SHA-256 校验值。
 
-**先试用：** 尚未安装任何组件时，第一页有 **免安装试用 15 分钟**：任务栏、开始菜单和快速设置从临时文件夹运行，结束后关闭，Windows 任务栏恢复。不会安装任何东西。
-
-Windows 搜索是可选项：在精简过的 Windows 上（例如去掉 Windows 搜索服务的去臃肿 LTSC 镜像），这一步会被跳过并给出警告，而不是让安装失败。
-
-如果 UAC 要求的是**另一个管理员**的密码，那么按用户保存的设置（启动项、计划任务、PowerShell 配置文件、搜索权限）仍然写到当前登录的用户名下，而不是你输入的那个管理员。安装程序判断不出当前用户时，会在改动任何东西之前停下。
-
-**自动更新：** 首次安装后，计划任务 `WinRust-update`（以 SYSTEM 运行，不弹 UAC）会在开机时和每天一次检查最新版本。它下载新的 `WinRust.exe`（以及版本单独附带的程序），用项目密钥签名的清单逐个校验文件（被篡改或未签名的版本会被拒绝）；然后新的 `WinRust.exe` 会替换与其内置版本不同的已安装程序。只替换已经安装过的文件。正在运行的程序会在下次启动（登录或重启）时换到新版本。日志：`%ProgramData%\plugin-launcher\install.log`（`autoupdate:` 开头的行）。想关掉它，就在「任务计划程序」里禁用 `WinRust-update` 任务；**全部移除**会删除这个任务。
-
-**手动更新：** 从 releases 页面下载新的 `WinRust.exe`，以管理员身份运行，选要更新或安装的组件。更新时已安装的 `rust-explorer` 默认保持勾选。你的设置和保存下来的 Windows 原值都会保留。
-
-安装程序打开时是英文。右上角是语言下拉框（English、Русский、日本語、Português (Brasil)、简体中文、Čeština（没有捷克语译文的文本显示英文）），任务栏的齿轮里也有同一份列表（**任务栏设置 → 语言**），rust-settings 的「个性化」页里同样可以切换（**界面语言**）。选择保存在 `%ProgramData%\WinRust\lang.txt`（`en`、`ru`、`ja`、`pt`、`zh`、`cs`）：所有正在运行的 WinRust 程序都会在一秒内切换，无需重启（窗口打开时生成的部分文字，比如菜单或列标题，会在下次打开时换成新语言）。
+- **正常使用 Windows 桌面**时，下载并运行 `topbar.exe` 即可。无需运行安装器。退出 Dock 后恢复系统任务栏。独立程序不会自行设置开机启动。
+- **旧版 WinRust 已接管桌面**时，先等文件操作结束，再运行 `WinRust-RestoreDesktop.exe`，确认管理员提示和恢复提示。工具卸载旧版桌面组件、还原已备份的文件夹关联及服务设置，保留 Dock、个人文件和分区配置。Windows 桌面不会沿用旧分区的排列方式。已有 Dock 仍在运行时不要重复启动。
+- 如果需要更新已安装的 Dock，先退出它，再用新版覆盖 `%ProgramFiles%\topbar\topbar.exe`，然后重新启动。旧版开发脚本安装的用户请使用 `scripts\user-mode.ps1 -Undo` 并重新登录。
 
 ## 卸载
 
-- 安装程序窗口里的**全部移除**会撤销一切：Windows 搜索、任务栏、资源管理器和相关服务都会回来。
-- 没有安装程序时（例如被杀毒软件删除）：**设置 → 应用 → 已安装的应用 → WinRust → 卸载**，效果与“移除 WinRust”相同。
-- 一次卸一个插件：`plugin-launcher uninstall <plugin>`（见[命令行](#命令行)）。
-- **如果屏幕上的任务栏或桌面没了：** 按 Ctrl+Alt+Del → 任务管理器 → 运行新任务 → `explorer.exe`，然后运行安装程序并按「全部移除」。
+独立版可在 Dock 菜单中关闭，随后删除下载的程序。旧版完整安装的用户可以使用安装器单独移除 topbar。若只需恢复 Windows 桌面，请使用上面的恢复工具。
 
-卸载时 `rust-explorer` 会还原安装前保存的服务启动类型和 svchost 分组阈值。没有这些备份的旧安装会保留当前值，并给出一条警告。
+## 源码构建
+
+运行 `scripts\build-dock.ps1`，产物在 `target\dock`。下文列出的其他可选组件仅适用于从源码构建的多组件安装器。
 
 ## 装了些什么
 
@@ -71,8 +57,6 @@ Windows 搜索是可选项：在精简过的 Windows 上（例如去掉 Windows 
 | **rust-search** | 覆盖全部 NTFS 驱动器的文件搜索，Alt+Space。配合 topbar 时 Win+R 打开它的「运行」模式：历史记录、文件夹补全（Tab）、Ctrl+Shift+Enter 以管理员身份运行。Win+S 也能打开搜索。文件结果上方有即时结果：计算器（`2+2*2`，Enter 复制）、按名称打开 Windows 工具和设置、`kill <名称>` 结束程序、你的模组里的命令。**模组商店**固定在开始菜单顶部（或输入 `mods`）：用 WinRust 模组语言写的社区模组（快捷键、搜索命令、定时器、对窗口 / 电池 / 剪贴板的响应、任务栏小组件、文本扩展；在沙盒中运行，安装前显示所需权限），经审核并签名的标有 **✓ 已审核**（[制作自己的模组](mods/README.md)） | 关闭 Windows 搜索服务、拦截 SearchHost.exe、隐藏任务栏搜索框 |
 | **rtaskmgr-win32** | 任务管理器（Ctrl+Shift+Esc 打开它） | `taskmgr.exe` 被重定向到它（系统文件本身不动）。同时装 **rs-du** 磁盘清理。**加速**页里有一批自愿开启、可逆的开关：游戏 / 工作配置文件（停止后台服务、关闭启动器或同步类应用，之后再把它们启动回来；游戏配置开启期间，占满一个核心的后台程序会进入效率模式）、清理内存备用缓存（立即，或 topbar 运行时自动）、拦截 Windows 开始菜单、小组件和「手机连接」的进程、用每周一次的 `winget upgrade` 代替第三方更新器、给构建缓存和游戏库加 Defender 排除项、更快的 NTFS（不记录最后访问时间、不用 8.3 短名）、广告拦截 hosts 文件、减少后台活动（商店应用不在后台运行、不在电脑间分享更新、启动项不再延迟），以及关闭基于虚拟化的安全性和内存完整性（游戏更快，内核防护变弱；会先询问）。**启动项**页还会列出登录/启动任务和第三方自启动服务，并给出它们各自拖慢了最近几次启动多少（用 Windows 自己的启动日志）。**什么在变慢**页显示驱动耗时（DPC/中断）、无响应的窗口、慢磁盘和启动耗时。卸载会把这一切改回去 |
 | **topbar** | Windows 11 风格的任务栏：窗口、时钟、音量、各种菜单没有资源管理器时也会弹出通知；可以隐藏搜索、任务视图和齿轮按钮；还有宽搜索框、文字大小设置和触摸键盘按钮。新选项：图标居中；每个显示器的任务栏只显示本屏窗口；多窗口点击显示预览；PrtSc 截取区域；可关闭 Alt+Tab 悬停选择和商店横幅。点击通知可查看全文，网络列表中有 VPN 按钮。 | 隐藏系统任务栏。同时装 **reshell**（快捷键：Win+Ctrl+1/2/3 和 Win+\` 切换桌面（Win+1..9 打开栏上的应用按钮）、Win+D 显示桌面、Win+I 打开设置、Win+E 打开文件管理器；栏挂了它会把任务栏找回来）、**rs-du**，以及 PowerShell 配置文件里的一段（`zoxide`、`grep`=rg、`ll`=eza、`cat`=bat；没装就什么都不做）。齿轮（或任务栏右键菜单里的**任务栏设置**）打开一个设置窗口，左侧是分区：主题与颜色（样式、栏和 WinRust 窗口的任何颜色、栏的不透明度）、已保存的外观（保存自己的一套外观并在其间切换）、位置与大小（底部 / 顶部 / 左侧 / 右侧、自动隐藏、栏、图标和文字的大小）、任务栏按钮（居中或像 Windows 10 那样靠左、开始按钮放在最左角、显示哪些按钮）、窗口与通知（吸附、平铺、每个显示器都有任务栏、Alt+Tab）、语言和重置；更改立即生效，也可以用键盘操作（方向键、Enter、Tab、Esc）。应用按钮可拖动调整顺序 另外：开始菜单按其中的文件夹对应用分组（固定的应用在上方，其余应用仍然列出）；启用宽搜索框后可直接在框中输入，结果在其上方打开；内置 CPU 和内存小组件；每个附加显示器的任务栏可以显示各自选定的托盘图标；拖动窗口时点击中键可将其移到下一个显示器。 |
-| **rust-explorer** | 带标签页的文件管理器，还有桌面左侧窗格包含回收站、WSL 和 OneDrive；可在终端 / VS Code 中打开；可选所有文件夹使用同一窗口；支持与手机互相复制文件。 | 文件夹和驱动器在它里面打开；**资源管理器不再是外壳**（topbar 出问题时它会自己回来）。全新安装时，会在能备份原值的前提下调整 InventorySvc 和 DoSvc 的启动设置，以及 svchost 分组阈值。它自带的复制引擎（SSD 上同时复制多个文件、大文件用无缓冲方式、进度显示在状态行）和右键菜单的**压缩为 ZIP**（用满所有核心）/ **解压到这里**（ZIP 和 7z），都是我们自己的 ZIP 引擎；`.zip` 像文件夹一样打开（浏览、往外复制、直接打开里面的文件）。其它程序里的「在文件夹中显示」会选中该文件（对于常见文件夹：下载、文档、桌面、图片、音乐、视频以及已固定的文件夹，即使没有打开窗口也可以）；鼠标的「后退 / 前进」键可用；右键单击桌面可以隐藏桌面图标、调整图标和文字的大小，或打开显示设置和个性化；桌面和文件夹的菜单还能在该文件夹以管理员身份打开命令提示符或 PowerShell；手机和相机显示在 Portable devices 下（浏览、打开文件）。需要 topbar |
-| **rust-explorer-app** | 仅 rust-explorer 文件管理器，与常规 Windows 任务栏一起使用（开始菜单中的「WinRust Explorer」）；不需要 topbar。位于自定义安装的「附加功能」中 | 除文件和快捷方式外不做任何更改 |
 | **wiztree** | 磁盘占用图（开始菜单里的「WinRust Disk」） | 除了一个文件和一个快捷方式，什么都不改 |
 | **photoview** | 一个很快的图片查看器 | 把它加到「打开方式」里（不会成为默认程序） |
 | **rust-settings** | 用 Rust 写的设置：显示（分辨率、刷新率）、声音（音量）、电源计划和驱动器空间、按应用调音量和选设备、夜间模式、拖动排列显示器、网络适配器、每个适配器上的 Wi-Fi（密码或 802.1X）、VPN 和代理、移动热点（名称、密码）、蓝牙、应用、Windows 更新、磁盘清理、主题、关于**右键菜单** 页面可以关闭各程序添加到右键菜单的项目（可恢复，文件管理器重启后生效）。蓝牙文件传输、每个网卡的收发流量、程序的大小和安装日期。 | 除了一个文件和一个快捷方式，什么都不改。Win+I 和栏上的菜单会打开这个窗口而不是 Windows 设置（只有少数罕见页面仍然打开系统自带的） |
@@ -83,7 +67,7 @@ Windows 搜索是可选项：在精简过的 Windows 上（例如去掉 Windows 
 
 ## 样式
 
-栏左端的齿轮打开**任务栏设置**；在它的**主题**页选一个样式，会立刻应用到栏、文件管理器（rust-explorer）和搜索窗口（Alt+Space）：
+栏左端的齿轮打开**任务栏设置**；在它的**主题**页选一个样式，会立刻应用到栏和搜索窗口（Alt+Space）：
 
 | 样式 | 外观 |
 |---|---|
@@ -108,17 +92,12 @@ Windows 搜索是可选项：在精简过的 Windows 上（例如去掉 Windows 
 |---|---|---|---|
 | 文件搜索（rust-search 搜遍整个 C: vs `dir /s` 搜一个文件夹） | 8,340 ms | 45 ms | **185×** · 快 99.5% |
 | 同上 vs `Get-ChildItem -Recurse` | 16,200 – 28,600 ms | 45 ms | **360–636×** · 快 99.7–99.8% |
-| 打开一个文件夹窗口（rust-explorer，5 次的中位数） | 420 ms | 60 ms | **7×** · 快 86% |
-| 外壳内存（topbar + rust-explorer + rs-shell + reshell vs explorer.exe） | 366 MB | 46 MB | **8×** · 少 87% |
 | 同上，再加上搜索索引（53 MB） | 366 MB | 99 MB | **3.7×** · 少 73% |
 | 文件管理器二进制大小（现在内含 ZIP 和 7z） | 3,280 KB | 1,179 KB | **2.8×** · 小 64% |
 | 任务管理器二进制大小 | 5,791 KB | 954 KB | **6×** · 小 84% |
 | 栏的闲置 CPU（优化后的 topbar，单核百分比） | 0.00–0.10%（explorer） | 0.05–0.10% | 与资源管理器相当 |
-| 复制 5,000 个小文件，约 160 MB（rust-explorer：IFileOperation，即资源管理器的引擎，vs 它自带的复制引擎） | 16.3 s | 2.3 s | **7×** · 快 86% |
 | 复制一个 1 GB 的文件（同上） | 0.58 s | 0.60 s | 持平 |
-| 把同样的 5,000 个文件打成 ZIP（`Compress-Archive` vs rust-explorer 的压缩为 ZIP） | 48.4 s | 0.75 s | **64×** · 快 98% |
 
-一句话：**在大小/速度测试里快或小 64–99%，在闲置 CPU 和复制单个大文件上与资源管理器持平。** 需要注意：rs 搜索的是一份现成的 MFT 索引（为此占用 53 MB 内存），而 `dir` 和 PowerShell 要从头遍历磁盘；测试时 explorer.exe 还开着窗口在运行，所以内存上的优势被略微夸大了；没有与 Windows 搜索和系统自带的任务管理器对比。复制和 ZIP 测试（`cargo test -p rust-explorer --release bench -- --ignored`）是对刚写入的数据各跑一次，两边都从内存缓存里读；我们的 ZIP 略大（0.9 MB vs 0.7 MB），因为每个文件都在自己的核心上单独压缩。
 
 ## 截图
 
@@ -177,7 +156,6 @@ powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 | `build-all.ps1` | 全量：插件 → `payload\` → 安装程序 |
 | `build-plugins.ps1` | 只构建插件 → `payload\`（不重建安装程序） |
 | `update-plugin.ps1 <plugin>` | 不重建安装程序，直接重编译并重装某个已安装的插件（会通过 UAC 请求管理员） |
-| `user-mode.ps1`、`dev-update.ps1` | 开发者模式：从 `%LOCALAPPDATA%` 在资源管理器之上运行 topbar、rust-explorer、rs-shell 和 reshell，不用管理员就能替换它们 |
 | `bench.ps1` | 搜索和任务管理器的基准测试 |
 | `publish.ps1`、`release.ps1` | 提交并推送；带 `WinRust.exe` 的 GitHub 发布 |
 
@@ -193,8 +171,7 @@ plugin-launcher try [分钟]               (从临时文件夹试用任务栏 15
 plugin-launcher autoupdate               (立刻检查一次更新：WinRust-update 任务跑的就是它)
 ```
 
-要在全新批量安装里带上 `rust-explorer`，运行 `plugin-launcher install all rust-explorer --yes`。如果 `topbar` 已经装好，也可以单独安装 `rust-explorer`。
-一条命令里的多个插件按插件表的顺序安装（topbar 在 rust-explorer 之前）；某个失败不会中断其余的。退出码：0 成功，1 出错（至少一个插件失败），2 参数不对或缺少 `--yes`。不带参数时打开窗口。安装日志：`%ProgramData%\plugin-launcher\install.log`。
+一条命令里的多个插件按插件表的顺序安装；某个失败不会中断其余的。退出码：0 成功，1 出错（至少一个插件失败），2 参数不对或缺少 `--yes`。不带参数时打开窗口。安装日志：`%ProgramData%\plugin-launcher\install.log`。
 
 ### 添加一个插件
 1. 在 `plugins/<name>` 建一个 crate，并加到根 `Cargo.toml` 的 `members` 里。

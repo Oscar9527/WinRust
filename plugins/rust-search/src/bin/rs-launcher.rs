@@ -364,16 +364,9 @@ unsafe fn open(h: HWND, reveal: bool) {
     }
 }
 
-/// Opens a search result. Without Explorer as the shell its folder verb hung for 30 s and ended in "class not registered"
-/// (#255): folders go to rust-explorer, the rest off the UI thread.
 fn open_path(p: String) {
     use windows_sys::Win32::{System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx}, UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW}};
     std::thread::spawn(move || unsafe {
-        if let Some(rx) = winrust_common::file_manager().filter(|_| std::path::Path::new(&p).is_dir())
-            && std::process::Command::new(rx).arg(&p).spawn().is_ok()
-        {
-            return;
-        }
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let file = wide(&p);
         let mut ei: SHELLEXECUTEINFOW = zeroed();

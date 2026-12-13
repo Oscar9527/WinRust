@@ -1,7 +1,4 @@
-//! Opens a Settings page (`ms-settings:...`). Settings is a Store app: it opens only while Explorer is the shell (activation
-//! fails with 0x80040900 otherwise, also with a shell window of our own registered). So with rust-explorer in place of Explorer:
-//! start Explorer for as long as Settings is open, then end it again, which keeps the RAM saving. Done on a background thread:
-//! it waits for processes, a hook or UI thread must not. Shared by Win+I (reshell) and the topbar's menus.
+//! Open Windows Settings on a worker thread without taking over the desktop.
 use crate::proc;
 use std::{os::windows::process::CommandExt, process::{Command, Stdio}, thread::sleep, time::Duration};
 use windows_sys::Win32::{
@@ -13,8 +10,6 @@ use windows_sys::Win32::{
 };
 
 const SETTINGS: &str = "SystemSettings.exe";
-const ENROLL: &str = "CredentialEnrollmentManager.exe"; // the PIN / Windows Hello setup dialog
-
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -174,43 +169,10 @@ pub fn ensure_explorer_shell() {
     wait(200, up);
 }
 
-fn has_desktop(p: u32) -> bool {
-    proc::cmdline(p).is_some_and(|c| c.contains("--desktop"))
-}
-
-const LENT: &str = "Local\\WinRust-ExplorerLent";
-
-/// True while a Settings page holds Explorer as the shell (rs-shell must not raise our desktop then: a desktop raised under it
-/// leaves Settings cloaked, and Explorer stays forever waiting for a window that never shows). A named object, set before our
-/// desktop is ended, so there is no moment where the desktop is gone and Explorer not yet visible as the shell.
-pub fn explorer_lent() -> bool {
-    use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError}, System::Threading::OpenMutexW};
-    let h = unsafe { OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, w(LENT).as_ptr()) };
-    if h.is_null() {
-        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED; // made by the elevated bar: exists, just not ours to open
-    }
-    unsafe { CloseHandle(h) };
-    true
-}
-
 fn run(uri: &str) {
     kill_stale();
-    let mut started = false;
-    let mut lent = std::ptr::null_mut();
     if !explorer_shell() {
-        lent = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, w(LENT).as_ptr()) };
-        // our desktop is a window of class Progman too: with it up Explorer thinks a shell exists and starts as a plain folder host
-        proc::pids("rust-explorer.exe").into_iter().filter(|&p| has_desktop(p)).for_each(proc::kill);
-        // a frame host left from an earlier Explorer stays tied to that dead shell: the Settings frame it hosts is cloaked for
-        // good. Without a shell its windows are not on screen anyway; COM starts a fresh one for the new Explorer.
-        proc::pids("ApplicationFrameHost.exe").into_iter().for_each(proc::kill);
-        mark_autostart_done();
-        let _ = proc::start_shell_explorer();
-        wait(200, explorer_shell);
-        // the shell window appears before the immersive shell services behind it are up
-        wait(150, explorer_tray);
-        sleep(Duration::from_secs(1));
-        started = true;
+        ensure_explorer_shell();
     }
     // through explorer.exe: the page opens with the user's normal token even when this process is elevated
     // Explorer that never became the shell would take the address for a folder and show a file window (#328)
@@ -226,35 +188,7 @@ fn run(uri: &str) {
         }
         kill_hung();
     }
-    if started {
-        // ends when Settings is closed, or when it hangs for good
-        // the PIN / Windows Hello dialog is a process of its own hosted by Explorer's immersive shell, and Settings looks hung
-        // while it waits on it: Explorer stays until both are gone (ending it under the dialog left it blank, #110)
-        let (mut bad, mut shown, mut waited) = (0, false, 0);
-        loop {
-            let enrolling = !proc::pids(ENROLL).is_empty();
-            // never on screen within a minute: it will not show any more (Explorer must not stay as the shell for good)
-            if !enrolling && (bad >= 5 || proc::pids(SETTINGS).is_empty() || (!shown && waited >= 30)) {
-                break;
-            }
-            sleep(Duration::from_secs(2));
-            waited += 1;
-            // closing Settings leaves its process suspended with the window cloaked: that counts as closed, but only once it
-            // was on screen (while the blue splash shows, its window is still cloaked)
-            let on_screen = proc::pids(SETTINGS).into_iter().any(showing);
-            shown |= on_screen;
-            bad = if !enrolling && (any_hung() || (shown && !on_screen)) { bad + 1 } else { 0 };
-        }
-        kill_stale();
-        proc::kill_shell_explorers();
-        let rx = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rust-explorer\rust-explorer.exe");
-        if rx.is_file() && !proc::pids("rust-explorer.exe").into_iter().any(has_desktop) {
-            let _ = Command::new(rx).arg("--desktop").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        }
-    }
-    if !lent.is_null() {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(lent) };
-    }
+
 }
 
 /// The rust-settings page that stands for an exact `ms-settings:` address (a bare `ms-settings:` is Win+I: the first page).
@@ -295,16 +229,6 @@ pub fn open(uri: &str) {
 #[cfg(test)]
 mod tests {
     use super::own_page;
-
-    #[test]
-    fn lent_marker_lives_as_long_as_its_handle() {
-        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::CreateMutexW};
-        let h = unsafe { CreateMutexW(std::ptr::null(), 0, super::w(super::LENT).as_ptr()) };
-        assert!(!h.is_null());
-        assert!(super::explorer_lent());
-        unsafe { CloseHandle(h) };
-        assert!(!super::explorer_lent(), "gone with the last handle (no Settings page is open during the test)");
-    }
 
     #[test]
     fn only_exact_addresses_go_to_rust_settings() {

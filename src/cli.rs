@@ -62,7 +62,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             return 0;
         }
         ["install", names @ ..] if !names.is_empty() => {
-            // Order of the table, so topbar comes before rust-explorer if both are requested.
+            // Use plugin table order.
             let mut idx = Vec::new();
             for n in names {
                 match *n {
@@ -117,6 +117,8 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             Some(i) if !(PLUGINS[i].installed)() => return { say(&tf!("{n} не установлен (используйте install)", "{n} is not installed (use install)", ja: "{n} はインストールされていません (install を使用してください)", pt: "{n} não está instalado (use install)", zh: "{n} 未安装（请使用 install）")); 2 },
             Some(i) => install_plugin(i),
         },
+        ["uninstall", RUST_EXPLORER] => restore_legacy_desktop(),
+        ["uninstall", "rust-explorer-app"] => files_uninstall().map(|_| "Removed legacy file manager".to_string()),
         ["uninstall", n] => match find(n) {
             None => return { say(&tf!("неизвестный плагин: {n}", "unknown plugin: {n}", ja: "不明なプラグイン: {n}", pt: "plugin desconhecido: {n}", zh: "未知插件：{n}")); 2 },
             Some(i) if !(PLUGINS[i].installed)() => return { say(&tf!("{n} не установлен", "{n} is not installed", ja: "{n} はインストールされていません", pt: "{n} não está instalado", zh: "{n} 未安装")); 0 },

@@ -72,17 +72,6 @@ pub(crate) fn files_dir() -> PathBuf {
 
 pub(crate) const FILES_EXE: &str = "rs-files.exe";
 
-pub(crate) fn files_install() -> Result<(), String> {
-    with_payload(&["rust-explorer.exe"], |d| {
-        let _ = run("taskkill", &["/f", "/im", FILES_EXE]);
-        fs::create_dir_all(files_dir()).map_err(|e| e.to_string())?;
-        let dst = files_dir().join(FILES_EXE);
-        put(&d.join("rust-explorer.exe"), &dst)?;
-        soft("WinRust Explorer", shortcut(&start_lnk("WinRust Explorer"), &dst, ""));
-        Ok(())
-    })
-}
-
 pub(crate) fn files_uninstall() -> Result<(), String> {
     tool_remove(FILES_EXE, &files_dir(), Some("WinRust Explorer"));
     Ok(())

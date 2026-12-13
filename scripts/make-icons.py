@@ -134,7 +134,6 @@ def package(c, col):
 
 
 APPS = {
-    "plugins/rust-explorer": (folder, (10, 132, 255)),
     "plugins/rust-settings": (gear, (174, 180, 194)),
     "plugins/topbar": (bar, (124, 134, 255)),
     "plugins/wiztree": (treemap, (255, 159, 10)),

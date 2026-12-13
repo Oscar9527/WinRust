@@ -1,3 +1,5 @@
+> **Dock preview** · [Download the standalone Dock and legacy desktop recovery tool](https://github.com/Oscar9527/WinRust/releases/tag/v0.8.1-oscar.3-preview.5). This branch keeps the Windows desktop. The original suite documentation below describes older releases. The Explorer replacement and rs-shell are no longer included.
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="160"></p>
 
 <h1 align="center">WinRust</h1>

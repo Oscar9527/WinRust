@@ -167,7 +167,8 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
 pub(crate) fn rollback() -> Result<String, String> {
     WARN.lock().unwrap().clear();
     init_soft();
-    // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
+    if rx_installed() { restore_legacy_desktop()?; }
+    if files_dir().join(FILES_EXE).is_file() { files_uninstall()?; }
     let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)()).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
     updater_sync(); // nothing left: the update task and the installer copy go too
     let warnings = WARN.lock().unwrap().join(" | ");

@@ -1818,25 +1818,7 @@ unsafe fn load_pins() {
         }
         PINS.with_borrow_mut(|p| p.push(Pin { lnk, target, args, aumid, icon }));
     }
-    // once: a File Explorer button for the installed file manager (the marker keeps an unpinned one gone)
-    let marker = appdata_file("topbar-explorer-pin.txt");
-    let rx = std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe"));
-    if let Some(rx) = rx.filter(|rx| rx.is_file() && !marker.exists()) {
-        pin_exe(&rx.to_string_lossy(), "");
-        let _ = std::fs::write(marker, "1");
-    }
-}
 
-/// The exe the File Explorer pin stands for (lower-case): its icon location, "%windir%\explorer.exe".
-fn file_explorer_exe() -> String {
-    expand_env(r"%windir%\explorer.exe").to_lowercase()
-}
-
-/// The windows of WinRust's file manager belong to the File Explorer pin when there is one: that pin is what the user clicks
-/// to open "Explorer" here, and only windows of explorer.exe matched it, so its button never showed them (a minimized
-/// window looked gone and the click started a second one). Without such a pin they keep their own exe's button.
-fn as_pinned_exe(exe: &str, explorer: &str, explorer_pinned: bool) -> String {
-    if explorer_pinned && exe.ends_with(r"\rust-explorer\rust-explorer.exe") { explorer.to_string() } else { exe.to_string() }
 }
 
 /// `...\app-1.0.9001\discord.exe` without the version folder: Squirrel apps (Discord, Slack...) move on every update.
@@ -1885,11 +1867,8 @@ fn refresh_buttons() {
     let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0 }];
     PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut(), mon: 0 })));
     let mut loose: Vec<HWND> = Vec::new();
-    let explorer = file_explorer_exe();
-    let explorer_pinned = PINS.with_borrow(|p| p.iter().any(|p| p.target == explorer));
     for w in wins {
         let exe = unsafe { exe_of(w) };
-        let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
         let id = unsafe { win_meta(w).0 };
         let pin = PINS.with_borrow(|p| window_pin(p, &exe, &id));
         match pin {
@@ -2113,27 +2092,9 @@ pub(crate) unsafe fn restart_menu(x: i32) {
     });
 }
 
-/// "Close the bar" (#302): under rs-shell the bar came straight back, and without Explorer there was no taskbar to go back to.
+/// Leave the desktop and all file windows alone when closing the Dock.
 pub(crate) fn close_bar() {
-    thread::spawn(|| unsafe {
-        use winrust_common::{launch, proc, settings};
-        let with = |exe: &str, arg: &str| proc::pids(exe).into_iter().filter(|&p| proc::cmdline(p).is_some_and(|c| c.contains(arg))).collect::<Vec<_>>();
-        with("rs-shell.exe", "--overlay").into_iter().for_each(proc::kill); // it restarts a missing bar
-        if find_other("Shell_TrayWnd").is_null() {
-            with("rust-explorer.exe", "--desktop").into_iter().for_each(proc::kill); // Explorer does not become the shell next to it
-            settings::mark_autostart_done();
-            if !(proc::elevated() && launch::program(r"C:\Windows\explorer.exe")) {
-                let _ = proc::start_shell_explorer();
-            }
-            for _ in 0..100 {
-                if !find_other("Shell_TrayWnd").is_null() {
-                    break;
-                }
-                thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-        PostMessageW(BAR.load(Relaxed) as HWND, WM_CLOSE, 0, 0);
-    });
+    unsafe { PostMessageW(BAR.load(Relaxed) as HWND, WM_CLOSE, 0, 0); }
 }
 
 /// Draws the power buttons; `cell(start, len)` is the button's rectangle along the bar.
@@ -6493,18 +6454,6 @@ fn is_packaged_aumid(aumid: &str, target: &str) -> bool {
     target.is_empty() || msix_family(target).is_some() || (id.contains('!') && id.contains('_'))
 }
 
-/// Starts `ShellAppRuntime.exe` when running without Explorer so Store/MSIX app activation can succeed.
-unsafe fn ensure_app_runtime() {
-    if EXPLORER_UP.load(Relaxed) {
-        return;
-    }
-    let Some(root) = std::env::var_os("SystemRoot") else { return };
-    let runtime = PathBuf::from(root).join(r"System32\ShellAppRuntime.exe");
-    if runtime.exists() && !i18n::proc::list().iter().any(|(_, n)| n.eq_ignore_ascii_case("ShellAppRuntime.exe")) {
-        let _ = i18n::launch::program(&runtime.to_string_lossy());
-    }
-}
-
 /// Opens a file, shortcut, URI or program with the desktop user's normal token: the bar itself may run elevated (see the
 /// launcher), and everything started from it must not inherit that.
 unsafe fn open(path: &[u16]) {
@@ -6554,7 +6503,6 @@ unsafe fn open(path: &[u16]) {
     };
 
     if let Some(id) = aumid {
-        ensure_app_runtime();
         let alias = alias_exe.or_else(|| i18n::launch::find_app_exec_alias_for_aumid(&id).map(|pb| pb.to_string_lossy().into_owned()));
         if i18n::launch::is_elevated() {
             if let Ok(me) = std::env::current_exe() {
@@ -7832,7 +7780,6 @@ fn main() {
         }
         let argv: Vec<String> = std::env::args().collect();
         if let Some(req) = parse_activate_args(&argv) {
-            ensure_app_runtime();
             let ok = activate_packaged_in_process(&req);
             std::process::exit(if ok { 0 } else { 1 });
         }
@@ -8216,15 +8163,6 @@ mod tests {
         assert!(at(-1, true) == Link::Cable);
         assert!(at(-1, false) == Link::Offline); // nothing at all: the crossed-out wifi icon
         assert_eq!((arcs_lit(0), arcs_lit(40), arcs_lit(100)), (1, 2, 3));
-    }
-
-    #[test]
-    fn file_manager_windows_belong_to_the_file_explorer_pin() {
-        use super::as_pinned_exe;
-        let (rx, ex) = (r"c:\program files\rust-explorer\rust-explorer.exe", r"c:\windows\explorer.exe");
-        assert_eq!(as_pinned_exe(rx, ex, true), ex); // the pin the user clicks gets the windows
-        assert_eq!(as_pinned_exe(rx, ex, false), rx); // no such pin: the file manager's own pin keeps them
-        assert_eq!(as_pinned_exe(r"c:\tools\other.exe", ex, true), r"c:\tools\other.exe");
     }
 
     #[test]

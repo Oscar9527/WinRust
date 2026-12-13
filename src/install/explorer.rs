@@ -1,4 +1,4 @@
-//! rust-explorer: the file manager that replaces Explorer as folder handler and (with rs-shell) as the shell.
+//! Recovery only for legacy installations of the retired desktop replacement.
 use crate::*;
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD,
@@ -8,20 +8,15 @@ use windows_sys::Win32::System::Registry::{
 mod dword_snapshot;
 mod service_control;
 mod service_state;
-use dword_snapshot::{Dword, backup_and_set, restore};
-use service_control::{change_start, current_state, ensure_state, is_stopped};
+use dword_snapshot::{Dword, restore};
+use service_control::{change_start, ensure_state, is_stopped};
 use service_state::{ServiceState, restore_start_and_state};
 
 pub(crate) fn rx_dir() -> PathBuf {
     program_files().join("rust-explorer")
 }
 
-// ---------- rust-explorer: file manager + Explorer replacement ----------
-//
-// Install: our files in Program Files, folders / drives opened from any program go to rust-explorer (HKCU class verbs of the
-// installing user), rs-shell --overlay starts at sign-in and, with the ReplaceExplorer switch, ends the shell Explorer once topbar
-// and the rust-explorer desktop are on screen. AutoRestartShell is set to 0 so Windows does not bring Explorer back.
-// Uninstall puts everything back and starts Explorer again. rs-shell itself hands the session back to Explorer if topbar dies.
+// Registry snapshots created by previous installers.
 pub(crate) const RX_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-explorer";
 pub(crate) const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const RX_SETUP_PENDING: Dword<'static> = (RX_STATE, "SetupPending");
@@ -41,7 +36,7 @@ pub(crate) const RX_SWITCH: &str = r"HKCU\Software\rs-shell";
 pub(crate) const RX_FOLDERS: [&str; 3] = [r"HKCU\Software\Classes\Directory\shell\open", r"HKCU\Software\Classes\Folder\shell\open", r"HKCU\Software\Classes\Drive\shell\open"];
 
 // The original DWORDs are saved in the installer's HKLM state key before changing them.
-const RX_SVCS: [(&str, u32); 5] = [("PcaSvc", 4), ("InventorySvc", 4), ("lfsvc", 4), ("cbdhsvc", 4), ("DoSvc", 3)];
+const RX_SVCS: [&str; 5] = ["PcaSvc", "InventorySvc", "lfsvc", "cbdhsvc", "DoSvc"];
 const SPLIT_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control";
 const SPLIT_VALUE: &str = "SvcHostSplitThresholdInKB";
 
@@ -111,24 +106,6 @@ fn write_service_start(name: &str, start: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_service_setting(name: &str, start: u32) -> Result<(), String> {
-    let key = svc_key(name);
-    let changed = backup_and_set((&key, "Start"), (RX_STATE, name), start, trim_read, |address, value| {
-        if address.0 == RX_STATE {
-            return trim_write(address, value);
-        }
-        if saved_service_state(name)?.is_none() {
-            let original = current_state(name)?;
-            trim_write((RX_STATE, &format!("{name}State")), original as u32)?;
-        }
-        write_service_start(name, value)
-    })?;
-    if changed && start == 4 {
-        ensure_state(name, ServiceState::Stopped)?;
-    }
-    Ok(())
-}
-
 fn restore_service_setting(name: &str) -> Result<bool, String> {
     let Some(start) = trim_read((RX_STATE, name))? else { return Ok(false) };
     let key = svc_key(name);
@@ -150,27 +127,10 @@ fn restore_service_setting(name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Still restored on uninstall (older versions turned them off), never turned off any more: cbdhsvc is the clipboard history
-/// (Win+V), PcaSvc the compatibility assistant older games lean on (#102), lfsvc the location Windows 11 24H2 needs to list
-/// Wi-Fi networks (#279).
-const NO_LONGER_TRIMMED: [&str; 3] = ["cbdhsvc", "PcaSvc", "lfsvc"];
-
-fn apply_service_trim() {
-    // an update gives back what an older version turned off
-    for name in NO_LONGER_TRIMMED {
-        soft(name, restore_service_setting(name).map(|_| ()));
-    }
-    for (name, start) in RX_SVCS.into_iter().filter(|(name, _)| !NO_LONGER_TRIMMED.contains(name)) {
-        soft(name, apply_service_setting(name, start));
-    }
-    soft(SPLIT_VALUE, backup_and_set((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE),
-        0x4000000, trim_read, trim_write).map(|_| ()));
-}
-
 fn restore_service_trim() -> Result<(), String> {
     let mut restored = false;
     let mut errors = Vec::new();
-    for result in RX_SVCS.into_iter().map(|(name, _)| restore_service_setting(name))
+    for result in RX_SVCS.into_iter().map(restore_service_setting)
         .chain(std::iter::once_with(|| restore((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE), trim_read, trim_write)))
     {
         match result {
@@ -272,23 +232,6 @@ fn staged_folder_backup(backup: &Path) -> Result<PathBuf, String> {
     Ok(backup.with_extension(format!("stage-{}-{timestamp}.reg", std::process::id())))
 }
 
-fn export_folder_binding(verb: &str, backup: &Path) -> Result<(), String> {
-    let staging = staged_folder_backup(backup)?;
-    let result = (|| {
-        run("reg", &["export", verb, &staging.display().to_string(), "/y"])?;
-        fs::OpenOptions::new().write(true).open(&staging)
-            .and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
-        // Publish a complete export and never overwrite the first copy.
-        match fs::hard_link(&staging, backup) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    })();
-    let _ = fs::remove_file(&staging);
-    result.map_err(|e| format!("{}: {e}", backup.display()))
-}
-
 fn restore_folder_binding(sid: &str, verb: &str, backup: &Path) -> Result<(), String> {
     let source = match fs::read(backup) {
         Ok(source) => source,
@@ -359,98 +302,26 @@ pub(crate) fn rx_installed() -> bool {
         || !matches!(AUTO_RESTART_SHELL.load(trim_read), Ok(None))
 }
 
-pub(crate) fn rx_install() -> Result<(), String> {
-    if !bar_dir().join("topbar.exe").is_file() {
-        return Err(t!("сначала установите topbar: без него после отключения Explorer не будет панели", "install topbar first: without it there will be no bar after Explorer is disabled", ja: "先に topbar をインストールしてください。ないとエクスプローラーを無効にした後にバーがなくなります", pt: "instale a topbar primeiro: sem ela não haverá barra depois que o Explorer for desativado", zh: "请先安装 topbar：否则禁用 Explorer 后将没有任务栏").into());
+// Leave any unrelated files in the installation directory untouched.
+fn remove_legacy_files() -> Result<(), String> {
+    let dir = rx_dir();
+    let programs = ["rs-shell.exe", "rust-explorer.exe"].map(|name| dir.join(name));
+    for file in programs.into_iter().chain((0..RX_FOLDERS.len()).map(rx_folders_bak)) {
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
     }
-    // An older installation may already have applied the tweaks without saving the originals.
-    let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
-    let setup_pending = trim_read(RX_SETUP_PENDING)? == Some(1);
-    let first_setup = setup_pending || (!rx_dir().join("rust-explorer.exe").is_file() && !has_snapshot);
-    with_payload(&["rust-explorer.exe", "rs-shell.exe"], |d| {
-        for n in ["rs-shell.exe", "rust-explorer.exe"] {
-            let _ = run("taskkill", &["/f", "/im", n]); // an update: a running exe cannot be overwritten
-        }
-        fs::create_dir_all(rx_dir()).map_err(|e| e.to_string())?;
-        if first_setup && !setup_pending {
-            run("reg", &["add", RX_STATE, "/f"])?;
-            trim_write(RX_SETUP_PENDING, 1)?;
-        }
-        let (fm, sh) = (rx_dir().join("rust-explorer.exe"), rx_dir().join("rs-shell.exe"));
-        put(&d.join("rust-explorer.exe"), &fm)?;
-        put(&d.join("rs-shell.exe"), &sh)?;
-        // folders and drives opened by other programs, the desktop, Win+R: rust-explorer. DelegateExecute is emptied on purpose:
-        // while it is set, Windows ignores the command and uses Explorer's built-in handler.
-        // Another file manager's verbs (Directory Opus, Total Commander) are exported first, once, and imported back on uninstall.
-        let sid = &init()?.sid;
-        for (i, k) in RX_FOLDERS.iter().enumerate() {
-            let bak = rx_folders_bak(i);
-            let exists = bak.try_exists().map_err(|e| format!("{}: {e}", bak.display()))?;
-            if exists || (folder_verb_exists(sid, k)? && !our_folder_binding(sid, k)?) {
-                if !exists {
-                    export_folder_binding(&i18n::reg::for_user(k, sid), &bak)?;
-                }
-                // Check the same format and scope that uninstall requires before replacing a binding.
-                let bytes = fs::read(&bak).map_err(|e| format!("{}: {e}", bak.display()))?;
-                let verb = k.strip_prefix("HKCU\\").expect("per-user folder binding");
-                folder_backup::retarget(&bytes, sid, verb).map_err(|e| format!("{}: {e}", bak.display()))?;
-            }
-        }
-        // Save the baseline after staging the files, immediately before the first shell change.
-        if first_setup && !has_snapshot {
-            AUTO_RESTART_SHELL.capture(trim_read, trim_write)?;
-        }
-        for k in RX_FOLDERS {
-            let key = i18n::reg::for_user(k, sid);
-            let c = format!(r"{key}\command");
-            run("reg", &["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"])?;
-            run("reg", &["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"])?;
-        }
-        // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
-        // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
-        let task = format!("{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null", task_user(), sh.display());
-        let task_ok = run("powershell", &["-NoProfile", "-Command", &task]).is_ok();
-        if task_ok {
-            let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
-        } else {
-            WARN.lock().unwrap().push(t!("задача rs-overlay не создана: запуск через Run, с задержкой Windows", "rs-overlay task was not created: it starts via Run, with a Windows startup delay", ja: "rs-overlay タスクを作成できませんでした: Windows の起動遅延付きで Run 経由で起動します", pt: "a tarefa rs-overlay não foi criada: ela inicia pelo Run, com o atraso de inicialização do Windows", zh: "rs-overlay 计划任务未创建：它将通过 Run 启动，会有 Windows 启动延迟").into());
-            run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f"])?;
-        }
-        run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-        if first_setup || has_snapshot {
-            trim_write(AUTO_RESTART_SHELL.target, 0)?;
-        } else {
-            WARN.lock().unwrap().push(MISSING_AUTO_RESTART_BACKUP.get().into());
-        }
-        if first_setup {
-            apply_service_trim();
-            remove_dword(RX_SETUP_PENDING)?;
-        }
-        // the bar's Start panel and the search list Start Menu shortcuts only: without one rust-explorer has no entry (and no icon) there
-        soft(t!("ярлык «Rust Explorer» в меню Пуск не создан", "Start menu shortcut 'Rust Explorer' was not created", ja: "スタート メニューのショートカット「Rust Explorer」を作成できませんでした", pt: "O atalho 'Rust Explorer' do menu Iniciar não foi criado", zh: "开始菜单快捷方式「Rust Explorer」未创建"), shortcut(&start_lnk("Rust Explorer"), &fm, ""));
-        // Start it now, with the user's normal token. The logon task does exactly that (the user's limited token, --overlay);
-        // `explorer.exe <shortcut>` is only the fallback: with Explorer not the shell it shows "File system error
-        // (-2147219195)" instead of opening the shortcut.
-        let lnk = rx_lnk();
-        let _ = fs::create_dir_all(lnk.parent().unwrap());
-        soft(t!("overlay не запущен сейчас: он стартует при следующем входе", "overlay is not running now: it starts at the next logon", ja: "オーバーレイは現在動作していません: 次回のログオン時に起動します", pt: "o overlay não está em execução agora: ele inicia no próximo logon", zh: "rs-overlay 当前未运行：它会在下次登录时启动"), shortcut(&lnk, &sh, "--overlay"));
-        if !(task_ok && run("schtasks", &["/run", "/tn", "rs-overlay"]).is_ok()) {
-            let _ = Command::new("explorer.exe").arg(&lnk).spawn();
-        }
-        Ok(())
-    })
+    let _ = fs::remove_dir(dir);
+    Ok(())
 }
 
-pub(crate) fn rx_uninstall() -> Result<(), String> {
+fn rx_uninstall() -> Result<(), String> {
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
     if !has_snapshot && trim_read(RX_SETUP_PENDING)? == Some(1) {
         // The installer writes the shell associations only after it captures the baseline.
-        let dir = rx_dir();
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", dir.display())),
-        }
+        remove_legacy_files()?;
         return remove_dword(RX_SETUP_PENDING);
     }
     if !has_snapshot && !rx_dir().join("rust-explorer.exe").is_file() {
@@ -468,7 +339,23 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     for n in ["rs-shell.exe", "rust-explorer.exe"] {
         let _ = run("taskkill", &["/f", "/im", n]);
     }
-    winrust_common::settings::ensure_explorer_shell();
+    // The former overlay started ShellAppRuntime for Store apps. When it owns
+    // Progman, starting explorer.exe just opens a folder. Only release that
+    // specific shell owner in this session, never other runtime processes.
+    let mut pid = 0;
+    unsafe {
+        let hwnd = GetShellWindow();
+        if !hwnd.is_null() {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+    }
+    if pid != 0 && i18n::proc::exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("ShellAppRuntime.exe")) {
+        let _ = run("taskkill", &["/pid", &pid.to_string(), "/fi", "IMAGENAME eq ShellAppRuntime.exe", "/f"]);
+    }
+    i18n::settings::ensure_explorer_shell();
+    if !i18n::settings::explorer_shell() {
+        return Err("Windows 桌面尚未恢复。请按 Ctrl+Shift+Esc，在任务管理器中运行 explorer.exe，再重试恢复。".into());
+    }
     // Hand back the shell even on a failed import. Keep the executable and every export for retry.
     folder_restore?;
     let _ = fs::remove_file(rx_lnk());
@@ -479,6 +366,33 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     if has_snapshot {
         remove_snapshot?;
     }
-    let _ = fs::remove_dir_all(rx_dir());
-    Ok(())
+    remove_legacy_files()
+}
+
+pub(crate) fn restore_legacy_desktop() -> Result<String, String> {
+    if !rx_installed() {
+        return Ok("未检测到旧版 WinRust 桌面，无需卸载。".into());
+    }
+    WARN.lock().unwrap().clear();
+    init_soft();
+    rx_uninstall().inspect_err(|err| log(&format!("Desktop recovery failed: {err}")))?;
+    let warnings = WARN.lock().unwrap().join("\n");
+    log(&format!("Legacy desktop removed. {warnings}"));
+    Ok(format!("已移除旧版 WinRust 桌面，保留 Dock。\n{warnings}"))
+}
+
+pub(crate) fn recovery_dialog() -> i32 {
+    let show = |message: &str, flags| unsafe {
+        MessageBoxW(null_mut(), wide(message).as_ptr(), wide("WinRust · 恢复 Windows 桌面").as_ptr(), flags)
+    };
+    if rx_installed() && show(
+        "将卸载旧版 rust-explorer，恢复 Windows 桌面和文件夹关联。Dock 和桌面分区配置会保留。\n\n这会关闭旧版文件窗口，请先等待复制、移动等任务完成。继续吗？",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) != IDYES {
+        return 2;
+    }
+    match restore_legacy_desktop() {
+        Ok(note) => { show(&note, MB_OK | MB_ICONINFORMATION); 0 }
+        Err(error) => { show(&error, MB_OK | MB_ICONERROR); 1 }
+    }
 }

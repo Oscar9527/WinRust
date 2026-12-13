@@ -24,6 +24,7 @@ impl<'a> OptionalDwordBackup<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn capture(
         &self,
         read: impl Fn(Dword<'a>) -> Result<Option<u32>, String>,
@@ -58,6 +59,7 @@ impl<'a> OptionalDwordBackup<'a> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn backup_and_set<'a>(
     setting: Dword<'a>,
     backup: Dword<'a>,

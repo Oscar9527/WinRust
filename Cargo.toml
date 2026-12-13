@@ -4,6 +4,9 @@ version = "0.8.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[features]
+desktop-recovery = []
+
 [[bin]]
 name = "plugin-launcher"
 path = "src/main.rs"
@@ -41,8 +44,6 @@ members = [
     "plugins/topbar",
     "plugins/rtaskmgr-win32",
     "plugins/rs-du",
-    "plugins/rust-explorer",
-    "plugins/rs-shell",
     "plugins/wiztree",
     "plugins/photoview",
     "plugins/debloat",
@@ -65,9 +66,6 @@ strip = true
 opt-level = 3 # MFT parsing: speed over size, as before the workspace
 
 [profile.release.package.topbar]
-opt-level = 3
-
-[profile.release.package.rust-explorer]
 opt-level = 3
 
 [profile.release.package.winrust-common]
