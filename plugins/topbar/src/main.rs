@@ -22,6 +22,7 @@ mod clip;
 mod dock_blur;
 mod native_glass;
 mod native_taskbar;
+mod overflow;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
@@ -814,7 +815,7 @@ unsafe fn tip_text(h: i32) -> String {
         POW_S => t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机").into(),
         KEYB => t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘").into(),
         0 => "Start".into(),
-        TAPP => "Hidden icons".into(),
+        TAPP => t!("Скрытые значки", "Hidden icons", ja: "隠れているインジケーター", pt: "Ícones ocultos", zh: "显示隐藏的图标").into(),
         GEAR => t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置").into(),
         SHOWDESK => t!("Показать рабочий стол", "Show desktop", ja: "デスクトップを表示", pt: "Mostrar a área de trabalho", zh: "显示桌面").into(),
         CLOCK => {
@@ -1551,6 +1552,7 @@ unsafe fn item_icon(path: &str, px: i32) -> HICON {
 
 thread_local! {
     static EXE_ICONS: RefCell<HashMap<String, HICON>> = RefCell::new(HashMap::new()); // crisp icons of running apps, by exe
+    static FAILED_ICONS: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
     static ICON_LOAD_PX: Cell<i32> = const { Cell::new(0) };
 }
 
@@ -1560,6 +1562,7 @@ unsafe fn reload_icons() {
     PINS.with_borrow_mut(|pins| {
         for pin in pins.iter_mut() {
             let icon = lnk_icon(&pin.lnk, &pin.target);
+            if icon.is_null() { continue; }
             if !pin.icon.is_null() {
                 evict_icon_cache(pin.icon);
                 DestroyIcon(pin.icon);
@@ -1567,6 +1570,9 @@ unsafe fn reload_icons() {
             pin.icon = icon;
         }
     });
+    // META borrows these handles. Invalidate it before destroying their owners.
+    META.with_borrow_mut(|m| m.clear());
+    FAILED_ICONS.with_borrow_mut(|m| m.clear());
     thumbs::clear_icon_cache();
     EXE_ICONS.with_borrow_mut(|icons| {
         for icon in icons.values() {
@@ -1578,6 +1584,51 @@ unsafe fn reload_icons() {
         icons.clear();
     });
     refresh_buttons();
+}
+
+// A temporary shell failure must not become a permanent null cache entry.
+unsafe fn cached_shell_icon(key: &str) -> HICON {
+    if let Some(icon) = EXE_ICONS.with_borrow(|m| m.get(key).copied()) { return icon; }
+    let icon = item_icon(key, icon_load_px());
+    if !icon.is_null() {
+        EXE_ICONS.with_borrow_mut(|m| { m.insert(key.to_owned(), icon); });
+    }
+    icon
+}
+
+// Called by the existing five-second refresh. Retry only broken entries,
+// outside WM_PAINT. Window-owned icons must never be destroyed by the Dock.
+unsafe fn retry_failed_icons() -> bool {
+    let failed = FAILED_ICONS.take();
+    let mut changed = !failed.is_empty();
+    if changed {
+        META.with_borrow_mut(|m| m.retain(|_, entry| !failed.contains(&(entry.3 as usize))));
+        EXE_ICONS.with_borrow_mut(|m| m.retain(|_, icon| {
+            if !failed.contains(&(*icon as usize)) { return true; }
+            evict_icon_cache(*icon);
+            DestroyIcon(*icon);
+            false
+        }));
+    }
+    PINS.with_borrow_mut(|pins| {
+        for pin in pins.iter_mut().filter(|p| p.icon.is_null() || failed.contains(&(p.icon as usize))) {
+            let fresh = lnk_icon(&pin.lnk, &pin.target);
+            if fresh.is_null() { continue; }
+            if !pin.icon.is_null() {
+                evict_icon_cache(pin.icon);
+                DestroyIcon(pin.icon);
+            }
+            pin.icon = fresh;
+            changed = true;
+        }
+    });
+    changed
+}
+
+unsafe fn button_icon(pin: HICON, running: HICON) -> HICON {
+    if !pin.is_null() { pin }
+    else if !running.is_null() { running }
+    else { LoadIconW(null_mut(), IDI_APPLICATION) }
 }
 
 /// Icon of a running window for its bar button: its exe's icon at the exact size (cached), else what the window reports.
@@ -1599,7 +1650,7 @@ unsafe fn win_icon(w: HWND) -> HICON {
         }
         return own(w);
     }
-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_load_px())));
+    let ic = cached_shell_icon(&exe);
     if ic.is_null() { own(w) } else { ic }
 }
 
@@ -1629,7 +1680,7 @@ unsafe fn store_icon(frame: HWND) -> HICON {
         return null_mut();
     }
     let id = format!(r"shell:AppsFolder\{}", wstr_of(&buf));
-    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, icon_load_px())))
+    cached_shell_icon(&id)
 }
 
 /// "c:\program files\windowsapps\claude_5.1.0.0_x64__pzs8\app\claude.exe" -> ("claude_pzs8", "app\claude.exe"):
@@ -1925,7 +1976,11 @@ fn refresh_buttons() {
         let id = unsafe { win_meta(w).0 };
         let pin = PINS.with_borrow(|p| window_pin(p, &exe, &id));
         match pin {
-            Some(i) => btns[1 + i].wins.push(w),
+            Some(i) => {
+                let button = &mut btns[1 + i];
+                if button.icon.is_null() { button.icon = unsafe { win_meta(w).1 }; }
+                button.wins.push(w);
+            }
             None => loose.push(w),
         }
     }
@@ -3006,7 +3061,7 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
 
 /// The hidden icons are open, or a menu (a tray app's) is: auto-hide waits (#345).
 unsafe fn tray_in_use() -> bool {
-    IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
+    overflow::open() || IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3965,7 +4020,8 @@ unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<Cach
         }
     }
     let (tdc, bmp, old, bits) = create_pargb_dib(dc, src_w, src_h)?;
-    DrawIconEx(tdc, 0, 0, ic, src_w, src_h, 0, null_mut(), DI_NORMAL);
+    let drawn = DrawIconEx(tdc, 0, 0, ic, src_w, src_h, 0, null_mut(), DI_NORMAL) != 0;
+    GdiFlush();
     let pxs = std::slice::from_raw_parts_mut(bits, (src_w * src_h) as usize);
     let any_alpha = pxs.iter().any(|&p| (p >> 24) != 0);
     if any_alpha {
@@ -3989,10 +4045,11 @@ unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<Cach
                 };
             }
         }
-    } else if let Some((mdc, mbmp, mold, mbits)) = create_pargb_dib(dc, src_w, src_h) {
+    } else if let Some((mdc, mbmp, mold, mbits)) = drawn.then(|| create_pargb_dib(dc, src_w, src_h)).flatten() {
         let mpxs = std::slice::from_raw_parts_mut(mbits, (src_w * src_h) as usize);
         mpxs.fill(0x00FF_FFFF);
         DrawIconEx(mdc, 0, 0, ic, src_w, src_h, 0, null_mut(), DI_MASK);
+        GdiFlush();
         for (cp, &mp) in pxs.iter_mut().zip(mpxs.iter()) {
             let a = 255u32.saturating_sub(mp & 0xFF);
             *cp = if a == 0 {
@@ -4008,6 +4065,12 @@ unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<Cach
         SelectObject(mdc, mold);
         DeleteObject(mbmp as _);
         DeleteDC(mdc);
+    }
+    if !drawn || !pxs.iter().any(|p| p >> 24 != 0) {
+        SelectObject(tdc, old);
+        DeleteObject(bmp as _);
+        DeleteDC(tdc);
+        return None;
     }
     let mut gp_bmp: *mut GpBitmap = null_mut();
     if GdipCreateBitmapFromScan0(src_w, src_h, src_w * 4, PIXEL_FORMAT_32BPP_PARGB, bits as *mut u8, &mut gp_bmp) != 0 {
@@ -4033,7 +4096,10 @@ pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, ic: HICON, sz: i32) {
         return;
     }
     if !pargb_dc() {
-        DrawIconEx(dc, x, y, ic, sz, sz, 0, null_mut(), DI_NORMAL);
+        if DrawIconEx(dc, x, y, ic, sz, sz, 0, null_mut(), DI_NORMAL) == 0 {
+            FAILED_ICONS.with_borrow_mut(|m| { m.insert(ic as usize); });
+            DrawIconEx(dc, x, y, LoadIconW(null_mut(), IDI_APPLICATION), sz, sz, 0, null_mut(), DI_NORMAL);
+        }
         return;
     }
     let key = ic as usize;
@@ -4055,34 +4121,39 @@ pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, ic: HICON, sz: i32) {
             if let Some(decoded) = decode_icon_pargb(dc, ic, sz) {
                 cache.insert(key, decoded);
             } else {
+                FAILED_ICONS.with_borrow_mut(|m| { m.insert(key); });
+                DrawIconEx(dc, x, y, LoadIconW(null_mut(), IDI_APPLICATION), sz, sz, 0, null_mut(), DI_NORMAL);
                 return;
             }
         }
         let Some(entry) = cache.get_mut(&key) else { return };
         entry.last_used = seq;
         if entry.w == sz && entry.h == sz {
-            GdiAlphaBlend(dc, x, y, sz, sz, entry.dc, 0, 0, sz, sz, blend);
-            return;
+            if GdiAlphaBlend(dc, x, y, sz, sz, entry.dc, 0, 0, sz, sz, blend) != 0 { return; }
         }
         if entry.scaled_sz == sz && !entry.s_dc.is_null() {
-            GdiAlphaBlend(dc, x, y, sz, sz, entry.s_dc, 0, 0, sz, sz, blend);
-            return;
+            if GdiAlphaBlend(dc, x, y, sz, sz, entry.s_dc, 0, 0, sz, sz, blend) != 0 { return; }
         }
         if !BUSY.get() && !entry.gp_bmp.is_null() {
             entry.clear_scaled();
-            if let Some((sdc, sbmp, sold, _)) = create_pargb_dib(dc, sz, sz) {
+            if let Some((sdc, sbmp, sold, scaled)) = create_pargb_dib(dc, sz, sz) {
                 let mut sg: *mut GpGraphics = null_mut();
                 if GdipCreateFromHDC(sdc, &mut sg) == 0 && !sg.is_null() {
                     GdipSetInterpolationMode(sg, InterpolationModeHighQualityBicubic);
                     GdipSetPixelOffsetMode(sg, PixelOffsetModeHalf);
-                    GdipDrawImageRectRectI(sg, entry.gp_bmp as *mut GpImage, 0, 0, sz, sz, 0, 0, entry.w, entry.h, UnitPixel, null(), 0, null_mut());
+                    let status = GdipDrawImageRectRectI(sg, entry.gp_bmp as *mut GpImage, 0, 0, sz, sz, 0, 0, entry.w, entry.h, UnitPixel, null(), 0, null_mut());
                     GdipDeleteGraphics(sg);
-                    entry.scaled_sz = sz;
-                    entry.s_dc = sdc;
-                    entry.s_bmp = sbmp;
-                    entry.s_old = sold;
-                    GdiAlphaBlend(dc, x, y, sz, sz, entry.s_dc, 0, 0, sz, sz, blend);
-                    return;
+                    GdiFlush();
+                    if status == 0 && std::slice::from_raw_parts(scaled, (sz * sz) as usize).iter().any(|p| p >> 24 != 0) {
+                        entry.scaled_sz = sz;
+                        entry.s_dc = sdc;
+                        entry.s_bmp = sbmp;
+                        entry.s_old = sold;
+                        if GdiAlphaBlend(dc, x, y, sz, sz, entry.s_dc, 0, 0, sz, sz, blend) == 0 {
+                            GdiAlphaBlend(dc, x, y, sz, sz, entry.dc, 0, 0, entry.w, entry.h, blend);
+                        }
+                        return;
+                    }
                 }
                 SelectObject(sdc, sold);
                 DeleteObject(sbmp as _);
@@ -4092,16 +4163,15 @@ pub(crate) unsafe fn draw_icon(dc: HDC, x: i32, y: i32, ic: HICON, sz: i32) {
         if !entry.gp_bmp.is_null() {
             let (fg_dc, fg_gp) = FRAME_GP.get();
             if fg_dc == dc && !fg_gp.is_null() {
-                GdipDrawImageRectRectI(fg_gp, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0, 0, entry.w, entry.h, UnitPixel, null(), 0, null_mut());
-                return;
+                if GdipDrawImageRectRectI(fg_gp, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0, 0, entry.w, entry.h, UnitPixel, null(), 0, null_mut()) == 0 { return; }
             }
             let mut g: *mut GpGraphics = null_mut();
             if GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
                 GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
                 GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-                GdipDrawImageRectRectI(g, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0, 0, entry.w, entry.h, UnitPixel, null(), 0, null_mut());
+                let status = GdipDrawImageRectRectI(g, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0, 0, entry.w, entry.h, UnitPixel, null(), 0, null_mut());
                 GdipDeleteGraphics(g);
-                return;
+                if status == 0 { return; }
             }
         }
         GdiAlphaBlend(dc, x, y, sz, sz, entry.dc, 0, 0, entry.w, entry.h, blend);
@@ -4144,16 +4214,15 @@ unsafe fn draw_icon_f(dc: HDC, x: f32, y: f32, ic: HICON, sz: f32) {
         if !entry.gp_bmp.is_null() {
             let (fg_dc, fg_gp) = FRAME_GP.get();
             if fg_dc == dc && !fg_gp.is_null() {
-                GdipDrawImageRectRect(fg_gp, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0.0, 0.0, entry.w as f32, entry.h as f32, UnitPixel, null(), 0, null_mut());
-                return;
+                if GdipDrawImageRectRect(fg_gp, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0.0, 0.0, entry.w as f32, entry.h as f32, UnitPixel, null(), 0, null_mut()) == 0 { return; }
             }
             let mut g: *mut GpGraphics = null_mut();
             if GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
                 GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
                 GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-                GdipDrawImageRectRect(g, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0.0, 0.0, entry.w as f32, entry.h as f32, UnitPixel, null(), 0, null_mut());
+                let status = GdipDrawImageRectRect(g, entry.gp_bmp as *mut GpImage, x, y, sz, sz, 0.0, 0.0, entry.w as f32, entry.h as f32, UnitPixel, null(), 0, null_mut());
                 GdipDeleteGraphics(g);
-                return;
+                if status == 0 { return; }
             }
         }
         fallback = true;
@@ -5726,7 +5795,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
                 None => b.icon,
             };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            let ic = button_icon(ic, b.icon);
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
@@ -5750,9 +5819,9 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
     }
 
-    if LEGACY_TASKBAR {
+    {
         glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-        let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
+        let turn = ease(hv(TF_KEY, overflow::open() || IsWindowVisible(TRAYFLY.get()) != 0));
         chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
     }
     SelectObject(dc, f_txt);
@@ -6170,7 +6239,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
                 None => b.icon,
             };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
+            let ic = button_icon(ic, b.icon);
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, smoothly magnifies on Style::Glass hover
             let isz_f = base_isz * scale * (1.0 - 0.14 * tp) * (0.55 + 0.45 * appear(key));
@@ -6221,10 +6290,10 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
 
     // tray apps
     let rcell = |x: i32, w: i32| cell(x + right_dx, w);
-    if LEGACY_TASKBAR {
+    {
         glow(dc, TAPP, hot == TAPP, rcell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
         SelectObject(dc, f_glyph);
-        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
+        let open_tf = overflow::open() || IsWindowVisible(TRAYFLY.get()) != 0;
         let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
         let cc = rcell(l.apps.0, sc(24));
         chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
@@ -7304,7 +7373,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             let slot = (h - TAPP) as usize;
             if slot == 0 {
                 if left {
-                    fly_toggle();
+                    if LEGACY_TASKBAR { fly_toggle(); } else { overflow::toggle(); }
                 }
             } else if mid {
                 if let Some(k) = bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.key.clone()))) {
@@ -7609,6 +7678,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
+        WM_TIMER if wp == overflow::TIMER => overflow::tick(hwnd),
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
             KillTimer(hwnd, 8);
@@ -7631,7 +7701,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(bar, null(), 0);
             }
             if TICK.get() % 5 == 0 {
+                let repaired = retry_failed_icons();
                 refresh_windows(); // safety net for a window event the hook did not report
+                if repaired { InvalidateRect(hwnd, null(), 0); second::invalidate(); }
             }
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
             drag_hover(hwnd);
@@ -8393,6 +8465,69 @@ mod monitor_tests {
         let got: Vec<(isize, usize)> = out.iter().map(|b| (b.mon, b.wins.len())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0), (0, 0), (0, 1), (2, 1), (2, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod icon_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn destroyed_and_fully_transparent_icons_never_enter_bitmap_cache() {
+        unsafe {
+            let stale = CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION));
+            assert!(!stale.is_null());
+            DestroyIcon(stale);
+            assert!(decode_icon_pargb(null_mut(), stale, 24).is_none());
+            let empty = CreateIcon(null_mut(), 16, 16, 1, 1, [255u8; 32].as_ptr(), [0u8; 32].as_ptr());
+            assert!(!empty.is_null());
+            assert!(decode_icon_pargb(null_mut(), empty, 16).is_none());
+            DestroyIcon(empty);
+            assert!(decode_icon_pargb(null_mut(), button_icon(null_mut(), null_mut()), 32).is_some());
+        }
+    }
+
+    #[test]
+    fn reload_invalidates_borrowed_window_icons_before_the_next_refresh() {
+        unsafe {
+            let icon = CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION));
+            assert!(!icon.is_null());
+            META.with_borrow_mut(|m| { m.insert(usize::MAX, (1, now_ms(), String::new(), icon, true)); });
+            EXE_ICONS.with_borrow_mut(|m| { m.insert("reload-test".into(), icon); });
+            reload_icons();
+            assert!(META.with_borrow(|m| !m.contains_key(&usize::MAX)));
+            assert!(EXE_ICONS.with_borrow(|m| !m.contains_key("reload-test")));
+        }
+    }
+
+    #[test]
+    fn retry_evicts_only_broken_handles_and_their_metadata() {
+        unsafe {
+            let live = LoadIconW(null_mut(), IDI_APPLICATION);
+            let failed = CopyIcon(live);
+            META.with_borrow_mut(|m| {
+                m.insert(1, (1, 0, String::new(), failed, true));
+                m.insert(2, (2, 0, String::new(), live, true));
+            });
+            EXE_ICONS.with_borrow_mut(|m| { m.insert("broken".into(), failed); });
+            FAILED_ICONS.with_borrow_mut(|set| { set.insert(failed as usize); });
+            assert!(retry_failed_icons());
+            assert!(!retry_failed_icons());
+            assert!(EXE_ICONS.with_borrow(|m| !m.contains_key("broken")));
+            META.with_borrow_mut(|m| {
+                assert!(!m.contains_key(&1));
+                assert_eq!(m.remove(&2).unwrap().3, live);
+            });
+            assert_eq!(button_icon(null_mut(), live), live);
+        }
+    }
+
+    #[test]
+    fn standalone_dock_reserves_a_clickable_chevron() {
+        assert_eq!(tray_count(), 1);
+        let l = layout(1400);
+        assert_eq!(l.apps.1 - l.apps.0, sc(24));
+        assert_eq!(l.apps.1, l.wid.0);
     }
 }
 

@@ -79,9 +79,10 @@ pub(super) unsafe fn sync() {
     let key = wide(MARK);
     let pid = std::process::id();
     let visible = opt(Opt::ShowWindowsBar) != 0;
+    let primary = find_other("Shell_TrayWnd");
     let mut edges = Vec::new();
     for h in explorer_trays() {
-        if visible || (h != find_other("Shell_TrayWnd") && !second::enabled()) {
+        if visible || (h == primary && overflow::open()) || (h != primary && !second::enabled()) {
             show(h, &key, pid);
             continue;
         }

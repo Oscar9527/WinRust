@@ -311,10 +311,10 @@ unsafe fn paint(hwnd: HWND) {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
                 None => b.icon,
             };
-            let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
+            let ic = button_icon(ic, b.icon);
             let isz = icon_px().min(bw - sc(6));
             if !ic.is_null() {
-                DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                draw_icon(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz);
             }
             if !away && !b.wins.is_empty() {
                 let pw = if act { sc(18) } else { sc(6) };
