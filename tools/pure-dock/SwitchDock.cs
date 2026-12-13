@@ -18,7 +18,7 @@ static class SwitchDock {
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static readonly SecurityIdentifier User = WindowsIdentity.GetCurrent().User;
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls,string title);
-    [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
+    const int SwitchAtSignIn = 10;
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out int pid);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,int m,IntPtr w,IntPtr l);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
@@ -40,7 +40,7 @@ static class SwitchDock {
             }
         } catch(ArgumentException) {
             // Explorer may have restarted between querying the window and its owner.
-        } catch(InvalidOperationException) {}
+        } catch(InvalidOperationException) {} catch(System.ComponentModel.Win32Exception) {}
         return "";
     }
     static bool HasExplorerTray() {
@@ -53,28 +53,22 @@ static class SwitchDock {
         }
         return false;
     }
-    static void RequireExplorer() {
-        for(int attempt=0;attempt<6;attempt++) {
-            string shell=OwnerName(GetShellWindow());
-            if(shell=="explorer") return;
-            if(shell=="rust-explorer" || shell=="rs-shell")
-                throw new Exception("检测到旧版 WinRust 桌面正在运行。请等文件操作结束，再从本版发布页下载并运行 WinRust-RestoreDesktop.exe。");
-            if(HasExplorerTray()) return;
-            if(attempt<5) Thread.Sleep(500);
-        }
-        throw new Exception("未检测到 Windows 桌面或原生任务栏。请保存工作，注销后重新登录再试。此提示不能确认是否安装过旧版桌面，无需直接卸载。");
-    }
     static void CloseDock(string exe) {
         IntPtr h=FindWindow("topbar",null);
         int pid=Owner(h);
         if(pid==0) return;
         using(var p=Process.GetProcessById(pid)) {
-            if(p.SessionId!=Session || !Same(p.MainModule.FileName,exe)) return;
+            try {
+                if(p.SessionId!=Session || !Same(p.MainModule.FileName,exe)) return;
+            } catch(System.ComponentModel.Win32Exception) {
+                // A portable elevated process may not expose its path. Leave it alone.
+                return;
+            }
             if(!PostMessage(h,0x10,IntPtr.Zero,IntPtr.Zero) || !p.WaitForExit(12000))
                 throw new Exception("请在旧 Dock 空白处右键选择退出，然后重试。");
         }
     }
-    static void RetireLegacy() {
+    static int RetireLegacy() {
         // Restrict changes to tasks created by this installer for the current user.
         dynamic scheduler=Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
         scheduler.Connect();
@@ -89,15 +83,19 @@ static class SwitchDock {
             var sid=id.StartsWith("S-1-") ? new SecurityIdentifier(id) : (SecurityIdentifier)new NTAccount(id).Translate(typeof(SecurityIdentifier));
             if(sid.Equals(User) && task.Enabled) task.Enabled=false;
         }
+        // Never take down the current shell helpers if we cannot verify the
+        // native tray. Disabled tasks take effect on the next sign-in instead.
+        if(!HasExplorerTray()) return SwitchAtSignIn;
         foreach(var p in Process.GetProcessesByName("reshell")) using(p) {
             if(p.SessionId!=Session || !Same(p.MainModule.FileName,Old("reshell"))) continue;
             p.Kill();
             if(!p.WaitForExit(5000)) throw new Exception("旧版 reshell 仍在运行。");
         }
         CloseDock(Old("topbar"));
+        return 0;
     }
-    static void Install() {
-        RequireExplorer();
+    static bool Install() {
+        bool deferred=false;
         Directory.CreateDirectory(Home);
         string temp=Path.Combine(Home,Guid.NewGuid().ToString("N")+".tmp");
         try {
@@ -108,15 +106,27 @@ static class SwitchDock {
                 info.Verb="runas"; info.UseShellExecute=true;
                 using(var worker=Process.Start(info)) {
                     worker.WaitForExit();
-                    if(worker.ExitCode!=0) throw new Exception("旧版未完全退出，请检查管理员授权和任务栏状态。");
+                    if(worker.ExitCode==SwitchAtSignIn) deferred=true;
+                    else if(worker.ExitCode!=0) throw new Exception("旧版未完全退出，请检查管理员授权和任务栏状态。");
                 }
             }
-            CloseDock(Dock);
-            if(FindWindow("topbar",null)!=IntPtr.Zero)
-                throw new Exception("另一个便携版 Dock 正在运行，请在其右键菜单退出后重试。");
-            RequireExplorer();
-            if(File.Exists(Dock)) File.Replace(temp,Dock,null);
-            else File.Move(temp,Dock);
+            // A portable Dock can also own the single-instance mutex. Leave
+            // it alone and let the installed copy start on the next sign-in.
+            if(!deferred && HasExplorerTray()) CloseDock(Dock);
+            bool startNow=FindWindow("topbar",null)==IntPtr.Zero;
+            if(File.Exists(Dock)) {
+                // An already running copy may have the destination locked.
+                if(!System.Linq.Enumerable.SequenceEqual(File.ReadAllBytes(temp),File.ReadAllBytes(Dock)))
+                    File.Replace(temp,Dock,null);
+            } else File.Move(temp,Dock);
+            using(var run=Registry.CurrentUser.CreateSubKey(Run)) {
+                foreach(string name in new[]{"topbar","reshell"}) {
+                    string path=run.GetValue(name) as string;
+                    if(path!=null && Same(path,Old(name))) run.DeleteValue(name,false);
+                }
+                run.SetValue("WinRustPureDock","\""+Dock+"\"");
+            }
+            if(!startNow) return false;
             var start=new ProcessStartInfo(Dock){UseShellExecute=false,WorkingDirectory=Home};
             using(var p=Process.Start(start)) {
                 bool ready=false;
@@ -127,13 +137,7 @@ static class SwitchDock {
                 }
                 if(!ready) throw new Exception("未检测到新 Dock 窗口，请重新运行切换工具。");
             }
-            using(var run=Registry.CurrentUser.CreateSubKey(Run)) {
-                foreach(string name in new[]{"topbar","reshell"}) {
-                    string path=run.GetValue(name) as string;
-                    if(path!=null && Same(path,Old(name))) run.DeleteValue(name,false);
-                }
-                run.SetValue("WinRustPureDock","\""+Dock+"\"");
-            }
+            return true;
         } finally { if(File.Exists(temp)) File.Delete(temp); }
     }
     [STAThread] static int Main(string[] args) {
@@ -141,13 +145,13 @@ static class SwitchDock {
         try {
             if(args.Length==2 && args[0]=="--retire") {
                 if(User.Value!=args[1]) throw new Exception("请使用当前登录账户授权，未修改其他账户。");
-                RequireExplorer();
-                RetireLegacy();
-                return 0;
+                return RetireLegacy();
             }
-            if(!unattended && MessageBox.Show("安装并启动纯 Dock，保留 Windows 原生任务栏和桌面。将停用当前用户旧版 topbar 和 reshell 的启动项，退出这两个旧程序，并为新版开启登录启动。旧文件和设置保留。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
-            Install();
-            if(!unattended) MessageBox.Show("纯 Dock 已启动。请测试点击桌面时应用是否还会被遮挡。",Title);
+            if(!unattended && MessageBox.Show("安装纯 Dock，保留 Windows 桌面和任务栏。将停用旧版 topbar 和 reshell 的启动项，开启新版登录启动。检测到原生任务栏时会退出标准安装的旧版，否则保留旧进程至注销。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
+            bool started=Install();
+            if(!unattended) MessageBox.Show(started
+                ? "纯 Dock 已安装并启动。请测试点击桌面时应用是否还会被遮挡。"
+                : "纯 Dock 已安装。当前 Dock 仍在运行，请保存工作后注销 Windows 再登录，新版将自动启动。无需运行桌面恢复工具。",Title);
             return 0;
         } catch(Exception e) {
             if(unattended) File.WriteAllText(Path.Combine(Path.GetTempPath(),"WinRust-Dock-setup-error.txt"),e.ToString());
