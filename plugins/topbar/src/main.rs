@@ -18,6 +18,7 @@ extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 const LEGACY_TASKBAR: bool = false;
+mod app_click;
 mod clip;
 mod dock_blur;
 mod native_glass;
@@ -3405,15 +3406,32 @@ unsafe fn activation_target(owner: HWND) -> HWND {
     if IsWindowEnabled(owner) != 0 {
         return owner;
     }
-    let last = GetLastActivePopup(owner);
-    for popup in [last, GetWindow(owner, GW_ENABLEDPOPUP)] {
-        if !popup.is_null() && popup != owner && IsWindowVisible(popup) != 0
-            && IsWindowEnabled(popup) != 0 && GetWindowLongW(popup, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0
-        {
-            return popup;
-        }
+    unsafe fn usable(w: HWND) -> bool {
+        !w.is_null() && IsWindowVisible(w) != 0 && IsWindowEnabled(w) != 0
+            && GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0
     }
-    owner
+    for popup in [GetLastActivePopup(owner), GetWindow(owner, GW_ENABLEDPOPUP)] {
+        if popup != owner && usable(popup) { return popup; }
+    }
+    // A nested modal can disable the first dialog before either receives focus.
+    // Only search if the normal popup queries failed on a disabled owner.
+    unsafe extern "system" fn owned(candidate: HWND, data: LPARAM) -> i32 {
+        let (root, found) = &mut *(data as *mut (HWND, HWND));
+        let mut parent = GetWindow(candidate, GW_OWNER);
+        if parent.is_null() || !usable(candidate) { return 1; }
+        for _ in 0..32 {
+            if parent == *root {
+                *found = candidate;
+                return 0;
+            }
+            parent = GetWindow(parent, GW_OWNER);
+            if parent.is_null() { break; }
+        }
+        1
+    }
+    let mut search = (owner, owner);
+    EnumWindows(Some(owned), (&mut search as *mut (HWND, HWND)) as LPARAM);
+    search.1
 }
 
 /// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
@@ -7389,6 +7407,7 @@ unsafe fn resolve_app_click(index: i32) -> Option<i32> {
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
+    app_click::cancel();
     match h {
         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
         SEARCH if left && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => {
@@ -7494,11 +7513,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     thumbs::hide_preview();
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
-                    if wins.contains(&fg) && IsIconic(fg) == 0 {
+                    if wins.contains(&fg) && IsIconic(fg) == 0 && IsWindowEnabled(fg) != 0 {
                         note_minimize(fg);
                         ShowWindow(fg, SW_MINIMIZE);
                     } else {
-                        bring(w);
+                        app_click::raise(w);
                     }
                 }
                 _ => {}
@@ -7767,6 +7786,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
+        WM_TIMER if wp == app_click::TIMER => app_click::check(hwnd),
         WM_TIMER if wp == overflow::REDRAW => { KillTimer(hwnd, wp); refresh_flyout(); }
         WM_TIMER if wp == overflow::TIMER => overflow::tick(hwnd),
         WM_TIMER if wp == 8 => {
@@ -7971,6 +7991,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_DESTROY => {
+            app_click::cancel();
             overflow::finish(hwnd);
             native_taskbar::restore(std::process::id());
             native_glass::reset();
@@ -9358,11 +9379,19 @@ mod sdf_glass_magnify_tests {
             ]);
             click(1, true, false);
             let activated = GetForegroundWindow() == dialog;
+            let nested = make(dialog);
+            EnableWindow(dialog, 0);
+            force_fg(cover);
+            click(1, true, false);
+            let nested_activated = GetForegroundWindow() == nested;
+            EnableWindow(dialog, 1);
+            DestroyWindow(nested);
             EnableWindow(main, 1);
             DestroyWindow(dialog);
             DestroyWindow(cover);
             DestroyWindow(main);
             BTNS.set(Vec::new());
+            assert!(nested_activated, "Dock did not find the nested dialog");
             assert!(activated, "Dock left the disabled owner's dialog behind the covering window");
         }
     }
