@@ -42,6 +42,7 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
     if code == 0 {
         let key = (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as u16;
         let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if down { click_guard::new_action(); }
         let modified = down
             && matches!(key, VK_LWIN | VK_RWIN)
             && [VK_CONTROL, VK_SHIFT, VK_MENU]

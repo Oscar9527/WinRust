@@ -298,7 +298,7 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 }
             } else {
                 hide_preview();
-                bring(w);
+                app_click::raise(w);
             }
         }
         WM_TIMER if wp == 1 => {

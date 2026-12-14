@@ -19,6 +19,8 @@ use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 const LEGACY_TASKBAR: bool = false;
 mod app_click;
+mod click_guard;
+mod click_status;
 mod clip;
 mod dock_blur;
 mod native_glass;
@@ -1151,6 +1153,7 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 unsafe fn hide_tip(bar: HWND) {
     KillTimer(bar, 2);
+    KillTimer(bar, 6);
     ShowWindow(TIPWND.get(), SW_HIDE);
 }
 
@@ -6888,7 +6891,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
-                bring(w);
+                app_click::raise(w);
             }
             Some(A::Open) => open(&wide(&launch)),
             Some(A::Pin) => {
@@ -7527,19 +7530,21 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         0 => start_menu(),
         1.. => {
             let h = if left {
-                let Some(index) = resolve_app_click(h) else { return };
+                let Some(index) = resolve_app_click(h) else { click_status::event("stale-button"); return };
                 index
             } else { h };
             let (wins, lnk) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| x.lnk.clone()))))).unwrap_or_default());
             match (wins.first(), left) {
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                 (None, true) => lnk.iter().for_each(|l| {
+                    click_status::event("launch");
                     PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
                     open(l)
                 }),
                 (Some(&w), false) => close_window(w), // right / middle click
                 // several windows of one app: pick which one (the same list the right-click menu opens with)
                 (Some(_), true) if wins.len() > 1 => {
+                    click_status::event("window-picker");
                     let bar = BAR.load(Relaxed) as HWND;
                     if opt(Opt::ClickPreview) == 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
                         app_menu(bar, h); // (#358)
@@ -7549,7 +7554,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     thumbs::hide_preview();
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
-                    if wins.contains(&fg) && IsIconic(fg) == 0 && IsWindowEnabled(fg) != 0 {
+                    if wins.contains(&fg) && IsIconic(fg) == 0 && IsWindowEnabled(fg) != 0 && !app_click::covered(fg) {
+                        click_status::event("minimize");
                         note_minimize(fg);
                         ShowWindow(fg, SW_MINIMIZE);
                     } else {
@@ -7747,7 +7753,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
-        WM_TIMER if wp == 6 => hide_tip(hwnd), // the volume readout after a wheel turn
+        WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
@@ -7941,6 +7947,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let h = hit(hwnd, x, y);
             if msg == WM_LBUTTONDOWN {
                 if let Some(button) = button_key(h) {
+                    app_click::cancel();
+                    click_status::event("press");
                     BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false }));
                     SetCapture(hwnd);
                     hide_tip(hwnd);
@@ -7978,6 +7986,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(drag) = drag {
                 ReleaseCapture();
                 if drag.moved {
+                    click_status::event("reorder");
                     if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(drag.button, to); }
                     save_button_order();
                 } else {
@@ -7985,17 +7994,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let target = hit(hwnd, x, y);
                     let across = if vert() { x - drag.start_x } else { y - drag.start_y };
                     if across.abs() < bar_h() && button_key(target).as_ref() == Some(&drag.button) {
+                        click_status::event("release");
                         click(target, true, false);
                     } else if (x - drag.start_x).abs() < sc(6) && (y - drag.start_y).abs() < sc(6) {
                         if let Some(original) = pressed_index(&drag.button) {
+                            click_status::event("release-rebound");
                             click(original, true, false);
-                        }
-                    }
+                        } else { click_status::event("button-gone"); }
+                    } else { click_status::event("release-outside"); }
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
         }
-        WM_CAPTURECHANGED => { if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
+        WM_CAPTURECHANGED => {
+            if let Some(d) = BUTTON_DRAG.take() {
+                click_status::event("capture-lost");
+                if d.moved { save_button_order(); }
+            }
+        }
         CALLBACK if LEGACY_TASKBAR => {
             if wp == ABN_FULLSCREENAPP as usize {
                 fs_update(hwnd);
@@ -8239,7 +8255,9 @@ fn main() {
                 // GetMessageW on this thread, so swapping here never delivers a key twice.
                 SetTimer(null_mut(), 0, 30_000, None);
                 let mut m: MSG = zeroed();
+                click_guard::ready();
                 while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                    if click_guard::dispatch(&m) { continue; }
                     if m.message == WM_TIMER {
                         let new = SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0);
                         if !new.is_null() {
