@@ -47,11 +47,15 @@ fn own_icon(guid: &[u8; 16]) -> bool {
 /// (32-bit handles): hWnd@12 uID@16 uFlags@20 callback@24 hIcon@28 dwState@288 mask@292 version@808 guid@944.
 pub(crate) unsafe fn tray_msg(d: &[u8]) {
     let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    if d.len() < 960 || u(0) != 0x34753423 { return; }
     let (op, flags, uid) = (u(4), u(20), u(16));
     let h = u(12) as i32 as isize as HWND;
     let guid: [u8; 16] = if flags & 0x20 != 0 { d[944..960].try_into().unwrap() } else { [0; 16] };
     TAPPS.with_borrow_mut(|t| {
-        let pos = t.iter().position(|x| x.hwnd == h && x.uid == uid && x.guid == guid);
+        let pos = t.iter().position(|x| {
+            if guid != [0; 16] { x.guid == guid }
+            else { x.hwnd == h && x.uid == uid && x.guid == guid }
+        });
         match (op, pos) {
             (2, Some(i)) => {
                 let ic = t.remove(i).icon;
@@ -60,13 +64,14 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
             }
             (4, Some(i)) => t[i].ver = u(808),
             (0 | 1, _) => {
+                if IsWindow(h) == 0 || (flags & 1 != 0 && u(24) < WM_USER) { return; }
                 let i = match pos {
                     Some(i) => i,
-                    None if op == 1 => return, // modify of an icon we never saw
+                    None if op == 1 && (flags & 3 != 3) => return, // modify of an icon we never saw
                     None => {
                         let exe = exe_of(h);
                         let n = exe.rsplit('\\').next().unwrap_or("");
-                        if (n == "explorer.exe" && own_icon(&guid)) || n == "topbar.exe" || (n == "onedrive.exe" && hide_onedrive()) {
+                        if (n == "explorer.exe" && own_icon(&guid)) || n == "topbar.exe" || (LEGACY_TASKBAR && n == "onedrive.exe" && hide_onedrive()) {
                             return; // the system's own icons are drawn by the bar itself
                         }
                         t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), cb: 0, ver: 0, hidden: false, tip: String::new(), key: n.to_string() });
@@ -74,6 +79,12 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                     }
                 };
                 let x = &mut t[i];
+                if op == 0 {
+                    x.hwnd = h;
+                    x.uid = uid;
+                    x.ver = 0;
+                    x.hidden = false;
+                }
                 if flags & 1 != 0 {
                     x.cb = u(24);
                 }
@@ -149,7 +160,20 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         return 0;
     }
     if msg == WM_COPYDATA {
+        if lp == 0 { return 0; }
         let c = &*(lp as *const Cds);
+        if c.p.is_null() || c.cb > 65536 { return 0; }
+        if !LEGACY_TASKBAR {
+            if c.dw == 1 && c.cb >= 960 {
+                tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
+                overflow::changed();
+            }
+            let mut result = 0;
+            let explorer = find_other("Shell_TrayWnd");
+            if explorer.is_null() || explorer == hwnd { return 0; }
+            SendMessageTimeoutW(explorer, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &mut result);
+            return result as LRESULT;
+        }
         if c.dw == 1 && c.cb >= 964 {
             tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
             second::invalidate(); // the icons kept on the other monitors' bars
@@ -215,17 +239,17 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
 /// Indices into TAPPS of the icons kept on the bar; the rest live in the chevron flyout.
 pub(crate) fn bar_idx() -> Vec<usize> {
     let shown = SHOWN.with_borrow(|s| s.clone());
-    TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && shown.as_ref().is_some_and(|s| s.contains(&x.key))).map(|(i, _)| i).collect())
+    TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && !x.icon.is_null() && shown.as_ref().is_some_and(|s| s.contains(&x.key))).map(|(i, _)| i).collect())
 }
 /// Bar slots of the tray: the chevron plus the icons kept on the bar.
 pub(crate) fn tray_count() -> usize {
-    if LEGACY_TASKBAR { bar_idx().len() + 1 } else { 1 }
+    bar_idx().len() + 1
 }
 
 /// Indices into TAPPS of the icons only the flyout shows (everything not kept on the bar).
 pub(crate) fn over_idx() -> Vec<usize> {
     let bar = bar_idx();
-    TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !bar.contains(i)).collect())
+    TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !t[*i].icon.is_null() && !bar.contains(i)).collect())
 }
 
 pub(crate) fn toggle_shown(key: &str) {
@@ -241,6 +265,47 @@ pub(crate) fn toggle_shown(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_incomplete_or_unrelated_tray_packets() {
+        unsafe {
+            tray_msg(&[]);
+            tray_msg(&[0; 959]);
+            tray_msg(&[0; 960]);
+        }
+        assert!(TAPPS.with_borrow(|t| t.is_empty()));
+    }
+
+    #[test]
+    fn flyout_tracks_icon_registration_updates_and_removal() {
+        unsafe {
+            let mut packet = [0u32; 240];
+            packet[0] = 0x34753423;
+            packet[3] = GetDesktopWindow() as usize as u32;
+            packet[4] = 17;
+            packet[5] = 3;
+            packet[6] = WM_APP + 55;
+            packet[7] = LoadIconW(null_mut(), IDI_INFORMATION) as usize as u32;
+            let send = |p: &[u32; 240]| tray_msg(std::slice::from_raw_parts(p.as_ptr().cast(), 960));
+            send(&packet);
+            send(&packet);
+            assert_eq!(over_idx(), [0]);
+            assert_eq!(tray_count(), 1);
+            packet[1] = 4;
+            packet[202] = 4;
+            send(&packet);
+            assert_eq!(TAPPS.with_borrow(|t| t[0].ver), 4);
+            packet[1] = 1;
+            packet[5] = 8;
+            packet[72] = 1;
+            packet[73] = 1;
+            send(&packet);
+            assert!(over_idx().is_empty());
+            packet[1] = 2;
+            send(&packet);
+            assert!(TAPPS.with_borrow(|t| t.is_empty()));
+        }
+    }
 
     #[test]
     fn reads_an_icon_rect_query() {

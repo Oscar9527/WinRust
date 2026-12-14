@@ -622,8 +622,30 @@ const FCELL: i32 = 38;
 /// (columns, window width, window height) for the current number of icons.
 fn fly_size() -> (usize, i32, i32) {
     let n = over_idx().len().max(1);
-    let cols = n.min(6);
+    let cols = n.clamp(4,6);
     (cols, sc(FCELL) * cols as i32 + sc(16), sc(FCELL) * n.div_ceil(cols) as i32 + sc(16) + sc(26))
+}
+
+unsafe fn fly_bounds() -> (i32,i32,i32,i32) {
+    let (_, fw, fh) = fly_size();
+    let (bx, bw) = bar_x_w();
+    let (l,t,r,b) = usable_screen();
+    let cx = if vert() { t + layout(axis_len()).apps.0 } else { bx + layout(bw).apps.0 } + sc(12);
+    let (x,y) = if vert() { (side_x(fw),cx-fh/2) } else { (cx-fw/2,pop_y(fh)) };
+    (x.min(r-fw-sc(8)).max(l+sc(8)),y.min(b-fh-sc(8)).max(t+sc(8)),fw,fh)
+}
+
+unsafe fn refresh_flyout() {
+    let w = TRAYFLY.get();
+    if w.is_null() || IsWindowVisible(w)==0 {return;}
+    let (x,y,fw,fh)=fly_bounds();
+    let mut r=RECT::default();
+    if GetWindowRect(w,&mut r)!=0 && (r.right-r.left!=fw || r.bottom-r.top!=fh) {
+        TF_ANIM.set((TF_ANIM.get().0,x,y));
+        SetWindowRgn(w, CreateRoundRectRgn(0,0,fw+1,fh+1,rr(12),rr(12)),1);
+        SetWindowPos(w,null_mut(),x,y,fw,fh,SWP_NOACTIVATE|SWP_NOZORDER);
+    }
+    InvalidateRect(w,null(),0);
 }
 
 unsafe fn fly_toggle() {
@@ -633,13 +655,10 @@ unsafe fn fly_toggle() {
         InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
         return;
     }
-    let (_, fw, fh) = fly_size();
+    overflow::refresh();
+    let (x,y,fw,fh) = fly_bounds();
     FHOT.set(-1);
-    let scr = GetSystemMetrics(SM_CXSCREEN);
-    let (bx, bw) = bar_x_w();
-    let cx = bx + layout(if vert() { axis_len() } else { bw }).apps.0 + sc(12); // above the chevron
     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
-    let (x, y) = if vert() { (side_x(fw), (cx - fh / 2).min(GetSystemMetrics(SM_CYSCREEN) - fh - sc(8)).max(sc(8))) } else { ((cx - fw / 2).min(scr - fw - sc(8)).max(sc(8)), pop_y(fh)) };
     TF_ANIM.set((now_ms(), x, y));
     SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); // tf_step fades it in
     SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
@@ -716,7 +735,13 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             });
             if tip.is_empty() {
-                tip = if over.is_empty() { t!("Больше значков нет", "No more icons", ja: "これ以上アイコンはありません", pt: "Não há mais ícones", zh: "没有更多图标").into() } else { t!("Средняя кнопка: перенести на панель", "Middle click: move to the bar", ja: "中クリック: バーに移動", pt: "Clique do meio: mover para a barra", zh: "中键单击：移到任务栏").into() };
+                tip = if over.is_empty() && !HOST.get().is_null() {
+                    t!("Загрузка…","Loading…",ja:"読み込み中…",pt:"Carregando…",zh:"正在加载…").into()
+                } else if over.is_empty() {
+                    t!("Нет значков","No tray icons",ja:"アイコンなし",pt:"Sem ícones",zh:"暂无托盘图标").into()
+                } else {
+                    t!("Область уведомлений","Notification icons",ja:"通知アイコン",pt:"Área de notificação",zh:"托盘图标").into()
+                };
             }
             let mut tr = RECT { left: sc(10), top: r.bottom - sc(26), right: r.right - sc(10), bottom: r.bottom - sc(4) };
             DrawTextW(dc, wide(&tip).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER);
@@ -749,7 +774,10 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if let (true, Some((t, key))) = (i >= 0, ti) {
                 if msg == WM_MBUTTONDOWN {
                     toggle_shown(&key);
-                    InvalidateRect(hwnd, null(), 0);
+                    refresh_flyout();
+                    let bar = BAR.load(Relaxed) as HWND;
+                    sync_dock_size(bar);
+                    InvalidateRect(bar,null(),0);
                 } else {
                     ShowWindow(hwnd, SW_HIDE);
                     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
@@ -758,6 +786,7 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_KEYDOWN if wp == VK_ESCAPE as usize => { ShowWindow(hwnd,SW_HIDE); InvalidateRect(BAR.load(Relaxed) as HWND,null(),0); 0 }
         WM_ACTIVATE if wp & 0xffff == 0 => {
             ShowWindow(hwnd, SW_HIDE);
             InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
@@ -2130,7 +2159,8 @@ fn refresh_status() {
     }
     unsafe {
         // icons of apps that died without NIM_DELETE
-        TAPPS.with_borrow_mut(|t| {
+        let removed = TAPPS.with_borrow_mut(|t| {
+            let before = t.len();
             t.retain(|x| {
                 let alive = IsWindow(x.hwnd) != 0;
                 if !alive {
@@ -2138,8 +2168,10 @@ fn refresh_status() {
                     DestroyIcon(x.icon);
                 }
                 alive
-            })
+            });
+            t.len() != before
         });
+        if removed { refresh_flyout(); }
         if !LEGACY_TASKBAR { return; }
         // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first
         SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -3061,7 +3093,7 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
 
 /// The hidden icons are open, or a menu (a tray app's) is: auto-hide waits (#345).
 unsafe fn tray_in_use() -> bool {
-    overflow::open() || IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
+    IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5821,7 +5853,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 
     {
         glow(dc, TAPP, hot == TAPP, cell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
-        let turn = ease(hv(TF_KEY, overflow::open() || IsWindowVisible(TRAYFLY.get()) != 0));
+        let turn = ease(hv(TF_KEY, IsWindowVisible(TRAYFLY.get()) != 0));
         chevron(dc, cx, l.apps.0 + sc(12), icon_sc(5), if left { 90.0 } else { 270.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
     }
     SelectObject(dc, f_txt);
@@ -6293,7 +6325,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     {
         glow(dc, TAPP, hot == TAPP, rcell(l.apps.0, sc(24)), pal().bg, pal().hover, sc(8));
         SelectObject(dc, f_glyph);
-        let open_tf = overflow::open() || IsWindowVisible(TRAYFLY.get()) != 0;
+        let open_tf = IsWindowVisible(TRAYFLY.get()) != 0;
         let turn = ease(hv(TF_KEY, open_tf)); // the chevron turns over as the flyout opens, and back
         let cc = rcell(l.apps.0, sc(24));
         chevron(dc, (cc.left + cc.right) / 2, mid, icon_sc(5), if at_top() { 180.0 } else { 0.0 } + 180.0 * turn, mix(bar_ink(), pal().accent, turn));
@@ -7373,7 +7405,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             let slot = (h - TAPP) as usize;
             if slot == 0 {
                 if left {
-                    if LEGACY_TASKBAR { fly_toggle(); } else { overflow::toggle(); }
+                    fly_toggle();
                 } else if !mid {
                     open(&wide("ms-settings:taskbar"));
                 }
@@ -7558,7 +7590,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return 0;
     }
     if msg != 0 && msg == TB_MSG.get() {
-        if !LEGACY_TASKBAR { place(hwnd); return 0; }
+        if !LEGACY_TASKBAR { if HOST.get().is_null() { place(hwnd); } return 0; }
         // also our own announce(): act only when explorer's taskbar is a new window (explorer restarted / came back)
         let t = tray()[0];
         if !t.is_null() && t != EXP_TRAY.get() {
@@ -7680,7 +7712,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
-        WM_TIMER if wp == overflow::TIMER => overflow::tick(hwnd),
+        WM_TIMER if wp == overflow::REDRAW => { KillTimer(hwnd, wp); refresh_flyout(); }
+        WM_TIMER if wp == overflow::TIMER => overflow::finish(hwnd),
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
             KillTimer(hwnd, 8);
@@ -7874,6 +7907,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_DESTROY => {
+            overflow::finish(hwnd);
             native_taskbar::restore(std::process::id());
             native_glass::reset();
             if let Some(hub) = LIVE_CAP.get() {

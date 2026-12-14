@@ -1,4 +1,4 @@
-//! Manage Explorer's taskbar visibility and temporary icon strip. Never modify the
+//! Manage Explorer taskbar visibility. Never modify the
 //! user's autohide setting, register an appbar or move application windows.
 use super::*;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -67,14 +67,9 @@ unsafe fn show(h: HWND, mark: &[u16], pid: u32) {
     }
 }
 
-pub(super) unsafe fn hidden_by_us(h: HWND) -> bool {
-    GetPropW(h, wide(MARK).as_ptr()) as usize == std::process::id() as usize
-}
-
 pub(super) unsafe fn restore(pid: u32) {
     let key = wide(MARK);
     for h in explorer_trays() {
-        overflow::unclip(h, pid);
         show(h, &key, pid);
     }
     EDGES.with_borrow_mut(Vec::clear);
@@ -87,14 +82,7 @@ pub(super) unsafe fn sync() {
     let primary = find_other("Shell_TrayWnd");
     let mut edges = Vec::new();
     for h in explorer_trays() {
-        if h == primary && overflow::open() && !visible {
-            if hidden_by_us(h) && IsWindowVisible(h) == 0 {
-                ShowWindowAsync(h, SW_SHOWNA);
-            }
-            continue;
-        }
         if visible || (h != primary && !second::enabled()) {
-            overflow::unclip(h, pid);
             show(h, &key, pid);
             continue;
         }
@@ -112,9 +100,6 @@ pub(super) unsafe fn sync() {
         }
         if shown {
             ShowWindowAsync(h, SW_HIDE);
-        }
-        if h == primary {
-            overflow::unclip(h, pid);
         }
     }
     EDGES.set(edges);

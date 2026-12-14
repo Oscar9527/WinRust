@@ -5,6 +5,7 @@
 - `plugins/topbar` 是唯一的应用程序。主窗口负责绘制图标和文字，处理点击、窗口切换和悬停动画。`common` 提供样式、语言与 Windows 工具函数。
 - `native_glass.rs` 将圆角区域划成互不重叠的矩形。中间使用一个合成面，两端按圆弧角度分段，由 DWM 更新背景。位置与窗口层级不变时复用现有表面。透明效果不可用时回退到软件路径。
 - `native_taskbar.rs` 只标记并隐藏 Explorer 的任务栏窗口。独立等待进程在 Dock 结束后检查标记并恢复窗口。无需注册系统服务，不写入 Windows 的自动隐藏偏好。副屏只在有 Dock 时隐藏原生栏。
+- 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。接收窗口在 1.2 秒后销毁，有图标时 15 秒内复用缓存，空列表时 3 秒后可重试。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
 - `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。仅清理标准旧安装时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。
 
 ## 验证
