@@ -3473,39 +3473,33 @@ unsafe fn activation_target(owner: HWND) -> HWND {
     search.1
 }
 
-/// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
-/// other minimized one goes through SwitchToThisWindow, the call Windows' own Alt+Tab makes: it activates and restores in one
-/// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
-/// get it again; it then gave up on fullscreen (stayed black).
+/// Do not synchronously wait for the application to process a restore request.
+unsafe fn restore_for_activation(w: HWND) {
+    let remembered = WAS_MAX.with_borrow_mut(|v| v.iter().position(|&x| x == w).map(|i| { v.swap_remove(i); }));
+    if IsIconic(w) == 0 { return; }
+    let mut wp: WINDOWPLACEMENT = zeroed();
+    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+    let placed = GetWindowPlacement(w, &mut wp) != 0;
+    let was_max = remembered.is_some() || (placed && wp.flags & WPF_RESTORETOMAXIMIZED != 0);
+    let command = if was_max { SW_SHOWMAXIMIZED } else { SW_RESTORE };
+    show_app_window(w, command);
+}
+
+unsafe fn show_app_window(w: HWND, command: SHOW_WINDOW_CMD) {
+    if GetWindowThreadProcessId(w, null_mut()) == windows_sys::Win32::System::Threading::GetCurrentThreadId() {
+        ShowWindow(w, command);
+    } else {
+        ShowWindowAsync(w, command);
+    }
+}
+
+/// Keyboard switchers may not have received input. Direct clicks instead use
+/// app_click's asynchronous request and verification.
 pub(crate) unsafe fn bring(w: HWND) {
     if w.is_null() || IsWindow(w) == 0 {
         return;
     }
-    // WPF_RESTORETOMAXIMIZED: the window was maximized before it was minimized, so it must come back maximized.
-    const RESTORE_TO_MAX: u32 = 0x0002;
-    let mut wp: WINDOWPLACEMENT = zeroed();
-    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-    let placed = GetWindowPlacement(w, &mut wp) != 0;
-    let was_iconic = IsIconic(w) != 0;
-    let remembered = WAS_MAX.with_borrow_mut(|v| v.iter().position(|&x| x == w).map(|i| { v.swap_remove(i); }));
-    let was_max = was_iconic && (remembered.is_some() || (placed && wp.flags & RESTORE_TO_MAX != 0));
-    if was_max && placed {
-        // show it maximized straight away: SwitchToThisWindow first restores it, and maximizing after visibly flickers
-        let mut mi: MONITORINFO = zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        if LEGACY_TASKBAR && GetMonitorInfoW(MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
-            clamp_rect(&mut wp.rcNormalPosition, workspace(mi.rcWork, mi.rcMonitor));
-        }
-        wp.showCmd = 3; // SW_SHOWMAXIMIZED
-        if SetWindowPlacement(w, &wp) == 0 {
-            SwitchToThisWindow(w, 1);
-        }
-    } else if was_iconic {
-        SwitchToThisWindow(w, 1);
-        if IsIconic(w) != 0 {
-            ShowWindow(w, SW_RESTORE);
-        }
-    }
+    restore_for_activation(w);
     // Restore the owner first; its dialog may be hidden while minimized.
     let target = activation_target(w);
     if GetForegroundWindow() != target {
@@ -5842,6 +5836,7 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            app_click::foreground_changed(w);
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
@@ -7557,7 +7552,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     if wins.contains(&fg) && IsIconic(fg) == 0 && IsWindowEnabled(fg) != 0 && !app_click::covered(fg) {
                         click_status::event("minimize");
                         note_minimize(fg);
-                        ShowWindow(fg, SW_MINIMIZE);
+                        show_app_window(fg, SW_MINIMIZE);
                     } else {
                         app_click::raise(w);
                     }

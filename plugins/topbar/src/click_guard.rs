@@ -48,7 +48,12 @@ pub(super) unsafe fn dispatch(m: &MSG) -> bool {
             ));
         }
         if !HOOK.get().is_null() {
-            TIMEOUT.set(SetTimer(null_mut(), 0, 550, None));
+            TIMEOUT.set(SetTimer(
+                null_mut(),
+                0,
+                app_click::QUEUE_LIMIT as u32 + 50,
+                None,
+            ));
             if TIMEOUT.get() != 0 {
                 // Any input in the gap before the hook was live must fail closed.
                 if input_time() != Some(m.wParam as u32) {
