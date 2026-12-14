@@ -8,6 +8,8 @@
 - 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。接收窗口在 1.2 秒后销毁，有图标时 15 秒内复用缓存，空列表时 3 秒后可重试。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
 - `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。仅清理标准旧安装时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。
 
+单按 Win 的检测由 win_reveal.rs 处理。独立线程使用低级键盘钩子，只保留 Win 键和组合键状态，不保存输入内容，每个事件都继续传给系统。主线程识别开始菜单和搜索进程，临时覆盖全屏隐藏和自动隐藏。纯 Dock 不执行旧外壳的快捷键处理、最小化游戏或替换系统开始菜单。
+
 ## 验证
 
 在 Windows x64 的 MSVC 环境中运行以下命令。第二条需要本地未锁屏会话、DWM 和系统透明效果，测试会短暂显示窗口。

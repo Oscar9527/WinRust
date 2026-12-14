@@ -23,6 +23,7 @@ mod dock_blur;
 mod native_glass;
 mod native_taskbar;
 mod overflow;
+mod win_reveal;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
@@ -655,6 +656,7 @@ unsafe fn fly_toggle() {
         InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
         return;
     }
+    KillTimer(w, 2);
     overflow::refresh();
     let (x,y,fw,fh) = fly_bounds();
     FHOT.set(-1);
@@ -779,15 +781,23 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     sync_dock_size(bar);
                     InvalidateRect(bar,null(),0);
                 } else {
-                    ShowWindow(hwnd, SW_HIDE);
-                    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
-                    tray_click(t, msg == WM_LBUTTONDOWN);
+                    // Keep the cell under the pointer for apps that only open on double-click.
+                    // Activation by the first click still dismisses the panel immediately.
+                    let left = msg == WM_LBUTTONDOWN;
+                    let double = tray_click(t, left);
+                    if !left || double || SetTimer(hwnd, 2, GetDoubleClickTime() + 30, None) == 0 {
+                        ShowWindow(hwnd, SW_HIDE);
+                        InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
+                    }
                 }
             }
             0
         }
-        WM_KEYDOWN if wp == VK_ESCAPE as usize => { ShowWindow(hwnd,SW_HIDE); InvalidateRect(BAR.load(Relaxed) as HWND,null(),0); 0 }
-        WM_ACTIVATE if wp & 0xffff == 0 => {
+        WM_TIMER | WM_KEYDOWN | WM_ACTIVATE
+            if (msg == WM_TIMER && wp == 2)
+                || (msg == WM_KEYDOWN && wp == VK_ESCAPE as usize)
+                || (msg == WM_ACTIVATE && wp & 0xffff == 0) => {
+            KillTimer(hwnd, 2);
             ShowWindow(hwnd, SW_HIDE);
             InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
             0
@@ -1469,7 +1479,7 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
     let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
-    if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && GetWindowTextLengthW(h) > 0 && (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) && !skipped {
+    if IsWindowVisible(h) != 0 && (GetWindow(h, GW_OWNER).is_null() || ex & WS_EX_APPWINDOW != 0) && ex & WS_EX_NOACTIVATE == 0 && cloaked == 0 && !ours && GetWindowTextLengthW(h) > 0 && (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) && !skipped {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
@@ -2368,6 +2378,16 @@ fn button_key(index: i32) -> Option<DragButton> {
     BTNS.with_borrow(|b| b.get(index as usize).and_then(key_for_button))
 }
 
+fn pressed_index(key: &DragButton) -> Option<i32> {
+    BTNS.with_borrow(|buttons| buttons.iter().take(PRIMARY_N.get()).enumerate().skip(1).find_map(|(i, b)| {
+        let same = match key {
+            DragButton::Window(w) => b.wins.contains(&(*w as HWND)),
+            DragButton::Pin(_) => key_for_button(b).as_ref() == Some(key),
+        };
+        same.then_some(i as i32)
+    }))
+}
+
 fn key_for_button(button: &Btn) -> Option<DragButton> {
     match button.pin {
         Some(i) => PINS.with_borrow(|pins| pins.get(i).map(|p| DragButton::Pin(p.lnk.clone()))),
@@ -3175,8 +3195,15 @@ fn should_desk_hide(mode: i18n::style::AutoHide, covered: bool, fs: bool, elapse
 }
 
 unsafe fn fs_update(hwnd: HWND) {
-    second::update(hwnd);
-    let fs = fs_settled(fullscreen_now(hwnd));
+    let reveal = win_reveal::active();
+    second::update(hwnd, reveal);
+    let fs = if reveal {
+        FS_OFF.set(0);
+        FS_IS_OVERLAY.set(false);
+        false
+    } else {
+        fs_settled(fullscreen_now(hwnd))
+    };
     // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
     // edges all the time); Win opens Start, which brings the bar with it
     let mut pt = POINT { x: 0, y: 0 };
@@ -3209,7 +3236,7 @@ unsafe fn fs_update(hwnd: HWND) {
         i18n::style::AutoHide::Always => true,
         i18n::style::AutoHide::Smart => covered,
     };
-    if fs || !want_auto || fly::any_open() || over || tray_in_use() {
+    if reveal || fs || !want_auto || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
     let delay = match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
@@ -3235,7 +3262,7 @@ unsafe fn fs_update(hwnd: HWND) {
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
-    let poll = ah || DESK_HIDE.load(Relaxed) || FULLSCREEN.load(Relaxed) || FS_OFF.get() != 0;
+    let poll = reveal || ah || DESK_HIDE.load(Relaxed) || FULLSCREEN.load(Relaxed) || FS_OFF.get() != 0;
     if FS_POLL.replace(poll) != poll {
         if poll {
             SetTimer(hwnd, 3, 250, None);
@@ -3418,6 +3445,12 @@ pub(crate) unsafe fn bring(w: HWND) {
     let target = activation_target(w);
     if GetForegroundWindow() != target {
         force_fg(target);
+        // A different process may still own the foreground after the request.
+        // Only retry if focus has not moved to the app or one of its dialogs.
+        if GetForegroundWindow() != target && GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) != w
+            && IsWindow(target) != 0 && IsWindowEnabled(target) != 0 && IsWindowVisible(target) != 0 {
+            SwitchToThisWindow(target, 1);
+        }
     }
 }
 
@@ -7320,7 +7353,16 @@ unsafe fn resolve_app_click(index: i32) -> Option<i32> {
         let b = buttons.get(index as usize)?;
         Some((b.pin, b.mon, b.wins.iter().any(|&w| IsWindow(w) == 0 || IsWindowVisible(w) == 0), b.wins.is_empty()))
     })?;
-    let Some(pin) = pin else { return Some(index) };
+    let Some(pin) = pin else {
+        if !stale { return Some(index); }
+        // A group can lose its first window before the queued refresh. Resolve
+        // by a surviving member, never by the slot its replacement happened to take.
+        let member = BTNS.with_borrow(|b| b[index as usize].wins.iter().copied()
+            .find(|&w| IsWindow(w) != 0 && IsWindowVisible(w) != 0))?;
+        refresh_buttons();
+        return BTNS.with_borrow(|buttons| buttons.iter()
+            .position(|b| b.mon == mon && b.wins.contains(&member)).map(|i| i as i32));
+    };
     if !stale && !empty {
         return Some(index);
     }
@@ -7333,7 +7375,7 @@ unsafe fn resolve_app_click(index: i32) -> Option<i32> {
     }
     refresh_buttons();
     BTNS.with_borrow(|buttons| {
-        buttons.iter().position(|b| b.pin == Some(pin) && b.mon == mon && (!stale || !b.wins.is_empty()))
+        buttons.iter().position(|b| b.pin == Some(pin) && b.mon == mon)
             .map(|i| i as i32)
     })
 }
@@ -7415,7 +7457,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 }
             } else {
                 let ti = bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver))));
-                ti.into_iter().for_each(|ti| tray_click(ti, left));
+                if let Some(ti) = ti { tray_click(ti, left); }
             }
         }
         0 if left => fly::toggle_click(fly::Kind::Start),
@@ -7660,6 +7702,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
+        WIN_START if !LEGACY_TASKBAR => win_reveal::pressed(hwnd),
         WIN_START => win_start_press(hwnd),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
@@ -7871,8 +7914,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if drag.moved {
                     if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
                     save_button_order();
-                } else if button_key(target).as_ref() == Some(&drag.button) {
-                    click(target, true, false);
+                } else {
+                    // Magnification and window events can move the slot underneath a stationary pointer.
+                    let x = (lp & 0xffff) as i16 as i32;
+                    let y = (lp >> 16) as i16 as i32;
+                    if button_key(target).as_ref() == Some(&drag.button) {
+                        click(target, true, false);
+                    } else if (x - drag.start_x).abs() < sc(4) && (y - drag.start_y).abs() < sc(4) {
+                        if let Some(original) = pressed_index(&drag.button) {
+                            click(original, true, false);
+                        }
+                    }
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -8109,11 +8161,12 @@ fn main() {
         for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
-        if LEGACY_TASKBAR {
+        {
             thread::spawn(|| {
+                let callback: HOOKPROC = if LEGACY_TASKBAR { Some(kb_hook) } else { Some(win_reveal::observe) };
                 // every key waits for this thread: a game using all cores must not delay it (#308)
                 windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
-                let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+                let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0);
                 // Windows silently drops a low-level hook that once answers too slowly (busy boot), leaving Win+R, Start and
                 // Alt+Tab dead with no explorer to fall back on: set it again now and then. Callbacks run only inside
                 // GetMessageW on this thread, so swapping here never delivers a key twice.
@@ -8121,7 +8174,7 @@ fn main() {
                 let mut m: MSG = zeroed();
                 while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
                     if m.message == WM_TIMER {
-                        let new = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), GetModuleHandleW(null()), 0);
+                        let new = SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0);
                         if !new.is_null() {
                             if !hook.is_null() {
                                 UnhookWindowsHookEx(hook);
@@ -9191,6 +9244,19 @@ mod sdf_glass_magnify_tests {
     }
 
     #[test]
+    fn stationary_click_follows_its_window_after_slot_and_group_changes() {
+        use super::*;
+        let btn = |wins| Btn { pin: None, wins, icon: null_mut(), mon: 0 };
+        BTNS.set(vec![btn(vec![]), btn(vec![77 as HWND]), btn(vec![3 as HWND, 2 as HWND]), btn(vec![8 as HWND])]);
+        PRIMARY_N.set(3);
+        assert_eq!(pressed_index(&DragButton::Window(2)), Some(2));
+        assert_eq!(pressed_index(&DragButton::Window(8)), None);
+        assert_eq!(pressed_index(&DragButton::Window(1)), None);
+        PRIMARY_N.set(usize::MAX);
+        BTNS.set(Vec::new());
+    }
+
+    #[test]
     fn bar_needs_recovery_catches_hidden_buried_wrong_rect_and_ulw_failure() {
         let r = (100, 1000, 800, 48);
         assert!(!super::bar_needs_recovery(true, r, r, false, true));
@@ -9239,8 +9305,10 @@ mod sdf_glass_magnify_tests {
             let restored = GetForegroundWindow() == main && IsIconic(main) == 0;
             DestroyWindow(cover);
             DestroyWindow(main);
+            let retry = resolve_app_click(1);
             BTNS.set(Vec::new());
             PINS.set(Vec::new());
+            assert_eq!(retry, Some(1), "a stale pin must still reach its launch action");
             assert!(activated, "Dock used the closed startup window instead of the new main window");
             assert!(raised_again && minimized && restored, "raise={raised_again}, minimize={minimized}, restore={restored}");
         }

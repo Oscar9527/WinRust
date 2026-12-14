@@ -97,11 +97,11 @@ pub(crate) unsafe fn sync() {
         if LEGACY_TASKBAR { set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top()))); }
         InvalidateRect(w, null(), 0);
     }
-    update(BAR.load(Relaxed) as HWND);
+    update(BAR.load(Relaxed) as HWND, win_reveal::active());
 }
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
-pub(crate) unsafe fn update(main: HWND) {
+pub(crate) unsafe fn update(main: HWND, reveal: bool) {
     let list = bars();
     if list.is_empty() {
         return;
@@ -115,7 +115,7 @@ pub(crate) unsafe fn update(main: HWND) {
         let b = bar_rect(area, height(), at_top());
         let edge = if at_top() { pt.y == area[1] } else { pt.y == area[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
-        let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
+        let show = reveal || covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -428,7 +428,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let k = (hit(hwnd, x) - TAPP) as usize;
             if let Some(&i) = icons(hwnd).get(k) {
                 let t = TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver)));
-                t.into_iter().for_each(|t| tray_click(t, msg == WM_LBUTTONUP));
+                if let Some(t) = t { tray_click(t, msg == WM_LBUTTONUP); }
             }
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {

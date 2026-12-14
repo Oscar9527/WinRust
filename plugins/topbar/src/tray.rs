@@ -198,10 +198,10 @@ thread_local! {
 }
 
 /// Posts the same messages explorer would for a click on the icon; the app shows its own window or menu.
-pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
+pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) -> bool {
     let (hwnd, uid, cb, ver) = t;
-    if cb == 0 {
-        return;
+    if cb == 0 || IsWindow(hwnd) == 0 {
+        return false;
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, &mut pid);
@@ -218,22 +218,23 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     // what Explorer sends: the raw button messages always, plus NIN_SELECT / WM_CONTEXTMENU for version 4. Many apps open
     // only on the button-up or the double click (Steam), so NIN_SELECT alone left them dead (#115).
     let now = windows_sys::Win32::System::SystemInformation::GetTickCount();
-    let prev = if left { LAST_CLICK.replace((hwnd as usize, uid, now)) } else { (0, 0, 0) };
+    let prev = LAST_CLICK.replace(if left { (hwnd as usize, uid, now) } else { (0, 0, 0) });
     let double = left && (prev.0, prev.1) == (hwnd as usize, uid) && now.wrapping_sub(prev.2) <= GetDoubleClickTime();
     if double {
         LAST_CLICK.set((0, 0, 0)); // a third click starts a new pair
     }
     match (left, ver >= 4) {
         (true, v4) => {
-            [WM_LBUTTONDOWN, WM_LBUTTONUP].into_iter().for_each(post);
+            post(if double { WM_LBUTTONDBLCLK } else { WM_LBUTTONDOWN });
+            post(WM_LBUTTONUP);
             if v4 { post(0x400); } // NIN_SELECT
-            if double { post(WM_LBUTTONDBLCLK); }
         }
         (false, v4) => {
             [WM_RBUTTONDOWN, WM_RBUTTONUP].into_iter().for_each(post);
             if v4 { post(WM_CONTEXTMENU); }
         }
     }
+    double
 }
 
 /// Indices into TAPPS of the icons kept on the bar; the rest live in the chevron flyout.
