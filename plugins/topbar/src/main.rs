@@ -737,10 +737,10 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             });
             if tip.is_empty() {
-                tip = if over.is_empty() && !HOST.get().is_null() {
+                tip = if over.is_empty() && overflow::loading() {
                     t!("Загрузка…","Loading…",ja:"読み込み中…",pt:"Carregando…",zh:"正在加载…").into()
                 } else if over.is_empty() {
-                    t!("Нет значков","No tray icons",ja:"アイコンなし",pt:"Sem ícones",zh:"暂无托盘图标").into()
+                    t!("Нет значков","No icons. Click to retry",ja:"アイコンなし",pt:"Sem ícones",zh:"未收到图标，点击重试").into()
                 } else {
                     t!("Область уведомлений","Notification icons",ja:"通知アイコン",pt:"Área de notificação",zh:"托盘图标").into()
                 };
@@ -771,6 +771,11 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            if !LEGACY_TASKBAR && msg == WM_LBUTTONDOWN && over_idx().is_empty() {
+                overflow::refresh();
+                refresh_flyout();
+                return 0;
+            }
             let i = cell_at(lp);
             let ti = over_idx().get(i.max(0) as usize).and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| ((x.hwnd, x.uid, x.cb, x.ver), x.key.clone()))));
             if let (true, Some((t, key))) = (i >= 0, ti) {
@@ -2181,7 +2186,10 @@ fn refresh_status() {
             });
             t.len() != before
         });
-        if removed { refresh_flyout(); }
+        if removed {
+            if IsWindowVisible(TRAYFLY.get()) != 0 && over_idx().is_empty() { overflow::refresh(); }
+            refresh_flyout();
+        }
         if !LEGACY_TASKBAR { return; }
         // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first
         SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -7632,7 +7640,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return 0;
     }
     if msg != 0 && msg == TB_MSG.get() {
-        if !LEGACY_TASKBAR { if HOST.get().is_null() { place(hwnd); } return 0; }
+        if !LEGACY_TASKBAR {
+            overflow::shell_changed();
+            if HOST.get().is_null() { place(hwnd); }
+            return 0;
+        }
         // also our own announce(): act only when explorer's taskbar is a new window (explorer restarted / came back)
         let t = tray()[0];
         if !t.is_null() && t != EXP_TRAY.get() {
@@ -7756,7 +7768,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == overflow::REDRAW => { KillTimer(hwnd, wp); refresh_flyout(); }
-        WM_TIMER if wp == overflow::TIMER => overflow::finish(hwnd),
+        WM_TIMER if wp == overflow::TIMER => overflow::tick(hwnd),
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
             KillTimer(hwnd, 8);
