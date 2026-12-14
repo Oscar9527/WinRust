@@ -2375,6 +2375,33 @@ enum DragButton { Pin(Vec<u16>), Window(isize) }
 struct ButtonDrag { button: DragButton, start_x: i32, start_y: i32, moved: bool }
 thread_local! { static BUTTON_DRAG: RefCell<Option<ButtonDrag>> = const { RefCell::new(None) }; }
 
+// Crossing the drag threshold alone isn't a reorder. An icon rises under the
+// pointer as it grows, so a click can travel several pixels on the other axis.
+fn reorder_intent(dx: i32, dy: i32, vertical: bool, threshold: i32, other_slot: bool) -> bool {
+    let along = if vertical { dy } else { dx };
+    other_slot && along.abs() >= threshold
+}
+
+unsafe fn update_button_drag(hwnd: HWND, x: i32, y: i32) -> bool {
+    let Some((from, dx, dy, moved)) = BUTTON_DRAG.with_borrow(|d| {
+        d.as_ref().map(|d| (d.button.clone(), x - d.start_x, y - d.start_y, d.moved))
+    }) else { return false };
+    let to = drag_target(hwnd, x, y);
+    let other = to.as_ref().is_some_and(|key| *key != from);
+    if !moved && !reorder_intent(dx, dy, vert(), sc(6), other) {
+        return false;
+    }
+    if let Some(to) = to.filter(|key| *key != from) {
+        if reorder_buttons(from, to) {
+            BUTTON_DRAG.with_borrow_mut(|d| {
+                if let Some(d) = d { d.moved = true; }
+            });
+            return true;
+        }
+    }
+    moved
+}
+
 fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
     if from >= items.len() || to >= items.len() || from == to { return false; }
     let item = items.remove(from);
@@ -2411,7 +2438,7 @@ fn save_button_order() {
     });
 }
 
-fn reorder_buttons(from: DragButton, to: DragButton) {
+fn reorder_buttons(from: DragButton, to: DragButton) -> bool {
     let changed = BUTTON_ORDER.with_borrow_mut(|order| {
         if let (Some(from), Some(to)) = (order.iter().position(|x| *x == from), order.iter().position(|x| *x == to)) {
             move_item(order, from, to)
@@ -2424,6 +2451,7 @@ fn reorder_buttons(from: DragButton, to: DragButton) {
         PINS.with_borrow_mut(|items| items.sort_by_key(|item| pins.iter().position(|p| *p == item.lnk).unwrap_or(usize::MAX)));
         refresh_buttons();
     }
+    changed
 }
 
 unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
@@ -2431,6 +2459,14 @@ unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
     GetClientRect(hwnd, &mut rect);
     let (pl, _, pr, _) = dock_pad();
     let (axis, length) = if vert() { (y, rect.bottom) } else { (x - pl, (rect.right - pl - pr).max(1)) };
+    // Use the same expanded slot boundaries as painting and click hit-testing.
+    if !vert() && glass_magnify() {
+        if let Some(key) = LAST_WAVE.with_borrow(|wave| {
+            wave.as_ref().and_then(|(_, _, slots)| wave_hit(slots, axis as f32, true))
+        }) {
+            return button_key(key);
+        }
+    }
     let layout = layout(length);
     let count = primary_n() as i32;
     let lead = layout.lead - i32::from(i18n::style::start_left()); // the same slots as Layout::btn_pos
@@ -7824,10 +7860,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
-            BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
-            let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
-            if let Some(from) = moving {
-                if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
+            if update_button_drag(hwnd, x, y) {
                 hide_tip(hwnd);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
@@ -7939,20 +7972,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_LBUTTONUP => {
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = (lp >> 16) as i16 as i32;
             let drag = BUTTON_DRAG.take();
             if let Some(drag) = drag {
                 ReleaseCapture();
-                let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 if drag.moved {
-                    if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
+                    if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(drag.button, to); }
                     save_button_order();
                 } else {
                     // Magnification and window events can move the slot underneath a stationary pointer.
-                    let x = (lp & 0xffff) as i16 as i32;
-                    let y = (lp >> 16) as i16 as i32;
-                    if button_key(target).as_ref() == Some(&drag.button) {
+                    let target = hit(hwnd, x, y);
+                    let across = if vert() { x - drag.start_x } else { y - drag.start_y };
+                    if across.abs() < bar_h() && button_key(target).as_ref() == Some(&drag.button) {
                         click(target, true, false);
-                    } else if (x - drag.start_x).abs() < sc(4) && (y - drag.start_y).abs() < sc(4) {
+                    } else if (x - drag.start_x).abs() < sc(6) && (y - drag.start_y).abs() < sc(6) {
                         if let Some(original) = pressed_index(&drag.button) {
                             click(original, true, false);
                         }
@@ -8426,6 +8460,19 @@ mod tests {
         assert!(super::move_item(&mut items, 2, 0));
         assert!(matches!(items.as_slice(), [Pin(_), Window(42), Pin(_)]));
     }
+    #[test]
+    fn a_click_that_drifts_inside_chatgpt_is_not_a_reorder() {
+        use super::reorder_intent;
+        for vertical in [false, true] {
+            let (along, across) = if vertical { (0, 10) } else { (10, 0) };
+            assert!(!reorder_intent(across, along, vertical, 6, true));
+            assert!(!reorder_intent(along, across, vertical, 6, false));
+            assert!(!reorder_intent(3, -4, vertical, 6, true));
+            assert!(reorder_intent(-along, -across, vertical, 6, true));
+        }
+        assert!(!reorder_intent(0, -6, false, 5, false));
+    }
+
     #[test]
     fn drag_accepts_gaps_and_edges_without_targeting_start() {
         assert_eq!(super::drag_slot(208, 100, 40, 4, 5, 400, 1), Some(1));

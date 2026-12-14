@@ -226,6 +226,13 @@ pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
     true
 }
 
+// Keep the preview's non-interactive padding clear of the enlarged icon.
+// Match the maximum scale and lift in paint_bar_core, even mid-animation.
+fn preview_gap(base_icon: i32, height: i32, margin: i32, offset: i32) -> i32 {
+    let extent = (base_icon as f32 * (1.88 * 0.5 + 0.88 * 0.82)).ceil() as i32;
+    margin + (extent + offset - height / 2).max(0)
+}
+
 unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let pad = sc(GAP);
     let (scw, sch) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
@@ -241,7 +248,11 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
         SetWindowPos(pv, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
         let x = (cx - w / 2).min(scw - w - sc(4)).max(sc(4));
-        SetWindowPos(pv, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let gap = if glass_magnify() {
+            preview_gap(icon_px(), bar_h(), sc(6), sc(2))
+        } else { sc(6) };
+        let y = if at_top() { bar_y() + bar_h() + gap } else { bar_y() - h - gap };
+        SetWindowPos(pv, HWND_TOPMOST, x, y.clamp(0, (sch - h).max(0)), w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     let ids = register(pv, &wins, &rects);
     PV.set((wins, rects, ids, None));
@@ -312,6 +323,15 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
 #[cfg(test)]
 mod tests {
     use super::grid;
+
+    #[test]
+    fn preview_clears_the_magnified_icon_at_multiple_scales() {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let px = |v: f32| (v * scale).round() as i32;
+            let gap = super::preview_gap(px(28.), px(40.), px(6.), px(2.));
+            assert!(gap + px(40.) / 2 >= (px(28.) as f32 * 1.67).floor() as i32 + px(2.));
+        }
+    }
 
     #[test]
     fn closing_a_popup_releases_its_icon_copies() {

@@ -1,7 +1,7 @@
 1 ICON "app.ico"
 1 VERSIONINFO
-FILEVERSION 1,0,7,0
-PRODUCTVERSION 1,0,7,0
+FILEVERSION 1,0,8,0
+PRODUCTVERSION 1,0,8,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -12,8 +12,8 @@ BEGIN
       VALUE "ProductName", "WinRust Dock\0"
       VALUE "FileDescription", "WinRust Dock\0"
       VALUE "OriginalFilename", "topbar.exe\0"
-      VALUE "FileVersion", "1.0.7\0"
-      VALUE "ProductVersion", "1.0.7\0"
+      VALUE "FileVersion", "1.0.8\0"
+      VALUE "ProductVersion", "1.0.8\0"
     END
   END
   BLOCK "VarFileInfo"
