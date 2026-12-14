@@ -7374,6 +7374,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             if slot == 0 {
                 if left {
                     if LEGACY_TASKBAR { fly_toggle(); } else { overflow::toggle(); }
+                } else if !mid {
+                    open(&wide("ms-settings:taskbar"));
                 }
             } else if mid {
                 if let Some(k) = bar_idx().get(slot - 1).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| x.key.clone()))) {

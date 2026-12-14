@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · v1.0.2**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · v1.0.3**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。玻璃样式使用 Windows 实时模糊，覆盖中间和圆弧两端。桌面和文件管理器继续由 Windows 管理。
 
@@ -12,7 +12,7 @@
 
 1. 普通安装或从旧版升级，双击 `WinRust-Dock-Setup.exe`。确认后安装到 `%LOCALAPPDATA%\WinRust\PureDock`，启动 Dock 并设置登录启动。卸载旧版时需要管理员确认。
 2. 默认只显示 Dock。右键 Dock 空白处，打开 **任务栏设置 → 位置与大小 → 同时显示 Windows 任务栏** 即可让两条栏共存。选择 **退出 Dock** 会恢复由 Dock 隐藏的系统任务栏。
-3. 点击语言栏左侧的箭头访问托盘图标。系统设为始终显示所有图标时，会临时展开 Windows 任务栏。移开鼠标后自动收起，也可再次点击箭头。
+3. 点击语言栏左侧的箭头访问托盘图标。Windows 10 经典托盘会在屏幕边缘展开可直接操作的图标区。鼠标移开后会自动收起，也可再次点击箭头。Windows 11 会尝试打开原生隐藏图标菜单。右键箭头可进入 Windows 任务栏设置，检查“其他系统托盘图标”中的“隐藏图标菜单”开关。
 4. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
