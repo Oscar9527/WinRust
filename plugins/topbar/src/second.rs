@@ -86,7 +86,7 @@ pub(crate) unsafe fn sync() {
         let hi = GetModuleHandleW(null());
         let class = wide("topbar_second");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
-        let made = want.iter().map(|&m| (CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, m[0], m[1], 1, 1, null_mut(), null_mut(), hi, null()), m)).collect();
+        let made = want.iter().map(|&m| (CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, m[0], m[1], 1, 1, null_mut(), null_mut(), hi, null()), m)).collect();
         BARS.set(made);
     }
     for (w, m) in bars() {
@@ -379,7 +379,7 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
             if crate::opt(crate::Opt::OwnMonitor) != 0 {
                 wins.retain(|&w| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
             }
-            let at = wins.iter().position(|&w| w == GetForegroundWindow());
+            let at = wins.iter().position(|&w| w == app_window());
             match msg {
                 // several windows: the next one each click (the list menu belongs to the primary bar)
                 WM_LBUTTONDOWN if wins.len() > 1 => {
@@ -395,7 +395,7 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
                         }
                     }
                 }
-                WM_LBUTTONDOWN => click(i, true, false),
+                WM_LBUTTONDOWN => click_from(i, true, false, app_window()),
                 WM_MBUTTONDOWN => click(i, false, true),
                 _ => {}
             }
@@ -407,17 +407,26 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let x = (lp & 0xffff) as i16 as i32;
     match msg {
+        WM_MOUSEACTIVATE => {
+            let mut pt = POINT::default();
+            if (lp >> 16) as u16 as u32 == WM_LBUTTONDOWN && GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                return app_click::button_activation(hwnd, hit(hwnd, pt.x));
+            }
+            return MA_NOACTIVATE as isize;
+        }
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             let now = (hwnd, hit(hwnd, x));
+            app_click::hover(hwnd, now.1);
             if HOT.replace(now) != now {
                 InvalidateRect(hwnd, null(), 0);
             }
         }
         WM_MOUSELEAVE => {
+            app_click::leave(hwnd);
             HOT.set((null_mut(), NONE));
             InvalidateRect(hwnd, null(), 0);
         }
@@ -430,6 +439,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             press_button(hwnd, hit(hwnd, x), msg);
+            app_click::finish(hwnd);
+            app_click::hover(hwnd, NONE);
             InvalidateRect(hwnd, null(), 0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

@@ -275,7 +275,19 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     match msg {
         WM_PAINT => PV.with_borrow(|(w, r, ids, sel)| paint(hwnd, w, r, ids, *sel)),
-        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_MOUSEACTIVATE => {
+            let mut pt = POINT::default();
+            if (lp >> 16) as u16 as u32 == WM_LBUTTONDOWN && GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                if let Some((w, r)) = PV.with_borrow(|p| card_at(&p.1, pt.x, pt.y).map(|k| (p.0[k], p.1[k]))) {
+                    if PtInRect(&close_rect(&r), pt) == 0 {
+                        return app_click::mouse_activate(hwnd, w);
+                    }
+                }
+            }
+            return MA_NOACTIVATE as isize;
+        }
+        WM_LBUTTONDOWN => { SetCapture(hwnd); }
+        WM_CAPTURECHANGED => app_click::finish(hwnd),
         WM_MOUSEMOVE => {
             let k = PV.with_borrow(|p| card_at(&p.1, x, y));
             if PV.with_borrow_mut(|p| std::mem::replace(&mut p.3, k)) != k {
@@ -283,7 +295,10 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
-            let Some((k, w, r)) = PV.with_borrow(|p| card_at(&p.1, x, y).map(|k| (k, p.0[k], p.1[k]))) else { return 0 };
+            let Some((k, w, r)) = PV.with_borrow(|p| card_at(&p.1, x, y).map(|k| (k, p.0[k], p.1[k]))) else {
+                if GetCapture() == hwnd { ReleaseCapture(); }
+                return 0;
+            };
             let c = close_rect(&r);
             if msg == WM_MBUTTONUP || (x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
                 PostMessageW(w, WM_CLOSE, 0, 0);
@@ -297,9 +312,10 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                     layout(hwnd, rest, if vert() { (wr.top + wr.bottom) / 2 } else { (wr.left + wr.right) / 2 });
                 }
             } else {
-                hide_preview();
                 app_click::raise(w);
+                hide_preview();
             }
+            if GetCapture() == hwnd { ReleaseCapture(); }
         }
         WM_TIMER if wp == 1 => {
             let mut pt = POINT { x: 0, y: 0 };

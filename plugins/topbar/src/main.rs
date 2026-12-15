@@ -2375,7 +2375,10 @@ impl Layout {
 
 #[derive(Clone, PartialEq, Eq)]
 enum DragButton { Pin(Vec<u16>), Window(isize) }
-struct ButtonDrag { button: DragButton, start_x: i32, start_y: i32, moved: bool }
+struct ButtonDrag {
+    button: DragButton, start_x: i32, start_y: i32, moved: bool, foreground: HWND,
+    task: Option<app_click::WindowIdentity>,
+}
 thread_local! { static BUTTON_DRAG: RefCell<Option<ButtonDrag>> = const { RefCell::new(None) }; }
 
 // Crossing the drag threshold alone isn't a reorder. An icon rises under the
@@ -3481,6 +3484,14 @@ unsafe fn restore_for_activation(w: HWND) {
     wp.length = size_of::<WINDOWPLACEMENT>() as u32;
     let placed = GetWindowPlacement(w, &mut wp) != 0;
     let was_max = remembered.is_some() || (placed && wp.flags & WPF_RESTORETOMAXIMIZED != 0);
+    // Route a normal restore through the application's system command handler,
+    // including custom frames which reject a direct change of show state.
+    if (!was_max || (placed && wp.flags & WPF_RESTORETOMAXIMIZED != 0))
+        && GetWindowThreadProcessId(w, null_mut()) != windows_sys::Win32::System::Threading::GetCurrentThreadId()
+        && PostMessageW(w, WM_SYSCOMMAND, SC_RESTORE as usize, 0) != 0 {
+        click_status::event("restore-command");
+        return;
+    }
     let command = if was_max { SW_SHOWMAXIMIZED } else { SW_RESTORE };
     show_app_window(w, command);
 }
@@ -5836,6 +5847,8 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            APP_FG.set(w); // the foreground hook skips this process
+            if HOT.get() > 0 && GetCapture() != bar { app_click::hover(bar, HOT.get()); }
             app_click::foreground_changed(w);
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
@@ -6717,8 +6730,7 @@ fn is_packaged_aumid(aumid: &str, target: &str) -> bool {
 unsafe fn open(path: &[u16]) {
     let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
     let p = String::from_utf16_lossy(&path[..n]);
-    // the bar never takes the foreground (WS_EX_NOACTIVATE), so what it starts may not come to the front either; it did get
-    // the click, which lets it hand that right on (#207)
+    // A launcher click does not activate the bar. Pass its input right on (#207).
     AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
     let lower = p.to_lowercase();
     let is_lnk = lower.ends_with(".lnk");
@@ -7441,6 +7453,10 @@ unsafe fn resolve_app_click(index: i32) -> Option<i32> {
 }
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
+    click_from(h, left, mid, GetForegroundWindow());
+}
+
+unsafe fn click_from(h: i32, left: bool, mid: bool, pressed_foreground: HWND) {
     app_click::cancel();
     match h {
         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
@@ -7549,10 +7565,10 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     thumbs::hide_preview();
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
-                    if wins.contains(&fg) && IsIconic(fg) == 0 && IsWindowEnabled(fg) != 0 && !app_click::covered(fg) {
+                    if w == pressed_foreground && (fg == w || fg.is_null()) && IsIconic(w) == 0 && IsWindowEnabled(w) != 0 && !app_click::covered(w) {
                         click_status::event("minimize");
-                        note_minimize(fg);
-                        show_app_window(fg, SW_MINIMIZE);
+                        note_minimize(w);
+                        show_app_window(w, SW_MINIMIZE);
                     } else {
                         app_click::raise(w);
                     }
@@ -7867,6 +7883,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let h = hit(hwnd, x, y);
+            if GetCapture() != hwnd { app_click::hover(hwnd, h); }
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             let mut mag_dirty = false;
@@ -7920,6 +7937,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_MOUSELEAVE => {
+            app_click::leave(hwnd);
             hide_tip(hwnd);
             HOT.set(-1);
             MAG_ON.set(false);
@@ -7936,6 +7954,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             InvalidateRect(hwnd, null(), 0);
         }
+        WM_MOUSEACTIVATE => {
+            if (lp >> 16) as u16 as u32 == WM_LBUTTONDOWN {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                    return app_click::button_activation(hwnd, hit(hwnd, pt.x, pt.y));
+                }
+            }
+            return MA_NOACTIVATE as isize;
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
@@ -7944,7 +7971,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(button) = button_key(h) {
                     app_click::cancel();
                     click_status::event("press");
-                    BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false }));
+                    BUTTON_DRAG.set(Some(ButtonDrag {
+                        button, start_x: x, start_y: y, moved: false, foreground: app_window(),
+                        task: app_click::pressed_task(h),
+                    }));
                     SetCapture(hwnd);
                     hide_tip(hwnd);
                     press(h);
@@ -7988,23 +8018,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // Magnification and window events can move the slot underneath a stationary pointer.
                     let target = hit(hwnd, x, y);
                     let across = if vert() { x - drag.start_x } else { y - drag.start_y };
-                    if across.abs() < bar_h() && button_key(target).as_ref() == Some(&drag.button) {
+                    let small = (x - drag.start_x).abs() < sc(6) && (y - drag.start_y).abs() < sc(6);
+                    if let Some(w) = drag.task.filter(|_| small).and_then(|task| task.replacement()) {
+                        click_status::event("release-replaced");
+                        thumbs::hide_preview();
+                        app_click::raise(w);
+                    } else if across.abs() < bar_h() && button_key(target).as_ref() == Some(&drag.button) {
                         click_status::event("release");
-                        click(target, true, false);
-                    } else if (x - drag.start_x).abs() < sc(6) && (y - drag.start_y).abs() < sc(6) {
+                        click_from(target, true, false, drag.foreground);
+                    } else if small {
                         if let Some(original) = pressed_index(&drag.button) {
                             click_status::event("release-rebound");
-                            click(original, true, false);
+                            click_from(original, true, false, drag.foreground);
                         } else { click_status::event("button-gone"); }
                     } else { click_status::event("release-outside"); }
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
+            app_click::finish(hwnd);
+            if HOT.get() == NONE { app_click::leave(hwnd); } else { app_click::hover(hwnd, HOT.get()); }
         }
         WM_CAPTURECHANGED => {
             if let Some(d) = BUTTON_DRAG.take() {
                 click_status::event("capture-lost");
                 if d.moved { save_button_order(); }
+                app_click::finish(hwnd);
             }
         }
         CALLBACK if LEGACY_TASKBAR => {
@@ -8174,7 +8212,7 @@ fn main() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
         if LEGACY_TASKBAR {
             // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
             let tc = wide("Shell_TrayWnd");
@@ -8206,7 +8244,7 @@ fn main() {
         SWWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, swc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
         let pvc = wide("topbar_preview");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumbs::pv_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: pvc.as_ptr(), ..zeroed() });
-        thumbs::PVWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, pvc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        thumbs::PVWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, pvc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
         if LEGACY_TASKBAR {
             OLD_STATE.set(remember_taskbar_state());
             appbar_new(hwnd);

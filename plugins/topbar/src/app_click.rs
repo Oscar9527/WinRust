@@ -21,16 +21,153 @@ enum Stage {
 #[derive(Clone, Copy)]
 struct Pending {
     window: HWND,
+    identity: Option<WindowIdentity>,
     pid: u32,
     previous: HWND,
+    surface: HWND,
     guard: click_guard::Guard,
     started: u64,
     stage: Stage,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WindowIdentity {
+    original: HWND,
+    pid: u32,
+    thread: u32,
+    class: u32,
+    monitor: HMONITOR,
+}
+
+impl WindowIdentity {
+    unsafe fn matches(self, w: HWND) -> bool {
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid) == self.thread
+            && pid == self.pid
+            && GetClassLongW(w, GCW_ATOM) == self.class
+            && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == self.monitor
+    }
+
+    // Only follow an unambiguous replacement of a single task. Never infer an
+    // application from a reused slot or a matching executable name alone.
+    pub(super) unsafe fn capture(w: HWND) -> Option<Self> {
+        if w.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(w, &mut pid);
+        let class = GetClassLongW(w, GCW_ATOM);
+        if pid == 0 || thread == 0 || class == 0 {
+            return None;
+        }
+        let id = Self {
+            original: w,
+            pid,
+            thread,
+            class,
+            monitor: MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST),
+        };
+        let unique = BTNS.with_borrow(|buttons| {
+            buttons.iter().any(|b| b.wins.as_slice() == [w])
+                && !buttons
+                    .iter()
+                    .flat_map(|b| &b.wins)
+                    .any(|&other| other != w && id.matches(other))
+        });
+        unique.then_some(id)
+    }
+
+    pub(super) unsafe fn replacement(self) -> Option<HWND> {
+        if IsWindow(self.original) != 0 {
+            return None;
+        }
+        let mut windows: Vec<HWND> = Vec::new();
+        EnumWindows(Some(collect), (&mut windows as *mut Vec<HWND>) as LPARAM);
+        let mut candidates = windows.into_iter().filter(|&w| self.matches(w));
+        let next = candidates.next()?;
+        (candidates.next().is_none() && !is_host(&exe_of(next))).then_some(next)
+    }
+}
+
+pub(super) unsafe fn pressed_task(index: i32) -> Option<WindowIdentity> {
+    WindowIdentity::capture(button_window(index))
+}
+
 thread_local! {
     static PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
     static REQUEST: Cell<usize> = const { Cell::new(0) };
+    static CLICK: Cell<Option<(HWND, HWND, u32)>> = const { Cell::new(None) };
+}
+
+// WS_EX_NOACTIVATE suppresses WM_MOUSEACTIVATE entirely. Let Windows route
+// actual left clicks to the Dock while keeping hover, system controls, picker
+// and minimize clicks non-activating. Remember the app *before* the handoff.
+pub(super) unsafe fn mouse_activate(surface: HWND, window: HWND) -> LRESULT {
+    let previous = app_window();
+    if window.is_null()
+        || IsWindowVisible(window) == 0
+        || (window == previous && IsIconic(window) == 0)
+    {
+        return MA_NOACTIVATE as LRESULT;
+    }
+    CLICK.set(Some((surface, previous, pid_of(previous))));
+    MA_ACTIVATE as LRESULT
+}
+
+fn button_window(index: i32) -> HWND {
+    BTNS.with_borrow(|b| {
+        b.get(index as usize).and_then(|b| match b.wins.as_slice() {
+            [w] => Some(*w),
+            _ => None,
+        })
+    })
+    .unwrap_or(null_mut())
+}
+
+// A click can arrive before any mouse move. Keep WM_MOUSEACTIVATE available
+// when the pointer is away. Over a current task or another control keep the
+// surface out of Windows' automatic choice of the next foreground window.
+pub(super) unsafe fn leave(surface: HWND) {
+    set_passive(surface, false);
+}
+
+pub(super) unsafe fn hover(surface: HWND, index: i32) {
+    let target = button_window(index);
+    let allow = !target.is_null() && (target != GetForegroundWindow() || IsIconic(target) != 0);
+    set_passive(surface, !allow);
+}
+
+unsafe fn set_passive(surface: HWND, passive: bool) {
+    let ex = GetWindowLongW(surface, GWL_EXSTYLE) as u32;
+    let next = if passive {
+        ex | WS_EX_NOACTIVATE
+    } else {
+        ex & !WS_EX_NOACTIVATE
+    };
+    if ex != next {
+        SetWindowLongW(surface, GWL_EXSTYLE, next as i32);
+    }
+}
+
+pub(super) unsafe fn button_activation(surface: HWND, index: i32) -> LRESULT {
+    mouse_activate(surface, button_window(index))
+}
+
+pub(super) unsafe fn finish(surface: HWND) {
+    if let Some((s, previous, pid)) = CLICK.get() {
+        if s != surface {
+            return;
+        }
+        CLICK.set(None);
+        if GetForegroundWindow() == s
+            && pid != 0
+            && pid_of(previous) == pid
+            && IsWindowVisible(previous) != 0
+            && IsIconic(previous) == 0
+        {
+            SetForegroundWindow(previous);
+        }
+    }
 }
 
 unsafe fn pid_of(w: HWND) -> u32 {
@@ -174,7 +311,14 @@ unsafe extern "system" fn responsive(_: HWND, _: u32, request: usize, _: LRESULT
 
 pub(super) unsafe fn raise(w: HWND) {
     cancel();
-    let previous = GetForegroundWindow();
+    let current = GetForegroundWindow();
+    let (surface, previous) = match CLICK.take() {
+        Some((surface, previous, pid)) if current == surface && pid_of(previous) == pid => {
+            event("click-activated");
+            (surface, previous)
+        }
+        _ => (null_mut(), current),
+    };
     let pid = pid_of(w);
     if pid == 0 {
         event("window-gone");
@@ -187,6 +331,7 @@ pub(super) unsafe fn raise(w: HWND) {
     } else {
         "raise"
     });
+    let identity = WindowIdentity::capture(w);
     let started = now_ms();
     // A successful cross-queue request need not be observable yet. Never join
     // another application's input queue, inject Alt or call SetFocus on its HWND.
@@ -218,8 +363,10 @@ pub(super) unsafe fn raise(w: HWND) {
             bar,
             Pending {
                 window: w,
+                identity,
                 pid,
                 previous,
+                surface,
                 guard,
                 started,
                 stage,
@@ -236,7 +383,7 @@ impl Pending {
             _ => return false,
         };
         now.saturating_sub(self.started) <= limit
-            && fg == self.previous
+            && (fg == self.previous || (!self.surface.is_null() && fg == self.surface))
             && pid == self.pid
             && unchanged
     }
@@ -251,6 +398,26 @@ pub(super) unsafe fn check(bar: HWND) {
         return;
     }
     if pid_of(p.window) != p.pid || IsWindowVisible(p.window) == 0 {
+        if matches!(p.stage, Stage::First | Stage::Late)
+            && elapsed <= MAX_AGE
+            && p.guard.unchanged()
+        {
+            if let Some(next) = p.identity.and_then(|id| id.replacement()) {
+                let fg = GetForegroundWindow();
+                if fg == next || p.should_retry(now_ms(), fg, pid_of(next), p.guard.unchanged()) {
+                    event("window-replaced");
+                    if fg != next {
+                        SetForegroundWindow(activation_target(next));
+                    }
+                    p.window = next;
+                    p.identity = None;
+                    p.stage = Stage::Verify;
+                    p.started = now_ms();
+                    schedule(bar, p);
+                    return;
+                }
+            }
+        }
         event("window-gone");
         return;
     }
@@ -328,6 +495,34 @@ pub(super) unsafe fn check(bar: HWND) {
         event("new-input");
         return;
     }
+    if IsIconic(target) != 0
+        && matches!(p.stage, Stage::Late | Stage::Ready)
+        && (fg == target || fg == p.previous || (!p.surface.is_null() && fg == p.surface))
+        && elapsed <= QUEUE_LIMIT
+    {
+        // Some custom windows eat SC_RESTORE. Only issue the alternate request
+        // after a responsive queue, never behind a long backlog of input.
+        if SendMessageTimeoutW(
+            target,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            10,
+            null_mut(),
+        ) != 0
+            && p.guard.unchanged()
+            && GetForegroundWindow() == fg
+            && IsIconic(target) != 0
+            && pid_of(p.window) == p.pid
+        {
+            event("restore-fallback");
+            show_app_window(target, SW_RESTORE);
+            p.stage = Stage::Observe;
+            schedule(bar, p);
+            return;
+        }
+    }
     if (fg.is_null() && (!p.previous.is_null() || p.stage == Stage::First)) || IsIconic(target) != 0
     {
         // The foreign thread may not have pumped its queue yet. A second
@@ -343,7 +538,7 @@ pub(super) unsafe fn check(bar: HWND) {
     }
     // A transient window can still be between the target and the original
     // foreground on the first tick. Observe only; never displace a third app.
-    if fg != p.previous && p.stage == Stage::First {
+    if fg != p.previous && fg != p.surface && p.stage == Stage::First {
         event("intermediate-foreground");
         p.stage = Stage::Late;
         schedule(bar, p);
@@ -354,7 +549,9 @@ pub(super) unsafe fn check(bar: HWND) {
         GetForegroundWindow(),
         pid_of(p.window),
         p.guard.unchanged(),
-    ) || (!p.previous.is_null() && (IsWindow(p.previous) == 0 || IsIconic(p.previous) != 0))
+    ) || (fg == p.previous
+        && !p.previous.is_null()
+        && (IsWindow(p.previous) == 0 || IsIconic(p.previous) != 0))
     {
         event(if fg != p.previous {
             "different-foreground"
@@ -375,6 +572,124 @@ pub(super) unsafe fn check(bar: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn only_rebind_a_destroyed_window_with_a_unique_replacement() {
+        unsafe {
+            let make = || {
+                let w = CreateWindowExW(
+                    WS_EX_APPWINDOW,
+                    wide("Static").as_ptr(),
+                    wide("Dock replacement test").as_ptr(),
+                    WS_POPUP | WS_CAPTION,
+                    275,
+                    275,
+                    230,
+                    110,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!w.is_null());
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                w
+            };
+            let original = make();
+            let button = |wins| Btn {
+                pin: None,
+                wins,
+                icon: null_mut(),
+                mon: 0,
+            };
+            BTNS.set(vec![button(vec![original])]);
+            let id = WindowIdentity::capture(original).unwrap();
+            let replacement = make();
+            assert!(id.replacement().is_none(), "the original is still live");
+            BTNS.set(vec![button(vec![original, replacement])]);
+            assert!(WindowIdentity::capture(original).is_none());
+            DestroyWindow(original);
+            assert_eq!(id.replacement(), Some(replacement));
+            assert!(WindowIdentity { pid: 0, ..id }.replacement().is_none());
+            let ambiguous = make();
+            assert!(id.replacement().is_none());
+            BTNS.set(Vec::new());
+            DestroyWindow(ambiguous);
+            DestroyWindow(replacement);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a foreground-capable interactive Windows desktop"]
+    fn only_a_single_background_task_can_take_a_click_and_cancelling_returns_focus() {
+        unsafe {
+            let make = |extra| {
+                let w = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | extra,
+                    wide("Static").as_ptr(),
+                    wide("Dock input handoff test").as_ptr(),
+                    WS_POPUP | WS_CAPTION,
+                    205,
+                    195,
+                    270,
+                    160,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!w.is_null());
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                w
+            };
+            let (front, target, bar) = (make(0), make(0), make(WS_EX_NOACTIVATE));
+            let button = |wins| Btn {
+                pin: None,
+                wins,
+                icon: null_mut(),
+                mon: 0,
+            };
+            BTNS.set(vec![
+                button(vec![]),
+                button(vec![front]),
+                button(vec![target]),
+                button(vec![front, target]),
+            ]);
+            force_fg(front);
+            let passive = || GetWindowLongW(bar, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0;
+            for i in [NONE, CLOCK, 0, 1, 3] {
+                hover(bar, i);
+                assert!(passive());
+                assert_eq!(
+                    button_activation(bar, i),
+                    MA_NOACTIVATE as isize,
+                    "button {i}"
+                );
+            }
+            hover(bar, 2);
+            assert!(!passive());
+            assert_eq!(GetForegroundWindow(), front, "hover must not change focus");
+            assert_eq!(button_activation(bar, 2), MA_ACTIVATE as isize);
+            force_fg(bar);
+            finish(bar);
+            assert_eq!(GetForegroundWindow(), front);
+            button_activation(bar, 2);
+            force_fg(target);
+            finish(bar);
+            assert_eq!(
+                GetForegroundWindow(),
+                target,
+                "do not undo a completed switch"
+            );
+            hover(bar, NONE);
+            assert!(passive());
+            BTNS.set(Vec::new());
+            for h in [bar, target, front] {
+                DestroyWindow(h);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a foreground-capable interactive Windows desktop"]
@@ -505,8 +820,10 @@ mod tests {
             let (target, cover, other) = (make(), make(), make());
             let pending = || Pending {
                 window: target,
+                identity: None,
                 pid: pid_of(target),
                 previous: cover,
+                surface: null_mut(),
                 guard: click_guard::Guard::begin().unwrap(),
                 stage: Stage::First,
                 started: now_ms() - SETTLE_MS as u64,
@@ -558,7 +875,9 @@ mod tests {
     fn retry_requires_the_original_foreground_and_no_new_input() {
         let p = Pending {
             window: 1 as HWND,
+            identity: None,
             previous: 2 as HWND,
+            surface: null_mut(),
             pid: 7,
             guard: unsafe { click_guard::Guard::begin().unwrap() },
             stage: Stage::First,
@@ -570,6 +889,13 @@ mod tests {
         assert!(!p.should_retry(360, p.previous, 7, false));
         assert!(!p.should_retry(360, p.previous, 8, true));
         assert!(!p.should_retry(701, p.previous, 7, true));
+        let via_bar = Pending {
+            surface: 4 as HWND,
+            ..p
+        };
+        assert!(via_bar.should_retry(360, via_bar.surface, 7, true));
+        assert!(!via_bar.should_retry(360, via_bar.surface, 7, false));
+        assert!(!via_bar.should_retry(360, 3 as HWND, 7, true));
         let verified = Pending {
             stage: Stage::Verify,
             ..p
@@ -581,7 +907,9 @@ mod tests {
     fn a_slow_queue_must_reply_before_retrying_and_cannot_override_new_input() {
         let p = Pending {
             window: 1 as HWND,
+            identity: None,
             previous: 2 as HWND,
+            surface: null_mut(),
             pid: 7,
             guard: unsafe { click_guard::Guard::begin().unwrap() },
             stage: Stage::Waiting,
@@ -610,7 +938,9 @@ mod tests {
         assert!(due(Stage::Late) < MAX_AGE);
         let p = Pending {
             window: 1 as HWND,
+            identity: None,
             previous: 2 as HWND,
+            surface: null_mut(),
             pid: 8,
             guard: unsafe { click_guard::Guard::begin().unwrap() },
             stage: Stage::Late,

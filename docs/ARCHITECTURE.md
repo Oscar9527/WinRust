@@ -12,13 +12,15 @@
 
 ## 窗口切换
 
-主栏、预览、窗口菜单与副屏共用 app_click.rs。跨线程恢复和最小化使用 ShowWindowAsync。直接点击时不绑定其他进程的输入队列，也不向应用模拟 Alt。SetForegroundWindow 接受请求后，约 150 毫秒检查一次。如果出现了第三个窗口，先观察，不抢焦点。约 360 毫秒再确认结果。仅当原前台状态恢复、目标进程匹配且没有新操作时，才允许补试一次。原前台为空时也要求复查时仍为空。补试后约 180 毫秒检查结果。普通补试限于 500 毫秒内。
+主栏、预览、窗口菜单与副屏共用 app_click.rs。鼠标左键点后台应用时，Dock 通过 WM_MOUSEACTIVATE 接收本次点击，再把前台交给目标窗口。悬停、点击系统控件或只展开多窗口选择时不主动切换。取消拖动时，仅在 Dock 仍持有前台且原窗口进程不变的情况下交回焦点。按下和松开时都检查前台，避免把刚激活的应用误最小化。直接点击时不绑定其他进程的输入队列，也不向应用模拟 Alt。SetForegroundWindow 接受请求后，约 150 毫秒检查一次。如果出现了第三个窗口，先观察，不抢焦点。约 360 毫秒再确认结果。仅当原前台状态恢复、目标进程匹配且没有新操作时，才允许补试一次。原前台为空时也要求复查时仍为空。补试后约 180 毫秒检查结果。普通补试限于 500 毫秒内。
+
+还原窗口时优先向应用发送 WM_SYSCOMMAND / SC_RESTORE。若应用吞掉命令，约 360 毫秒后复查窗口是否仍最小化、消息队列是否响应、前台与用户操作是否变化，满足条件才使用一次 ShowWindowAsync 备用还原。跨线程最小化使用 ShowWindowAsync。若单窗口应用销毁并重建窗口，只有进程、线程、窗口类、显示器全部匹配且候选唯一时才跟随新窗口。
 
 当系统拒绝首次请求时，Dock 通过异步 WM_NULL 等待应用处理消息。仅在收到当前点击的回调后，才可按相同条件补试，最迟 900 毫秒。超过期限或收到新点击后，旧回调失效。若前台尚未确定或窗口仍最小化，最晚约 1100 毫秒只读确认一次。目标位于前台时还抽查五个点，若均被同一无关窗口遮挡，不执行最小化，也不取消其他应用的置顶。
 
 click_guard.rs 在现有按键观察线程上短暂监听鼠标按钮与滚轮，约 950 毫秒后解除。只判断是否有新操作，移动指针不取消补试。监听不可用时用系统的最后输入时间做保守判断。click_status.rs 在后台写入本地 Dock-click.log，约 16 KiB 后重新开始。只记录事件序号和结果，不记录应用名、窗口标题、窗口句柄、键值或鼠标位置，不上传。
 
-诊断时先看 press 后是否有 release。capture-lost 表示鼠标捕获被中断，window-picker 表示出现多窗口选择，window-gone 表示目标窗口消失，cloaked 表示系统隐藏了窗口。retry 表示执行了一次补试，new-input 表示检测到新操作，blocked-by-topmost 表示置顶遮挡。foreground 表示前台检查通过，not-foreground-after-retry 表示补试仍然没有切到目标窗口。 requested 表示系统接受请求，request-rejected 表示首次请求被拒绝。queue-ready 表示应用已响应，queue-timeout 表示在时限内没有收到响应。focus-target 和 focus-back 分别表示系统通知目标和原窗口到了前台，intermediate-foreground 表示首次复查时另有窗口在前台。
+诊断时先看 press 后是否有 release。capture-lost 表示鼠标捕获被中断，window-picker 表示出现多窗口选择，window-gone 表示目标窗口消失，cloaked 表示系统隐藏了窗口。retry 表示执行了一次补试，new-input 表示检测到新操作，blocked-by-topmost 表示置顶遮挡。foreground 表示前台检查通过，not-foreground-after-retry 表示补试仍然没有切到目标窗口。 requested 表示系统接受请求，request-rejected 表示首次请求被拒绝。queue-ready 表示应用已响应，queue-timeout 表示在时限内没有收到响应。focus-target 和 focus-back 分别表示系统通知目标和原窗口到了前台，intermediate-foreground 表示首次复查时另有窗口在前台。click-activated 表示点击使 Dock 短暂得到前台。restore-command 和 restore-fallback 分别标记首次还原命令和备用还原。release-replaced 和 window-replaced 表示按下期间或请求后更换了窗口。
 
 ## 验证
 
@@ -31,5 +33,7 @@ cargo test --locked -p topbar -- --ignored --test-threads=1
 ```
 
 主栏回归检查时，用其他普通窗口盖住待测应用。按下应用图标，向上移动 6 个物理像素后在同一图标内松开。确认主窗口到达前台且排序文件未改动。悬停至预览出现，检查放大图标上沿是否仍可点击。另测拖动到相邻位置并移回。用独立窗口在目标激活后约 60 毫秒弹出，约 250 毫秒后切回原前台，确认 Dock 只补试一次。如果用户点击了其他窗口，确认 Dock 不再抢回焦点。
+
+在独立测试程序中用 LockSetForegroundWindow 临时限制主动切换，设置自动解除计时器。分别在移入图标后立即点击、停留再点击，检查目标窗口句柄及最小化状态。另用自定义窗口分别忽略直接还原和系统还原命令，确认两者均可恢复，用户中途切换窗口时取消补试。
 
 发布前在高对比背景上检查两端是否模糊、四个外角是否保持清晰。分别测试单栏、共存、退出与异常终止，确认 Explorer 桌面不被覆盖。校验 `target/dist` 中安装包和便携程序的产品版本、嵌入内容与 SHA-256。
