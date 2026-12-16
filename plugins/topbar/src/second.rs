@@ -372,7 +372,7 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
 
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
     match i {
-        0 if msg == WM_LBUTTONDOWN => toggle_native_start(),
+        0 if msg == WM_LBUTTONDOWN => toggle_start(),
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
         1.. => {

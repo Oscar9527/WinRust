@@ -463,7 +463,7 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, SystemStartPosition, StartMotion, NoMagnify, NoStartDim }
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, SystemStartPosition, StartMotion, NoMagnify, NoStartDim, NativeStart }
 pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
@@ -476,7 +476,6 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoToasts, "topbar-no-toasts.txt"),
     (Opt::CpuWidget, "topbar-widget-cpu.txt"),
     (Opt::MemWidget, "topbar-widget-memory.txt"),
-    (Opt::NoStore, "topbar-no-store.txt"),
     (Opt::NoAltHover, "topbar-no-alttab-hover.txt"),
     (Opt::ClickPreview, "topbar-click-preview.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
@@ -490,6 +489,7 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::StartMotion, "topbar-start-motion.txt"),
     (Opt::NoMagnify, "topbar-no-magnify.txt"),
     (Opt::NoStartDim, "topbar-no-start-dim.txt"),
+    (Opt::NativeStart, "topbar-native-start.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 25]> = std::sync::OnceLock::new();
 
@@ -2302,7 +2302,11 @@ fn first_button() -> usize {
     usize::from(opt(Opt::ShowStart) == 0)
 }
 
-pub(crate) unsafe fn toggle_native_start() {
+pub(crate) unsafe fn toggle_start() {
+    if opt(Opt::NativeStart) == 0 {
+        win_reveal::toggle_custom(BAR.load(Relaxed) as HWND);
+        return;
+    }
     if win_reveal::panel_foreground() { keys(&[VK_ESCAPE]); } else { keys(&[VK_LWIN]); }
 }
 
@@ -2847,7 +2851,6 @@ fn debounce_mag_target(prev: f32, raw: f32, half_band: f32) -> f32 {
 
 /// Advances macOS hover wave animation for Style::Glass; returns `(cursor_x_in_pill, eased_strength)`.
 unsafe fn step_magnify() -> (f32, f32) {
-    if win_reveal::compact() { return (0.0, 0.0); }
     if !glass_magnify() || opt(Opt::NoMagnify) != 0 {
         MAG_ON.set(false);
         MAG_P.set(0.0);
@@ -2879,7 +2882,7 @@ unsafe fn step_magnify() -> (f32, f32) {
 unsafe fn press(key: i32) {
     let now = now_ms();
     PRESS.set((key, now));
-    if glass_magnify() && key >= 0 && !win_reveal::compact() {
+    if glass_magnify() && key >= 0 {
         BOUNCE.set((key, now));
     }
 }
@@ -6175,7 +6178,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     let l = layout(if is_vert { h } else { pw });
     let (mag_x, mag_s) = if is_vert { (0.0, 0.0) } else { step_magnify() };
     let leads = lead_keys();
-    let icon_limit = if win_reveal::compact() && glass_magnify() { (ph - sc(10)).max(1) } else { i32::MAX };
+    let icon_limit = if win_reveal::height_cap() != i32::MAX && glass_magnify() { (ph - sc(10)).max(1) } else { i32::MAX };
     let base_isz = icon_px().min(l.bw - sc(6)).min(icon_limit) as f32;
 
     let (slot_keys, base_centers, wave) = if !is_vert {
@@ -7487,7 +7490,7 @@ unsafe fn click_from(h: i32, left: bool, mid: bool, pressed_foreground: HWND) {
                 if let Some(ti) = ti { tray_click(ti, left); }
             }
         }
-        0 if left => toggle_native_start(),
+        0 if left => toggle_start(),
         0 => start_menu(),
         1.. => {
             let h = if left {
@@ -7705,7 +7708,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
             let h = HOT.get();
-            if h != NONE && !fly::any_open() && !win_reveal::compact() {
+            if h != NONE && !fly::any_open() {
                 let cx = tip_cx(&bar_layout(hwnd), h);
                 // an app button with windows shows their live previews (#92), anything else its tip
                 if !thumbs::show_preview(h, cx) {
@@ -7739,6 +7742,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
+        WIN_START if !LEGACY_TASKBAR && wp == 1 => win_reveal::toggle_custom(hwnd),
         WIN_START if !LEGACY_TASKBAR => win_reveal::pressed(hwnd),
         WIN_START => win_start_press(hwnd),
         ALT_TAB => alt_tab(wp == 1),
@@ -7941,6 +7945,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if h != NONE {
                 press(h);
             }
+            if msg == WM_RBUTTONDOWN && fly::is_open(fly::Kind::Start) { fly::close_now(); }
             if msg == WM_RBUTTONDOWN && h >= 1 && win_reveal::defer_menu(hwnd, h) {
                 return 0;
             }

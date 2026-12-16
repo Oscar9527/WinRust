@@ -43,25 +43,11 @@ enum Act {
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
     Keyboard,   // the on-screen keyboard button in the Start search field
-    Store,      // the mod store link in Start
     StartAllToggle, // switch between Win11 pinned grid and All apps list
     StartRec(usize), // recommended / frequent app card in Start
     StartUnpin(usize), // hover remove badge on Start pinned tile
     StartPinToggle(usize), // inline pin/unpin button in All apps / search rows
     StartAddFile, // "+ Add" button in Start Pinned header
-}
-
-/// Start's banner: the mod store lives in the search card (rs-launcher), opened on its "mods" page (hotkey id 3).
-unsafe fn open_store() -> bool {
-    let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
-    if h.is_null() {
-        return false;
-    }
-    let mut pid = 0;
-    GetWindowThreadProcessId(h, &mut pid);
-    AllowSetForegroundWindow(pid); // the card must take the keyboard
-    PostMessageW(h, WM_HOTKEY, 3, 0);
-    true
 }
 
 /// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
@@ -118,8 +104,8 @@ fn phy_name(t: i32) -> &'static str {
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
-const ROWS: usize = 11;
-const START_COLS: usize = 6;
+const ROWS: usize = 7;
+const START_COLS: usize = 4;
 const START_ROWS: usize = 3;
 const START_PAGE: usize = START_COLS * START_ROWS;
 
@@ -209,6 +195,7 @@ thread_local! {
     static FLY_DARK_BG: Cell<bool> = const { Cell::new(false) };
     static SEL_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static AUDIO_OUTS: RefCell<Vec<AudioOut>> = const { RefCell::new(Vec::new()) };
+    static GHOST_MOTION: Cell<u32> = const { Cell::new(0) };
     static GHOST_GLASS: Cell<bool> = const { Cell::new(false) };
     static FORCE_GLASS: Cell<bool> = const { Cell::new(false) };
 }
@@ -254,7 +241,7 @@ unsafe fn fly_fonts() -> [HFONT; 8] {
         mk(&face, 12, 400),  // f_small
         mk(&gface, 16, 400), // f_glyph
         mk(&face, 16, 700),  // f_title
-        mk(&face, 11, 400),  // f_tile_app
+        mk(&face, 12, 400),  // f_tile_app
         mk(&face, 13, 600),  // f_semi
         mk(&gface, 11, 400), // f_gs
         mk(&face, 13, 600),  // f_label
@@ -430,7 +417,9 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
     let sh_off_y = sc(5) as f32;
     let sh_sigma = (sc(7) as f32).max(2.5);
     let sh_peak = if dark { 0.38 } else { 0.22 };
+    let start_shell = FLY.get() == Some(Kind::Start);
     let body_alpha = match (clear_mode, dark) {
+        _ if start_shell => 1.0,
         (true, true) => 0.72,
         (false, true) => 0.80,
         (true, false) => 0.74,
@@ -451,6 +440,7 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
             } else {
                 0.38 * (1.0 - vt) + 0.48 * vt
             };
+            let frost_w = if start_shell { 0.79 } else { frost_w };
             let sheen = (1.0 - vt / 0.28).clamp(0.0, 1.0);
             let sheen_add = if dark { 14.0 * sheen * sheen } else { 10.0 * sheen * sheen };
             let row = (y * win_w) as usize;
@@ -1275,9 +1265,9 @@ fn resolve_pinned_indices(apps: &[(String, String)], pinned: &[String]) -> Vec<u
 fn start_slot_rect(slot_i: usize) -> (i32, i32, i32, i32) {
     let col = (slot_i % START_COLS) as i32;
     let row = (slot_i / START_COLS) as i32;
-    let left = 27 + col * 92;
-    let top = 104 + row * 94;
-    (left, top, left + 86, top + 88)
+    let left = 24 + col * 96;
+    let top = 108 + row * 96;
+    (left, top, left + 90, top + 90)
 }
 
 /// True when Start grid drag moved far enough to count as a reorder rather than a launch click.
@@ -1287,7 +1277,7 @@ fn start_dragging(g: (usize, (i32, i32), (i32, i32))) -> bool {
 
 /// Returns the valid index in `PINNED` (`scroll + slot_i < count`) beneath client coordinates `(mx, my)`.
 fn start_slot_under(mx: i32, my: i32, count: usize, scroll: usize) -> Option<usize> {
-    if count == 0 || my < sc(98) || my > sc(390) {
+    if count == 0 || mx < sc(18) || mx > sc(408) || my < sc(104) || my > sc(396) {
         return None;
     }
     for slot_i in 0..START_PAGE {
@@ -1300,13 +1290,13 @@ fn start_slot_under(mx: i32, my: i32, count: usize, scroll: usize) -> Option<usi
             return Some(idx);
         }
     }
-    let col = ((mx - sc(27)) / sc(92)).clamp(0, START_COLS as i32 - 1) as usize;
-    let row = ((my - sc(104)) / sc(94)).clamp(0, START_ROWS as i32 - 1) as usize;
+    let col = ((mx - sc(24)) / sc(96)).clamp(0, START_COLS as i32 - 1) as usize;
+    let row = ((my - sc(108)) / sc(96)).clamp(0, START_ROWS as i32 - 1) as usize;
     let idx = scroll + row * START_COLS + col;
     if idx < count { Some(idx) } else { Some(count - 1) }
 }
 
-/// Picks up to 4 frequent / recommended apps for the lower 2x2 section of Win11 Start.
+/// Pick up to four apps for the frequent column, excluding pinned items.
 fn start_recommended_indices(
     apps: &[(String, String)],
     exclude: &[usize],
@@ -1408,7 +1398,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Audio => (QUICK_W, audio_rows_h()),
         Kind::Cal => (330, CAL_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
-        Kind::Start => (600, 640),
+        Kind::Start => (704, 464),
         Kind::Menu => (MW, menu_rows().1),
     }
 }
@@ -1713,21 +1703,15 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                     }
                     let (left, top, right, bottom) = start_slot_rect(slot_i);
                     v.push((r(left, top, right, bottom), Act::App(s + slot_i)));
-                    v.push((r(left + 64, top + 4, left + 82, top + 22), Act::StartUnpin(s + slot_i)));
+                    v.push((r(right - 22, top + 4, right - 4, top + 22), Act::StartUnpin(s + slot_i)));
                 }
                 let recs = start_recommended_list();
                 for idx in 0..recs.len().min(4) {
-                    let col = (idx % 2) as i32;
-                    let row = (idx / 2) as i32;
-                    let left = 27 + col * 280;
-                    let top = 426 + row * 70;
-                    v.push((r(left, top, left + 266, top + 58), Act::StartRec(idx)));
+                    let top = 109 + idx as i32 * 72;
+                    v.push((r(438, top, w - 24, top + 62), Act::StartRec(idx)));
                 }
-                v.push((r(w - 196, 71, w - 124, 97), Act::StartAddFile));
-                v.push((r(w - 118, 71, w - 24, 97), Act::StartAllToggle));
-                if crate::opt(crate::Opt::NoStore) == 0 {
-                    v.push((r(w - 118, 393, w - 24, 419), Act::Store));
-                }
+                v.push((r(320, 72, 401, 98), Act::StartAddFile));
+                v.push((r(w - 146, 18, w - 24, 60), Act::StartAllToggle));
             } else {
                 let f = filtered();
                 let s = SCROLL.get();
@@ -1746,15 +1730,14 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 drop(apps);
                 if QUERY.with_borrow(|q| q.is_empty()) {
                     v.push((r(w - 104, 69, w - 24, 95), Act::StartAllToggle));
-                } else if crate::opt(crate::Opt::NoStore) == 0 {
-                    v.push((r(w - 118, 69, w - 24, 95), Act::Store));
                 }
             }
             v.extend((0..4u8).map(|i| {
                 let left = w - 24 - 4 * 40 + 40 * i as i32;
                 (r(left, h - 47, left + 36, h - 11), Act::Power(i))
             }));
-            v.push((r(w - 60, 22, w - 28, 54), Act::Keyboard));
+            let end = if start_view_is_grid() { w - 158 } else { w - 24 };
+            v.push((r(end - 40, 22, end - 6, 56), Act::Keyboard));
             v
         }
     }
@@ -1907,7 +1890,8 @@ pub fn context_menu(x: i32) {
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
     let h = FH.replace(null_mut());
-    FLY.set(None);
+    let was_start = FLY.replace(None) == Some(Kind::Start);
+    if was_start { unsafe { win_reveal::close_backdrop(); } }
     START_GRAB.set(None);
     IN_DIALOG.set(false);
     if h.is_null() {
@@ -1930,7 +1914,11 @@ pub fn close() {
         } else {
             GHOST_GLASS.set(false);
         }
+        let motion = if was_start { opt(Opt::StartMotion) } else { 0 };
+        GHOST_MOTION.set(motion);
         GHOST.set((h, now_ms(), FIN.get()));
+        if motion == 2 { kill_ghost(); return; }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_TRANSPARENT as isize);
         KillTimer(h, 1);
         KillTimer(h, 2);
         SetTimer(h, 3, 15, None);
@@ -1958,7 +1946,7 @@ unsafe fn anim_step(hw: HWND) {
     if hw == g {
         let t = (now.saturating_sub(gt0) as f32 / 150.0).min(1.0);
         let q = t * t;
-        let gy = gpos.1 + (q * sc(10) as f32) as i32;
+        let gy = gpos.1 + if GHOST_MOTION.get() == 0 { (q * sc(12) as f32) as i32 } else { 0 };
         if GHOST_GLASS.get() {
             let a = ((1.0 - q) * 255.0).round().clamp(0.0, 255.0) as u8;
             GHOST_DIB.with_borrow(|gd| commit_fly_dib(hw, Some(POINT { x: gpos.0, y: gy }), gd, a));
@@ -1970,10 +1958,17 @@ unsafe fn anim_step(hw: HWND) {
             kill_ghost();
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
+        let start = is_open(Kind::Start);
+        let motion = if start { opt(Opt::StartMotion) } else { 0 };
+        let t = if motion == 2 { 1.0 } else { (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0) };
         let p = 1.0 - (1.0 - t).powi(3);
         let (x, y) = FIN.get();
-        let dy = if t >= 1.0 { 0 } else { ((1.0 - p) * sc(14) as f32) as i32 };
+        if start && !PREVIEW.load(Relaxed) { win_reveal::custom_backdrop(p); }
+        let dy = if motion != 0 { 0 } else if start {
+            // A small overshoot settles back at the exact hit-test origin.
+            let tail = 1.0 - t;
+            (tail * tail * (1.8 * tail - 0.8) * sc(36) as f32).round() as i32
+        } else { ((1.0 - p) * sc(14) as f32).round() as i32 };
         if fly_glass() {
             let a = if t >= 1.0 { 255 } else { (p * 255.0).round().clamp(1.0, 255.0) as u8 };
             FLY_ALPHA.set(a);
@@ -2140,15 +2135,28 @@ pub fn toggle(k: Kind) {
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         let pad = fly_pad();
+        let (x, fy) = if k == Kind::Start {
+            let (l, t, r, b) = usable_screen();
+            let bottom = if at_top() || vert() { b - sc(12) } else { b - dock_gap() - sc(106).max(bar_h() + sc(40)) };
+            let top = t + if at_top() && !vert() { dock_gap() + sc(106) } else { sc(12) };
+            let y = if opt(Opt::SystemStartPosition) == 0 { (t + b - h) / 2 } else if at_top() { top } else { bottom - h };
+            ((l + r - w) / 2, y.min(bottom - h).max(top.min(b - h - sc(8))).max(t))
+        } else { (x, fy) };
         let (win_x, win_y, win_w, win_h) = (x - pad, fy - pad, w + 2 * pad, h + 2 * pad);
+        let motion = if k == Kind::Start { opt(Opt::StartMotion) } else { 0 };
+        let lift = if motion == 0 { sc(if k == Kind::Start { 36 } else { 14 }) } else { 0 };
         FIN.set((win_x, win_y));
         T0.set(now_ms());
         let glass_mode = fly_glass();
         if glass_mode {
             capture_fly_backdrop(win_x, win_y, win_w, win_h);
-            FLY_ALPHA.set(if PREVIEW.load(Relaxed) { 255 } else { 16 });
+            FLY_ALPHA.set(if PREVIEW.load(Relaxed) || motion == 2 { 255 } else { 16 });
         }
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, win_x, win_y + sc(14), win_w, win_h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, win_x, win_y + lift, win_w, win_h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        if hw.is_null() {
+            if k == Kind::Start { keys(&[VK_CONTROL, VK_ESCAPE]); }
+            return;
+        }
         if !glass_mode {
             SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
             SetWindowRgn(hw, CreateRoundRectRgn(0, 0, win_w + 1, win_h + 1, rr(16), rr(16)), 1);
@@ -2165,16 +2173,17 @@ pub fn toggle(k: Kind) {
         if glass_mode {
             paint_hwnd_dib(hw, k);
             FLY_DIB.with_borrow(|fd| {
-                commit_fly_dib(hw, Some(POINT { x: win_x, y: win_y + sc(14) }), fd, FLY_ALPHA.get().max(1));
+                commit_fly_dib(hw, Some(POINT { x: win_x, y: win_y + lift }), fd, FLY_ALPHA.get().max(1));
             });
         }
+        T0.set(now_ms());
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
         if k == Kind::Start {
             place_ime(hw);
         }
         SetTimer(hw, 1, 1000, None);
-        SetTimer(hw, 3, 15, None);
+        if motion == 2 || SetTimer(hw, 3, 15, None) == 0 { T0.set(now_ms().saturating_sub(220)); anim_step(hw); }
     }
 }
 
@@ -2266,7 +2275,7 @@ unsafe fn app_menu_for_idx(hw: HWND, ai: usize, x: i32, y: i32) {
         }
         4 => {
             start_toggle(&path);
-            let max_s = start_pinned_list().len().saturating_sub(START_PAGE);
+            let max_s = start_pinned_list().len().saturating_sub(START_PAGE).div_ceil(START_COLS) * START_COLS;
             SCROLL.set(SCROLL.get().min(max_s));
             return; // stay open, the list just changed
         }
@@ -2377,13 +2386,6 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             close();
         }
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
-        Act::Store => {
-            if open_store() {
-                close();
-            } else {
-                note(t!("Магазин модов работает вместе с поиском rust-search: установите его в WinRust", "The mod store comes with rust-search: install it from WinRust", ja: "MOD ストアは rust-search と一緒に動作します: WinRust でインストールしてください", pt: "A loja de mods vem com o rust-search: instale-o pela WinRust", zh: "模组商店需要 rust-search：请在 WinRust 中安装"));
-            }
-        }
         Act::CalPrev | Act::CalNext => {
             let (mut y, mut m) = CAL.get();
             m += if a == Act::CalNext { 1 } else { -1 };
@@ -2469,7 +2471,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             if !removed {
                 start_pin_remove_at(i);
             }
-            let max_s = start_pinned_list().len().saturating_sub(START_PAGE);
+            let max_s = start_pinned_list().len().saturating_sub(START_PAGE).div_ceil(START_COLS) * START_COLS;
             SCROLL.set(SCROLL.get().min(max_s));
         }
         Act::StartPinToggle(i) => {
@@ -2663,6 +2665,18 @@ unsafe fn paint_to_dib(wdc: HDC, k: Kind) -> bool {
     let _pargb_guard = PargbGuard::enter();
     let _frame_gp_guard = FrameGpGuard;
     render_fly_contents(dc, k, true, pad);
+    // GDI fallback drawing (notably without GDI+ at startup) can clear the
+    // alpha byte. Restore opacity only inside the solid body, never its rim.
+    drop(_frame_gp_guard);
+    if k == Kind::Start {
+        GdiFlush();
+        let body = std::slice::from_raw_parts_mut(bits, (win_w * win_h) as usize);
+        for row in body.chunks_exact_mut(win_w as usize).skip((pad + sc(22)) as usize).take(sc(h - 44) as usize) {
+            for pixel in &mut row[(pad + 1) as usize..(win_w - pad - 1) as usize] {
+                if *pixel >> 24 == 0 { *pixel |= 0xff00_0000; }
+            }
+        }
+    }
     true
 }
 
@@ -3379,16 +3393,17 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
         }
         Kind::Start => {
             // Top search capsule
-            let search_rc = rp(24, 20, w - 24, 56);
-            card_surface(dc, search_rc, card, sc(36), false);
+            let search_end = if start_view_is_grid() { w - 158 } else { w - 24 };
+            let search_rc = rp(24, 18, search_end, 60);
+            card_surface(dc, search_rc, card, sc(26), false);
             SelectObject(dc, f_glyph);
-            text(dc, "\u{E721}", rp(34, 20, 62, 56), ink_dim, DT_CENTER);
+            text(dc, "\u{E721}", rp(34, 18, 62, 60), ink_acc, DT_CENTER);
             SelectObject(dc, f_txt);
             let q = QUERY.with_borrow(|q| q.clone());
             if q.is_empty() {
-                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), rp(71, 20, w - 68, 56), ink_dim, DT_LEFT);
+                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "搜索应用"), rp(71, 18, search_end - 46, 60), ink_dim, DT_LEFT);
             } else {
-                text(dc, &q, rp(68, 20, w - 68, 56), if SELALL.get() { ink_acc } else { ink_text }, DT_LEFT);
+                text(dc, &q, rp(68, 18, search_end - 46, 60), if SELALL.get() { ink_acc } else { ink_text }, DT_LEFT);
             }
             let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if !q.is_empty() {
@@ -3414,12 +3429,12 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             if is_grid {
                 // Header: Pinned (+ page badge) + Add + All apps buttons
                 SelectObject(dc, f_title);
-                text(dc, t!("Закреплённые", "Pinned", ja: "ピン留め済み", pt: "Fixado", zh: "已固定"), rp(27, 70, 120, 96), ink_text, DT_LEFT);
+                text(dc, t!("Закреплённые", "Pinned", ja: "ピン留め済み", pt: "Fixado", zh: "已固定"), rp(27, 72, 230, 98), ink_text, DT_LEFT);
                 let total_pages = active_list.len().div_ceil(START_PAGE).max(1);
                 if total_pages > 1 {
                     let cur_page = (SCROLL.get() / START_PAGE) + 1;
                     SelectObject(dc, f_small);
-                    text(dc, &format!("{cur_page}/{total_pages}"), rp(96, 72, 160, 96), ink_dim, DT_LEFT);
+                    text(dc, &format!("{cur_page}/{total_pages}"), rp(235, 72, 309, 98), ink_dim, DT_LEFT);
                 }
                 if let Some((fr, fa)) = rs.iter().find(|(_, a)| *a == Act::StartAddFile) {
                     let frp = shift(*fr, pad);
@@ -3430,17 +3445,17 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                 }
                 if let Some((ar, aa)) = rs.iter().find(|(_, a)| *a == Act::StartAllToggle) {
                     let arp = shift(*ar, pad);
-                    card_surface(dc, arp, card, sc(14), false);
-                    g(*aa, inset(arp, 1), card, rgb(255, 255, 255), sc(13));
+                    fill(dc, arp, rgb(38, 101, 209), sc(25));
+                    g(*aa, inset(arp, 1), rgb(38, 101, 209), rgb(54, 126, 237), sc(24));
                     SelectObject(dc, f_small);
-                    text(dc, t!("Все приложения ›", "All apps ›", ja: "すべてのアプリ ›", pt: "Todos os apps ›", zh: "所有应用 ›"), arp, ink_text, DT_CENTER);
+                    text(dc, t!("Все приложения ›", "All apps ›", ja: "すべてのアプリ ›", pt: "Todos os apps ›", zh: "所有应用  ›"), arp, rgb(255, 255, 255), DT_CENTER);
                 }
 
                 if active_list.is_empty() {
                     SelectObject(dc, f_txt);
-                    text(dc, t!("Здесь пока пусто", "Nothing pinned yet", ja: "まだピン留めされていません", pt: "Nada fixado ainda", zh: "暂无已固定应用"), rp(27, 130, w - 27, 160), ink_text, DT_LEFT);
+                    text(dc, t!("Здесь пока пусто", "Nothing pinned yet", ja: "まだピン留めされていません", pt: "Nada fixado ainda", zh: "暂无已固定应用"), rp(27, 130, 401, 160), ink_text, DT_LEFT);
                     SelectObject(dc, f_small);
-                    text(dc, t!("Нажмите «+ Добавить» или перейдите в «Все приложения»", "Click + Add or open All apps to pin", ja: "「+ 追加」または「すべてのアプリ」からピン留め", pt: "Clique em + Adicionar ou abra Todos os apps", zh: "点击「+ 添加」、拖放文件到此处，或在「所有应用」固定"), rp(27, 162, w - 27, 188), ink_dim, DT_LEFT);
+                    text(dc, t!("Нажмите «+ Добавить» или перейдите в «Все приложения»", "Click + Add or open All apps to pin", ja: "「+ 追加」または「すべてのアプリ」からピン留め", pt: "Clique em + Adicionar ou abra Todos os apps", zh: "点击「+ 添加」、拖放文件到此处，或在「所有应用」固定"), rp(27, 162, 401, 188), ink_dim, DT_LEFT);
                 } else {
                     let drag_state = START_GRAB.get().filter(|&g| start_dragging(g));
                     let hover_dst = drag_state.and_then(|(src, _, cur)| start_slot_under(cur.0, cur.1, active_list.len(), SCROLL.get()).filter(|&d| d != src));
@@ -3495,9 +3510,10 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                         if sel {
                             fill(dc, RECT { left: rcp.left + sc(26), top: rcp.bottom - sc(4), right: rcp.right - sc(26), bottom: rcp.bottom - sc(2) }, ink_acc, sc(2));
                         }
-                        let ic_sz = sc(36);
+                        let hover = hv(4_000_000 + i as i32, hot(*a) && drag_state.is_none());
+                        let ic_sz = sc(36) + (sc(4) as f32 * hover) as i32;
                         let ix = (rcp.left + rcp.right - ic_sz) / 2;
-                        let iy = rcp.top + sc(10);
+                        let iy = rcp.top + sc(10) - (sc(5) as f32 * hover) as i32;
                         let ic = start_tile_icon(&app.1);
                         if !ic.is_null() {
                             draw_icon(dc, ix, iy, ic, ic_sz);
@@ -3551,28 +3567,22 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                     }
                 }
 
-                // Divider + Recommended / Frequent section (2x2 cards)
-                let mid_sep = rp(27, 386, w - 27, 387);
+                // Keep the frequent list beside the grid so the menu stays clear of the Dock.
+                let mid_sep = rp(419, 80, 420, 391);
                 if glass_mode {
                     fill_a(dc, mid_sep, ink_text, 28, 0);
                 } else {
                     fill(dc, mid_sep, pal().line, 0);
                 }
                 SelectObject(dc, f_title);
-                text(dc, t!("Рекомендуем", "Recommended", ja: "おすすめ", pt: "Recomendado", zh: "常用应用"), rp(27, 393, 300, 419), ink_text, DT_LEFT);
-                if let Some((sr, sa)) = rs.iter().find(|(_, a)| *a == Act::Store) {
-                    let srp = shift(*sr, pad);
-                    card_surface(dc, srp, card, sc(14), false);
-                    g(*sa, inset(srp, 1), card, rgb(255, 255, 255), sc(13));
-                    SelectObject(dc, f_small);
-                    text(dc, t!("Магазин ›", "Mod store ›", ja: "ストア ›", pt: "Loja ›", zh: "模组商店 ›"), srp, ink_acc, DT_CENTER);
-                }
+                text(dc, t!("Рекомендуем", "Recommended", ja: "おすすめ", pt: "Recomendado", zh: "常用应用"), rp(440, 72, w - 24, 98), ink_text, DT_LEFT);
+
                 for (rc, a) in &rs {
                     let Act::StartRec(idx) = *a else { continue };
                     let Some(app) = rec_list.get(idx).and_then(|&ai| apps.get(ai)) else { continue };
                     let rcp = shift(*rc, pad);
-                    card_surface(dc, rcp, card, sc(12), false);
-                    g(*a, inset(rcp, 1), card, rgb(255, 255, 255), sc(11));
+                    card_surface(dc, rcp, card, sc(24), false);
+                    g(*a, inset(rcp, 1), card, rgb(255, 255, 255), sc(22));
                     let ic = start_tile_icon(&app.1);
                     let ic_sz = sc(32);
                     let ix = rcp.left + sc(12);
@@ -3605,13 +3615,6 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                     }
                 } else {
                     text(dc, t!("Результаты поиска", "Search results", ja: "検索結果", pt: "Resultados", zh: "搜索结果"), rp(27, 69, 320, 95), ink_text, DT_LEFT);
-                    if let Some((sr, sa)) = rs.iter().find(|(_, a)| *a == Act::Store) {
-                        let srp = shift(*sr, pad);
-                        card_surface(dc, srp, card, sc(14), false);
-                        g(*sa, inset(srp, 1), card, rgb(255, 255, 255), sc(13));
-                        SelectObject(dc, f_small);
-                        text(dc, t!("Магазин ›", "Mod store ›", ja: "ストア ›", pt: "Loja ›", zh: "模组商店 ›"), srp, ink_acc, DT_CENTER);
-                    }
                 }
 
                 if active_list.is_empty() {
@@ -3884,6 +3887,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let pad = fly_pad();
     let (mx, my) = (x - pad, y - pad);
     match msg {
+        WM_CLOSE if k == Kind::Start => {
+            close_now();
+            return 0;
+        }
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
@@ -4060,7 +4067,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 Kind::Quick | Kind::Audio => add_volume(if up { 2 } else { -2 }),
                 Kind::Start => {
                     if start_view_is_grid() {
-                        let max_s = start_pinned_list().len().saturating_sub(START_PAGE);
+                        let max_s = start_pinned_list().len().saturating_sub(START_PAGE).div_ceil(START_COLS) * START_COLS;
                         SCROLL.set(if up { SCROLL.get().saturating_sub(START_COLS) } else { (SCROLL.get() + START_COLS).min(max_s) });
                     } else {
                         let max_s = filtered().len().saturating_sub(ROWS);
@@ -4451,6 +4458,19 @@ mod start_grid_tests {
     }
 
     #[test]
+    fn start_grid_and_frequent_apps_leave_room_for_the_footer() {
+        let (width, height) = super::size(super::Kind::Start);
+        for slot in 0..super::START_PAGE {
+            let (l, t, r, b) = super::start_slot_rect(slot);
+            assert!(l > 0 && t >= 100 && r < 419 && b < height - 56);
+            assert_eq!(super::start_slot_under(super::sc(l + 12), super::sc(t + 12), super::START_PAGE, 0), Some(slot));
+        }
+        assert!(width - 24 - 438 >= 220);
+        assert!(109 + 3 * 72 + 62 < height - 56);
+        assert_eq!(super::start_slot_under(super::sc(450), super::sc(118), 12, 0), None);
+    }
+
+    #[test]
     fn start_grid_navigation_moves_within_bounds() {
         assert_eq!(start_grid_move(0, 14, 6, VK_LEFT as u32), 0);
         assert_eq!(start_grid_move(0, 14, 6, VK_RIGHT as u32), 1);
@@ -4501,7 +4521,7 @@ mod start_grid_tests {
             FLY_DIB.with_borrow(|fd| {
                 assert_eq!((fd.w, fd.h), (sw, sh), "FLY_DIB must match Start window size");
                 let pxs = std::slice::from_raw_parts(fd.bits, (sw * sh) as usize);
-                // Far-right edge (col 580 in 600px body + pad) & bottom power bar (row 610 + pad) must be non-transparent
+                // Both the right column and bottom power bar must remain visible.
                 let right_px = pxs[(200 * sw + (sw - 40)) as usize];
                 let bot_px = pxs[((sh - 30) * sw + (sw / 2)) as usize];
                 assert!((right_px >> 24) > 100, "right region alpha={}", right_px >> 24);

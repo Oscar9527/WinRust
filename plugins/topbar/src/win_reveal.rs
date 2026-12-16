@@ -1,4 +1,4 @@
-//! Observe a lone Windows key without consuming it or replacing system shortcuts.
+//! Route a lone Windows key to the selected menu. Pass system chords through.
 use super::*;
 
 #[derive(Default)]
@@ -40,7 +40,6 @@ thread_local! {
     static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
     static SHADE: Cell<HWND> = const { Cell::new(null_mut()) };
     static SHADOW: Cell<HWND> = const { Cell::new(null_mut()) };
-    static COMPACT: Cell<bool> = const { Cell::new(false) };
     static HEIGHT: Cell<i32> = const { Cell::new(i32::MAX) };
 }
 
@@ -52,27 +51,11 @@ fn available_height(bottom: i32, menu_bottom: i32, gap: i32, margin: i32, minimu
     (bottom - menu_bottom - gap - margin).max(minimum)
 }
 
-pub(super) fn compact() -> bool {
-    COMPACT.get()
-}
-
-// Clear animation and stale hit regions immediately, even if the bar fits.
-unsafe fn set_compact(bar: HWND, value: bool) {
-    if COMPACT.replace(value) == value {
-        return;
-    }
-    MAG_P.set(0.0);
-    MAG_T.set(0.0);
-    LAST_WAVE.set(None);
-    BOUNCE.set((i32::MIN, 0));
-    if bar.is_null() {
-        return;
-    }
-    if value {
-        hide_tip(bar);
-        thumbs::hide_preview();
-    }
-    InvalidateRect(bar, null(), 0);
+pub(super) unsafe fn toggle_custom(bar: HWND) {
+    hide_tip(bar);
+    thumbs::hide_preview();
+    fly::toggle(fly::Kind::Start);
+    fs_update(bar);
 }
 
 pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -91,7 +74,13 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
         let reveal = state.event(key, down, modified);
         CHORD.set(state);
         if reveal {
-            PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() && opt(Opt::NativeStart) == 0 && win_release(key) {
+                // The injected release has no held key in CHORD and passes through.
+                PostMessageW(bar, WIN_START, 1, 0);
+                return 1;
+            }
+            PostMessageW(bar, WIN_START, 0, 0);
         }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
@@ -307,6 +296,18 @@ unsafe fn overlay(area: RECT, style: u32) -> HWND {
 }
 
 // The shade never takes input. Only its opacity changes during opening.
+pub(super) unsafe fn custom_backdrop(progress: f32) {
+    let bar = BAR.load(Relaxed) as HWND;
+    if bar.is_null() || opt(Opt::NoStartDim) != 0 { return; }
+    let (left, top, right, bottom) = usable_screen();
+    shade(bar, RECT { left, top, right, bottom }, (progress * 54.0) as u8);
+}
+
+pub(super) unsafe fn close_backdrop() {
+    let w = SHADE.replace(null_mut());
+    if !w.is_null() { DestroyWindow(w); }
+}
+
 unsafe fn shade(bar: HWND, area: RECT, alpha: u8) {
     if opt(Opt::NoStartDim) != 0 || alpha == 0 {
         return;
@@ -492,7 +493,7 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
             SetTimer(bar, RESTORE_TIMER, 300, None);
         }
     }
-    let reveal = menu || now_ms() < UNTIL.get();
+    let reveal = menu || fly::is_open(fly::Kind::Start) || now_ms() < UNTIL.get();
     let bounds = if menu {
         visible_panel(fg).map(|(_, r)| r)
     } else {
@@ -510,12 +511,6 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
         i32::MAX
     };
     let changed = HEIGHT.replace(cap) != cap;
-    // Keep the wave when there is space above the Dock for its full overhang.
-    let clear = menu
-        && !vert()
-        && !at_top()
-        && bounds.is_some_and(|r| usable_screen().3 - r.bottom - dock_gap() >= sc(108));
-    set_compact(bar, reveal && !clear);
     if changed && !bar.is_null() {
         sync_dock_size(bar);
     }
@@ -558,22 +553,19 @@ mod tests {
     }
 
     #[test]
-    fn opening_start_clears_animation_and_hit_regions_but_preserves_hover() {
+    fn revealing_start_keeps_existing_wave_and_bounce() {
         unsafe {
             MAG_ON.set(true);
             MAG_P.set(1.0);
             BOUNCE.set((3, now_ms()));
             LAST_WAVE.set(Some((20.0, 20.0, vec![(3, 40.0, 110.0)])));
-            set_compact(null_mut(), true);
-            assert!(LAST_WAVE.take().is_none());
-            assert_eq!(step_magnify().1, 0.0);
-            assert_eq!(bounce_offset(3), 0);
-            assert!(MAG_ON.get());
-            assert_eq!(BOUNCE.get().0, i32::MIN);
-            set_compact(null_mut(), false);
-            assert!(!compact());
-            assert!(MAG_ON.get());
+            UNTIL.set(now_ms() + 1000);
+            assert!(active(null_mut()));
+            assert!(LAST_WAVE.take().is_some());
+            assert_eq!(MAG_P.get(), 1.0);
+            assert_eq!(BOUNCE.get().0, 3);
             MAG_ON.set(false);
+            UNTIL.set(0);
         }
     }
 
