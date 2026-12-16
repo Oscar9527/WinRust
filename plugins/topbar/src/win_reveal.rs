@@ -1,39 +1,64 @@
 //! Route a lone Windows key to the selected menu. Pass system chords through.
 use super::*;
 
+#[derive(Debug, PartialEq)]
+enum Route {
+    Pass,
+    Hold,
+    Toggle,
+    Shortcut(u16),
+    Native,
+}
+
 #[derive(Default)]
 struct Chord {
     held: u16,
+    custom: bool,
     alone: bool,
 }
 
 impl Chord {
-    fn event(&mut self, key: u16, down: bool, modified: bool) -> bool {
-        if !matches!(key, VK_LWIN | VK_RWIN) {
-            if down {
-                self.alone = false;
-            }
-            return false;
-        }
-        if down {
-            if self.held == 0 {
+    fn event(&mut self, key: u16, down: bool, modified: bool, custom: bool) -> Route {
+        if self.held == 0 {
+            if down && matches!(key, VK_LWIN | VK_RWIN) {
                 self.held = key;
                 self.alone = !modified;
-            } else if self.held != key {
-                self.alone = false;
+                self.custom = custom && !modified;
+                if self.custom {
+                    return Route::Hold;
+                }
             }
-            return false;
+            return Route::Pass;
         }
-        if self.held != key {
-            return false;
+        if key == self.held {
+            if down {
+                return if self.custom {
+                    Route::Hold
+                } else {
+                    Route::Pass
+                };
+            }
+            let old = std::mem::take(self);
+            return if old.custom {
+                Route::Toggle
+            } else if old.alone {
+                Route::Native
+            } else {
+                Route::Pass
+            };
         }
-        self.held = 0;
-        std::mem::take(&mut self.alone)
+        if down {
+            self.alone = false;
+            if std::mem::take(&mut self.custom) {
+                return Route::Shortcut(self.held);
+            }
+        }
+        Route::Pass
     }
 }
 
 thread_local! {
-    static CHORD: Cell<Chord> = const { Cell::new(Chord { held: 0, alone: false }) };
+    static CHORD: Cell<Chord> = const { Cell::new(Chord { held: 0, custom: false, alone: false }) };
     static UNTIL: Cell<u64> = const { Cell::new(0) };
     static SLIDE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -155,42 +180,46 @@ pub(super) unsafe fn toggle_custom(bar: HWND) {
         fs_update(bar);
         return;
     }
-    if SetTimer(bar, OWNER_TIMER, 25, None) != 0 {
+    if panel_foreground() && SetTimer(bar, OWNER_TIMER, 25, None) != 0 {
         REQUEST.set(Some(StartRequest {
             opened: now_ms(),
             dismissed: None,
             guard: click_guard::Guard::begin(),
         }));
-    }
-    if panel_foreground() {
         check_owner(bar);
     } else {
         show_custom(bar);
     }
 }
 
-// Mark an unmodified Win press as used before key-up, even when the shell
-// starts processing the physical release before the replacement is delivered.
-// Do not replay the actual modifier or any shortcut key.
+// Only forward Win once a second key makes this a real shortcut. A lone
+// press never reaches Explorer, including auto-repeat and the final release.
 pub(super) const MASK_TAG: usize = 0x57524d4b;
-unsafe fn mask_start() {
-    let mut tap: [INPUT; 2] = zeroed();
-    for input in &mut tap {
+
+unsafe fn forward_shortcut(win: u16, event: &KBDLLHOOKSTRUCT) -> bool {
+    let mut pair: [INPUT; 2] = zeroed();
+    for input in &mut pair {
         input.r#type = INPUT_KEYBOARD;
-        input.Anonymous.ki.wVk = 0xe8;
         input.Anonymous.ki.dwExtraInfo = MASK_TAG;
     }
-    tap[1].Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(2, tap.as_ptr(), size_of::<INPUT>() as i32);
+    pair[0].Anonymous.ki.wVk = win;
+    pair[0].Anonymous.ki.wScan = if win == VK_LWIN { 0x5b } else { 0x5c };
+    pair[0].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    pair[1].Anonymous.ki.wVk = event.vkCode as u16;
+    pair[1].Anonymous.ki.wScan = event.scanCode as u16;
+    if event.flags & LLKHF_EXTENDED != 0 {
+        pair[1].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    }
+    SendInput(2, pair.as_ptr(), size_of::<INPUT>() as i32) == 2
 }
 
 pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == 0 {
         let event = &*(lp as *const KBDLLHOOKSTRUCT);
-        let key = event.vkCode as u16;
-        if matches!(key, 0xe8 | VK_ESCAPE) && event.dwExtraInfo == MASK_TAG {
+        if event.flags & LLKHF_INJECTED != 0 && event.dwExtraInfo == MASK_TAG {
             return CallNextHookEx(null_mut(), code, wp, lp);
         }
+        let key = event.vkCode as u16;
         let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if down {
             click_guard::new_action();
@@ -200,25 +229,26 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
             && [VK_CONTROL, VK_SHIFT, VK_MENU]
                 .iter()
                 .any(|&k| GetAsyncKeyState(k as i32) < 0);
+        let bar = BAR.load(Relaxed) as HWND;
         let mut state = CHORD.take();
-        let first = down && state.held == 0 && !modified && matches!(key, VK_LWIN | VK_RWIN);
-        let reveal = state.event(key, down, modified);
+        let route = state.event(
+            key,
+            down,
+            modified,
+            !bar.is_null() && opt(Opt::NativeStart) == 0,
+        );
         CHORD.set(state);
-        if first && BAR.load(Relaxed) != 0 && opt(Opt::NativeStart) == 0 {
-            mask_start();
-        }
-        if reveal {
-            let bar = BAR.load(Relaxed) as HWND;
-            if !bar.is_null() && opt(Opt::NativeStart) == 0 {
-                let released = win_release(key);
-                // The injected release has no held key in CHORD and passes through.
+        match route {
+            Route::Hold => return 1,
+            Route::Toggle => {
                 PostMessageW(bar, WIN_START, 1, 0);
-                if released {
-                    return 1;
-                }
-            } else {
+                return 1;
+            }
+            Route::Shortcut(win) if forward_shortcut(win, event) => return 1,
+            Route::Native => {
                 PostMessageW(bar, WIN_START, 0, 0);
             }
+            _ => {}
         }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
@@ -736,18 +766,33 @@ mod tests {
     }
 
     #[test]
-    fn only_a_lone_release_reveals_the_dock() {
+    fn both_edges_and_repeats_of_a_lone_win_stay_out_of_explorer() {
         let mut c = Chord::default();
         for key in [VK_LWIN, VK_RWIN] {
-            assert!(!c.event(key, true, false));
-            assert!(c.event(key, false, false));
-            assert!(!c.event(key, false, false));
-            assert!(!c.event(key, true, true));
-            assert!(!c.event(key, false, false));
-            assert!(!c.event(key, true, false));
-            assert!(!c.event(b'D' as u16, true, false));
-            assert!(!c.event(key, true, false));
-            assert!(!c.event(key, false, false));
+            for _ in 0..100 {
+                assert_eq!(c.event(key, true, false, true), Route::Hold);
+                assert_eq!(c.event(key, true, false, true), Route::Hold);
+                assert_eq!(c.event(key, false, false, true), Route::Toggle);
+                assert_eq!(c.event(key, false, false, true), Route::Pass);
+            }
+        }
+    }
+
+    #[test]
+    fn shortcuts_forward_once_and_native_mode_keeps_both_edges() {
+        let mut c = Chord::default();
+        for key in [VK_LWIN, VK_RWIN] {
+            for other in [VK_SHIFT, VK_CONTROL, VK_TAB, VK_LEFT, b'R' as u16] {
+                assert_eq!(c.event(key, true, false, true), Route::Hold);
+                assert_eq!(c.event(other, true, false, true), Route::Shortcut(key));
+                assert_eq!(c.event(other, true, false, true), Route::Pass);
+                assert_eq!(c.event(other, false, false, true), Route::Pass);
+                assert_eq!(c.event(key, false, false, true), Route::Pass);
+            }
+            assert_eq!(c.event(key, true, true, true), Route::Pass);
+            assert_eq!(c.event(key, false, false, true), Route::Pass);
+            assert_eq!(c.event(key, true, false, false), Route::Pass);
+            assert_eq!(c.event(key, false, false, false), Route::Native);
         }
     }
 

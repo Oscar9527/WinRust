@@ -6499,6 +6499,7 @@ unsafe fn keys(vks: &[u16]) {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        if vks.len() > 1 && vks.contains(&VK_LWIN) { i.Anonymous.ki.dwExtraInfo = win_reveal::MASK_TAG; }
         i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
         SendInput(1, &i, size_of::<INPUT>() as i32);
     };
