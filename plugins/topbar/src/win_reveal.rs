@@ -18,6 +18,13 @@ struct Chord {
 }
 
 impl Chord {
+    // After a desktop switch the release of a forwarded modifier may be lost.
+    // A suppressed Win down, however, is never reflected in async key state.
+    fn reconcile(&mut self, held_in_system: bool) {
+        if !self.custom && !held_in_system {
+            *self = Self::default();
+        }
+    }
     fn event(&mut self, key: u16, down: bool, modified: bool, custom: bool) -> Route {
         if self.held == 0 {
             if down && matches!(key, VK_LWIN | VK_RWIN) {
@@ -81,6 +88,7 @@ pub(super) const OWNER_TIMER: usize = 44;
 #[derive(Clone, Copy)]
 struct StartRequest {
     opened: u64,
+    shell_seen: Option<u64>,
     dismissed: Option<u64>,
     guard: Option<click_guard::Guard>,
 }
@@ -128,17 +136,39 @@ pub(super) unsafe fn check_owner(bar: HWND) {
     let fg = GetForegroundWindow();
     let shell = !fg.is_null() && is_start(&exe_of(fg));
     let unchanged = opt(Opt::NativeStart) == 0 && request.guard.is_some_and(|g| g.unchanged());
+    // Start can own the foreground before its content accepts Escape.
+    // Wait for a stable shell panel, still cancelling on any new action.
+    let age = now.saturating_sub(request.opened);
+    if !shell && request.dismissed.is_none() {
+        request.shell_seen = None;
+    } else if shell && unchanged && age < 650 {
+        request.shell_seen.get_or_insert(now);
+    }
+    // Bound the time to claim a conflict separately from the time to resolve it.
+    let elapsed = now.saturating_sub(request.shell_seen.unwrap_or(request.opened));
     match resolve_start(
-        now.saturating_sub(request.opened),
+        elapsed,
         request.dismissed.map(|t| now.saturating_sub(t)),
         shell,
         unchanged,
     ) {
         Action::Stop => {
+            if shell {
+                click_status::event(if unchanged {
+                    "start-timeout"
+                } else {
+                    "start-new-action"
+                });
+            }
             KillTimer(bar, OWNER_TIMER);
             return;
         }
         Action::Dismiss => {
+            if elapsed < 220 {
+                REQUEST.set(Some(request));
+                return;
+            }
+            click_status::event("start-shell-dismiss");
             fly::yield_to_shell();
             if GetForegroundWindow() != fg {
                 KillTimer(bar, OWNER_TIMER);
@@ -161,6 +191,7 @@ pub(super) unsafe fn check_owner(bar: HWND) {
         Action::Reopen if !fg.is_null() => {
             KillTimer(bar, OWNER_TIMER);
             if !fly::any_open() && !panel_foreground() {
+                click_status::event("start-reopen");
                 show_custom(bar);
             }
             return;
@@ -171,6 +202,7 @@ pub(super) unsafe fn check_owner(bar: HWND) {
 }
 
 pub(super) unsafe fn toggle_custom(bar: HWND) {
+    click_status::event("start-toggle");
     let waiting = REQUEST
         .take()
         .is_some_and(|r| r.dismissed.is_some() && r.guard.is_some_and(|g| g.unchanged()));
@@ -180,12 +212,16 @@ pub(super) unsafe fn toggle_custom(bar: HWND) {
         fs_update(bar);
         return;
     }
-    if panel_foreground() && SetTimer(bar, OWNER_TIMER, 25, None) != 0 {
+    // Keep ownership even if Explorer takes focus after the first frame.
+    if SetTimer(bar, OWNER_TIMER, 25, None) != 0 {
         REQUEST.set(Some(StartRequest {
             opened: now_ms(),
+            shell_seen: None,
             dismissed: None,
             guard: click_guard::Guard::begin(),
         }));
+    }
+    if panel_foreground() {
         check_owner(bar);
     } else {
         show_custom(bar);
@@ -221,6 +257,11 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
         }
         let key = event.vkCode as u16;
         let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        // Reserved mask taps used by other hotkey tools are not shortcuts.
+        // Leave real keys (including IME text and accessibility input) alone.
+        if event.flags & LLKHF_INJECTED != 0 && matches!(key, 0 | 0xe8 | 0xff) {
+            return CallNextHookEx(null_mut(), code, wp, lp);
+        }
         if down {
             click_guard::new_action();
         }
@@ -231,6 +272,9 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
                 .any(|&k| GetAsyncKeyState(k as i32) < 0);
         let bar = BAR.load(Relaxed) as HWND;
         let mut state = CHORD.take();
+        if down && matches!(key, VK_LWIN | VK_RWIN) && state.held != 0 && !state.custom {
+            state.reconcile(GetAsyncKeyState(state.held as i32) < 0);
+        }
         let route = state.event(
             key,
             down,
@@ -657,6 +701,9 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
     let fg = GetForegroundWindow();
     let menu = !fg.is_null() && is_start(&exe_of(fg));
     if menu {
+        if START.get() != fg {
+            click_status::event("start-shell-foreground");
+        }
         fly::yield_to_shell();
     }
     let previous = START.replace(if menu { fg } else { null_mut() });
@@ -766,6 +813,15 @@ mod tests {
     }
 
     #[test]
+    fn late_shell_after_initial_custom_frame_is_dismissed_only_once() {
+        assert_eq!(resolve_start(0, None, false, true), Action::Observe);
+        assert_eq!(resolve_start(395, None, true, true), Action::Dismiss);
+        assert_eq!(resolve_start(575, Some(180), true, true), Action::Observe);
+        assert_eq!(resolve_start(600, Some(205), false, true), Action::Reopen);
+        assert_eq!(resolve_start(395, None, true, false), Action::Stop);
+    }
+
+    #[test]
     fn both_edges_and_repeats_of_a_lone_win_stay_out_of_explorer() {
         let mut c = Chord::default();
         for key in [VK_LWIN, VK_RWIN] {
@@ -776,6 +832,20 @@ mod tests {
                 assert_eq!(c.event(key, false, false, true), Route::Pass);
             }
         }
+    }
+
+    #[test]
+    fn missing_shortcut_release_does_not_leak_the_next_win_to_explorer() {
+        let mut c = Chord::default();
+        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Hold);
+        c.reconcile(false);
+        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Hold);
+        assert_eq!(c.event(VK_TAB, true, false, true), Route::Shortcut(VK_LWIN));
+        c.reconcile(true);
+        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Pass);
+        c.reconcile(false);
+        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Hold);
+        assert_eq!(c.event(VK_LWIN, false, false, true), Route::Toggle);
     }
 
     #[test]

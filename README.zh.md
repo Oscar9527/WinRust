@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · v1.0.7**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · v1.0.8**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。玻璃样式使用 Windows 实时模糊，覆盖中间和圆弧两端。桌面和文件管理器继续由 Windows 管理。
 

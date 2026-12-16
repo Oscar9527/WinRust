@@ -8257,12 +8257,12 @@ fn main() {
                 // Windows silently drops a low-level hook that once answers too slowly (busy boot), leaving Win+R, Start and
                 // Alt+Tab dead with no explorer to fall back on: set it again now and then. Callbacks run only inside
                 // GetMessageW on this thread, so swapping here never delivers a key twice.
-                SetTimer(null_mut(), 0, 30_000, None);
+                let refresh_hook = SetTimer(null_mut(), 0, 30_000, None);
                 let mut m: MSG = zeroed();
                 click_guard::ready();
                 while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
                     if click_guard::dispatch(&m) { continue; }
-                    if m.message == WM_TIMER {
+                    if m.message == WM_TIMER && refresh_hook != 0 && m.wParam == refresh_hook {
                         let new = SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0);
                         if !new.is_null() {
                             if !hook.is_null() {
