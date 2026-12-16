@@ -340,7 +340,7 @@ unsafe fn bar_x_w() -> (i32, i32) {
         let (gap_u, max_bw_u) = icon_spacing_metrics(icon_compact_pct(), glass_magnify(), i18n::style::bar_size());
         let gap = sc(gap_u);
         let max_bw = sc(max_bw_u);
-        let total_n = primary_n().saturating_sub(1) as i32 + lead_keys().len() as i32;
+        let total_n = primary_n().saturating_sub(first_button()) as i32 + lead_keys().len() as i32;
         let icons_w = (total_n * (max_bw + gap) - gap).max(0);
         let right_w = sc(6)
             + end_pad
@@ -463,8 +463,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar }
-pub(crate) const OPTS: [(Opt, &str); 20] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, SystemStartPosition, StartMotion, NoMagnify, NoStartDim }
+pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -485,10 +485,15 @@ pub(crate) const OPTS: [(Opt, &str); 20] = [
     (Opt::DockGap, "topbar-dock-gap.txt"),
     (Opt::IconCompact, "topbar-icon-compact.txt"),
     (Opt::ShowWindowsBar, "topbar-show-windows-bar.txt"),
+    (Opt::ShowStart, "topbar-show-start.txt"),
+    (Opt::SystemStartPosition, "topbar-system-start-position.txt"),
+    (Opt::StartMotion, "topbar-start-motion.txt"),
+    (Opt::NoMagnify, "topbar-no-magnify.txt"),
+    (Opt::NoStartDim, "topbar-no-start-dim.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 20]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 25]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 20] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 25] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -2293,10 +2298,18 @@ fn lead_keys() -> &'static [i32] {
     }
 }
 
+fn first_button() -> usize {
+    usize::from(opt(Opt::ShowStart) == 0)
+}
+
+pub(crate) unsafe fn toggle_native_start() {
+    if win_reveal::panel_foreground() { keys(&[VK_ESCAPE]); } else { keys(&[VK_LWIN]); }
+}
+
 /// Resolve the same visible slot for painting and hit testing.
-fn slot_key(i: i32, lead: &[i32]) -> i32 {
-    // Index zero stays reserved internally, but takes no space on the Dock.
-    lead.get(i as usize).copied().unwrap_or(i - lead.len() as i32 + 1)
+fn slot_key(i: i32, lead: &[i32], first: usize) -> i32 {
+    // Index zero is the optional native Start button.
+    lead.get(i as usize).copied().unwrap_or(i - lead.len() as i32 + first as i32)
 }
 
 /// The gear, search and Task View; `dx` offsets shift Gear / Search / Task View when `Style::Glass` expands.
@@ -2350,7 +2363,7 @@ struct Layout {
 
 impl Layout {
     fn btn_pos(&self, i: i32) -> i32 {
-        self.x0 + (i + self.lead - 1) * (self.bw + self.gap)
+        self.x0 + (i + self.lead - first_button() as i32) * (self.bw + self.gap)
     }
 
     /// Where a lead button (search, Task View) starts; None when it is hidden.
@@ -2461,7 +2474,7 @@ unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
     }
     let layout = layout(length);
     let count = primary_n() as i32;
-    let lead = layout.lead - 1; // the same slots as Layout::btn_pos
+    let lead = layout.lead - first_button() as i32; // the same slots as Layout::btn_pos
     drag_slot(axis, layout.x0, layout.bw, layout.gap, count, layout.apps.0, lead).and_then(button_key)
 }
 
@@ -2487,7 +2500,7 @@ fn layout(w: i32) -> Layout {
     let right_edge = apps.0 - sc(8); // keep the button group clear of the tray on the right
     let gear_w = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
     let left_start = sc(GEAR_X.0) + end_pad;
-    let btns_len = primary_n().saturating_sub(1) as i32;
+    let btns_len = primary_n().saturating_sub(first_button()) as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
     let bw = button_width(
@@ -2587,9 +2600,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.apps.0 {
         return TAPP + (x - l.apps.0) / sc(24);
     }
-    let n = primary_n().saturating_sub(1) as i32 + l.lead;
+    let n = primary_n().saturating_sub(first_button()) as i32 + l.lead;
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys()) }
+    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), first_button()) }
 }
 
 // ---------- animation ----------
@@ -2835,7 +2848,7 @@ fn debounce_mag_target(prev: f32, raw: f32, half_band: f32) -> f32 {
 /// Advances macOS hover wave animation for Style::Glass; returns `(cursor_x_in_pill, eased_strength)`.
 unsafe fn step_magnify() -> (f32, f32) {
     if win_reveal::compact() { return (0.0, 0.0); }
-    if !glass_magnify() {
+    if !glass_magnify() || opt(Opt::NoMagnify) != 0 {
         MAG_ON.set(false);
         MAG_P.set(0.0);
         return (0.0, 0.0);
@@ -5870,7 +5883,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     paint_lead_shifted(dc, &l, hot, f_glyph, cell, 0, 0, 0);
 
     BTNS.with_borrow(|btns| {
-        for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate().skip(1) {
+        for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate().skip(first_button()) {
             let y = l.btn_pos(i as i32);
             let r = cell(y, l.bw);
             let mid = y + l.bw / 2;
@@ -6167,12 +6180,12 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
 
     let (slot_keys, base_centers, wave) = if !is_vert {
         let count = BTNS.with_borrow(|btns| btns.len().min(PRIMARY_N.get()));
-        let group_slots = (count as i32 + l.lead - 1).max(0);
+        let group_slots = (count as i32 + l.lead - first_button() as i32).max(0);
         let mut keys = Vec::with_capacity(group_slots as usize);
         let mut centers = Vec::with_capacity(group_slots as usize);
         let mut is_app = Vec::with_capacity(group_slots as usize);
         for slot in 0..group_slots {
-            let k = slot_key(slot, leads);
+            let k = slot_key(slot, leads, first_button());
             keys.push(k);
             centers.push((l.x0 + slot * (l.bw + l.gap) + l.bw / 2) as f32);
             is_app.push(k >= 0 && (k as usize) < count);
@@ -6272,7 +6285,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     // Start, pinned apps, open windows (center) — drawn sorted by magnification so larger hovered icons sit on top
     BTNS.with_borrow(|btns| {
         let count = btns.len().min(PRIMARY_N.get());
-        let mut items: Vec<(usize, f32, f32)> = (1..count)
+        let mut items: Vec<(usize, f32, f32)> = (first_button()..count)
             .map(|i| {
                 if let Some(pos) = slot_keys.iter().position(|&k| k == i as i32) {
                     (i, wave.scales[pos], wave.centers[pos])
@@ -7085,21 +7098,8 @@ unsafe fn on_drop(hwnd: HWND, hd: HDROP) {
     DragFinish(hd);
     let h = hit(hwnd, pt.x, pt.y);
     press(if h == NONE { 0 } else { h });
-    if h == 0 {
-        let added: Vec<&String> = files.iter().filter(|f| fly::start_pin(f)).collect();
-        let name = |p: &str| std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
-        if !fly::is_open(fly::Kind::Start) {
-            fly::toggle(fly::Kind::Start);
-        }
-        fly::note(&match added.len() {
-            0 => "Already in Start".to_string(),
-            1 => format!("Added to Start: {}", name(added[0])),
-            n => format!("Added {n} items to Start"),
-        });
-    } else {
-        files.iter().for_each(|f| pin_exe(f, ""));
-        refresh_buttons();
-    }
+    files.iter().for_each(|f| pin_exe(f, ""));
+    refresh_buttons();
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -7487,7 +7487,7 @@ unsafe fn click_from(h: i32, left: bool, mid: bool, pressed_foreground: HWND) {
                 if let Some(ti) = ti { tray_click(ti, left); }
             }
         }
-        0 if left => fly::toggle_click(fly::Kind::Start),
+        0 if left => toggle_native_start(),
         0 => start_menu(),
         1.. => {
             let h = if left {
@@ -7715,6 +7715,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
+        WM_TIMER if wp == win_reveal::RESTORE_TIMER => win_reveal::restore(hwnd, false),
         WM_TIMER if wp == win_reveal::MENU_TIMER => win_reveal::finish_menu(hwnd),
         WM_TIMER if wp == win_reveal::SLIDE_TIMER => win_reveal::slide(hwnd),
         WM_TIMER if wp == 3 => fs_update(hwnd),
@@ -7839,7 +7840,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             let mut mag_dirty = false;
-            if glass_magnify() {
+            if glass_magnify() && opt(Opt::NoMagnify) == 0 {
                 let (pl, pt, _, _) = dock_pad();
                 let lx = x - pl;
                 let ly = y - pt;
@@ -8035,6 +8036,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             app_click::cancel();
+            win_reveal::clear_effects(hwnd);
+            win_reveal::restore(hwnd, true);
             overflow::finish(hwnd);
             native_taskbar::restore(std::process::id());
             native_glass::reset();
@@ -8453,10 +8456,13 @@ mod tests {
     #[test]
     fn slots_skip_start_without_leaving_a_gap() {
         use super::{SEARCH, TASKVIEW, slot_key};
-        let row = |lead: &[i32]| (0..4).map(|i| slot_key(i, lead)).collect::<Vec<_>>();
+        let row = |lead: &[i32]| (0..4).map(|i| slot_key(i, lead, 1)).collect::<Vec<_>>();
         assert_eq!(row(&[SEARCH, TASKVIEW]), [SEARCH, TASKVIEW, 1, 2]);
         assert_eq!(row(&[TASKVIEW]), [TASKVIEW, 1, 2, 3]);
         assert_eq!(row(&[]), [1, 2, 3, 4]);
+        assert_eq!(slot_key(0, &[], 0), 0);
+        assert_eq!(slot_key(1, &[SEARCH], 0), 0);
+        assert_eq!(slot_key(2, &[SEARCH], 0), 1);
     }
 
     #[test]

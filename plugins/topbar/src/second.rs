@@ -230,14 +230,14 @@ unsafe fn choose(hwnd: HWND) {
 /// The BTNS indices this bar shows, excluding the reserved Start entry.
 unsafe fn shown(w: HWND) -> Vec<usize> {
     if crate::opt(crate::Opt::OwnMonitor) == 0 {
-        return (1..BTNS.with_borrow(|b| b.len())).collect();
+        return (first_button()..BTNS.with_borrow(|b| b.len())).collect();
     }
     let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) as isize;
     BTNS.with_borrow(|b| {
         let own = |i: &usize| b[*i].mon == m;
         // Pins with no window here (their primary entry launches), then this monitor's buttons
         let idle = |i: &usize| *i > 0 && b[*i].mon == 0 && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin);
-        (1..b.len()).filter(idle).chain((1..b.len()).filter(own)).collect()
+        (first_button()..1).chain((1..b.len()).filter(idle)).chain((1..b.len()).filter(own)).collect()
     })
 }
 
@@ -372,6 +372,7 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
 
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
     match i {
+        0 if msg == WM_LBUTTONDOWN => toggle_native_start(),
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
         1.. => {

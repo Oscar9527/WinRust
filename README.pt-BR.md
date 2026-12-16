@@ -1,4 +1,4 @@
-# WinRust Dock 1.0.2
+# WinRust Dock 1.0.3
 
 Windows 10 / 11 · x64
 

@@ -361,12 +361,17 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     st::set_align_left(on);
                     relook(true);
                 }),
+                head(t!("Меню «Пуск» Windows", "Windows Start menu", ja: "Windows スタート メニュー", pt: "Menu Iniciar do Windows", zh: "Windows 开始菜单")),
+                toggle(t!("Показывать кнопку Windows", "Show Windows button", ja: "Windows ボタンを表示", pt: "Mostrar botão do Windows", zh: "显示 Windows 按钮"), crate::opt(Opt::ShowStart) != 0, tb(|| { flip(Opt::ShowStart); LAST_WAVE.set(None); second::invalidate(); })),
+                choice(t!("Положение меню", "Menu position", ja: "メニューの位置", pt: "Posição do menu", zh: "菜单位置"), &[(0, t!("По центру", "Screen center", ja: "画面中央", pt: "Centro da tela", zh: "屏幕居中").to_string()), (1, t!("Как в системе", "System default", ja: "システム既定", pt: "Padrão do sistema", zh: "系统默认").to_string())], crate::opt(Opt::SystemStartPosition), |v| crate::set_opt(Opt::SystemStartPosition, v)),
+                choice(t!("Анимация", "Opening effect", ja: "アニメーション", pt: "Animação", zh: "打开动画"), &[(0, t!("Вверх", "Rise", ja: "上に移動", pt: "Subir", zh: "上浮").to_string()), (1, t!("Затемнение", "Fade backdrop", ja: "背景フェード", pt: "Esmaecer fundo", zh: "背景淡入").to_string()), (2, t!("Без эффекта", "No extra motion", ja: "追加なし", pt: "Sem efeito", zh: "无附加动画").to_string())], crate::opt(Opt::StartMotion), |v| crate::set_opt(Opt::StartMotion, v)),
+                toggle(t!("Затемнять фон", "Dim background", ja: "背景を暗くする", pt: "Escurecer fundo", zh: "菜单背景变暗"), crate::opt(Opt::NoStartDim) == 0, tb(|| { flip(Opt::NoStartDim); LAST_WAVE.set(None); second::invalidate(); })),
+                toggle(t!("Увеличение значков Dock", "Magnify glass Dock icons", ja: "Dock アイコンを拡大", pt: "Ampliar ícones do Dock", zh: "玻璃 Dock 图标放大"), crate::opt(Opt::NoMagnify) == 0, tb(|| { flip(Opt::NoMagnify); LAST_WAVE.set(None); second::invalidate(); })),
                 head(t!("Какие видны", "Which are shown", ja: "表示するボタン", pt: "Quais aparecem", zh: "显示哪些")),
                 toggle(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索"), crate::opt(Opt::NoSearch) == 0, tb(|| flip(Opt::NoSearch))),
                 toggle(t!("Широкое поле поиска", "Wide search field", ja: "幅の広い検索ボックス", pt: "Campo de pesquisa largo", zh: "宽搜索框"), crate::opt(Opt::SearchPill) != 0, tb(|| flip(Opt::SearchPill))),
                 toggle(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图"), crate::opt(Opt::NoTaskView) == 0, tb(|| flip(Opt::NoTaskView))),
                 toggle(t!("Кнопки перезагрузки и выключения", "Restart and shut down buttons", ja: "再起動とシャットダウンのボタン", pt: "Botões de reiniciar e desligar", zh: "重启和关机按钮"), crate::power_shown(), tb(|| crate::set_power_shown(!crate::power_shown()))),
-                toggle(t!("Баннер магазина модов в Пуске", "Mod store banner in Start", ja: "スタートの MOD ストア バナー", pt: "Faixa da loja de mods no Iniciar", zh: "开始菜单里的模组商店横幅"), crate::opt(Opt::NoStore) == 0, tb(|| flip(Opt::NoStore))),
                 toggle(t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘"), crate::opt(Opt::Keyboard) != 0, tb(|| flip(Opt::Keyboard))),
                 // this window stays one right click on the bar away
                 toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开")),
