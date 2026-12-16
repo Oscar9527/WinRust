@@ -97,7 +97,8 @@ pub(crate) unsafe fn sync() {
         if LEGACY_TASKBAR { set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top()))); }
         InvalidateRect(w, null(), 0);
     }
-    update(BAR.load(Relaxed) as HWND, win_reveal::active());
+    let bar = BAR.load(Relaxed) as HWND;
+    update(bar, win_reveal::active(bar));
 }
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.

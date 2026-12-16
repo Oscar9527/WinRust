@@ -376,16 +376,23 @@ mod tests {
                 GdiFlush();
                 ReleaseDC(bg, dc);
                 // A flush can complete before the compositor samples the new
-                // scene. Wait for the unoccluded reference pixel, then allow
-                // one additional composition pass for acrylic.
+                // scene. The acrylic surface can trail the exposed pixel by
+                // several frames. Allow it to settle without repainting the bar.
                 let screen = GetDC(null_mut());
                 for _ in 0..12 {
                     DwmFlush();
                     if GetPixel(screen, 200, 154) == left { break; }
                 }
                 assert_eq!(GetPixel(screen, 200, 154), left);
-                DwmFlush();
-                DwmFlush();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                loop {
+                    DwmFlush();
+                    let green = (GetPixel(screen, 279, 200) >> 8) & 255;
+                    if (green > 160) == (left == 0x00ff00) || std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 let pixels = [240, 279, 320].map(|x| GetPixel(screen, x, 200));
                 let markers = corners.map(|(x, y)| GetPixel(screen, 120 + x, 150 + y));
                 let edges = [126, 433].map(|x| GetPixel(screen, x, 200));
