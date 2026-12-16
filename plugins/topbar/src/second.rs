@@ -227,17 +227,17 @@ unsafe fn choose(hwnd: HWND) {
     fly::move_to_bar(fly::Kind::Menu, b, at_top());
 }
 
-/// The BTNS indices this bar shows, Start first.
+/// The BTNS indices this bar shows, excluding the reserved Start entry.
 unsafe fn shown(w: HWND) -> Vec<usize> {
     if crate::opt(crate::Opt::OwnMonitor) == 0 {
-        return (0..BTNS.with_borrow(|b| b.len())).collect();
+        return (1..BTNS.with_borrow(|b| b.len())).collect();
     }
     let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) as isize;
     BTNS.with_borrow(|b| {
         let own = |i: &usize| b[*i].mon == m;
-        // Start, then pins with no window here (their primary entry launches), then this monitor's buttons
+        // Pins with no window here (their primary entry launches), then this monitor's buttons
         let idle = |i: &usize| *i > 0 && b[*i].mon == 0 && b[*i].pin.is_some() && !b.iter().any(|o| o.mon == m && o.pin == b[*i].pin);
-        std::iter::once(0).chain((0..b.len()).filter(idle)).chain((0..b.len()).filter(own)).collect()
+        (1..b.len()).filter(idle).chain((1..b.len()).filter(own)).collect()
     })
 }
 
@@ -374,7 +374,6 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
     match i {
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
         CHEV if msg == WM_LBUTTONDOWN => choose(hwnd),
-        0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
         1.. => {
             let mut wins = BTNS.with_borrow(|b| b.get(i as usize).map(|b| b.wins.clone())).unwrap_or_default();
             if crate::opt(crate::Opt::OwnMonitor) != 0 {

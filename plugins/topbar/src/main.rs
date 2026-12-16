@@ -340,7 +340,7 @@ unsafe fn bar_x_w() -> (i32, i32) {
         let (gap_u, max_bw_u) = icon_spacing_metrics(icon_compact_pct(), glass_magnify(), i18n::style::bar_size());
         let gap = sc(gap_u);
         let max_bw = sc(max_bw_u);
-        let total_n = primary_n().max(1) as i32 + lead_keys().len() as i32;
+        let total_n = primary_n().saturating_sub(1) as i32 + lead_keys().len() as i32;
         let icons_w = (total_n * (max_bw + gap) - gap).max(0);
         let right_w = sc(6)
             + end_pad
@@ -463,12 +463,11 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar }
-pub(crate) const OPTS: [(Opt, &str); 21] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar }
+pub(crate) const OPTS: [(Opt, &str); 20] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
-    (Opt::StartFirst, "topbar-start-first.txt"),
     (Opt::Keyboard, "topbar-keyboard.txt"),
     (Opt::BigAltTab, "topbar-big-alttab.txt"),
     (Opt::HideDelay, "topbar-hide-delay.txt"),
@@ -487,9 +486,9 @@ pub(crate) const OPTS: [(Opt, &str); 21] = [
     (Opt::IconCompact, "topbar-icon-compact.txt"),
     (Opt::ShowWindowsBar, "topbar-show-windows-bar.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 21]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 20]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 21] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 20] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -2294,17 +2293,10 @@ fn lead_keys() -> &'static [i32] {
     }
 }
 
-/// What sits in slot `i` of the row: `first` = Start before the lead buttons (#226), `corner` = Start is not in the row at all.
-fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
-    let n = lead.len() as i32;
-    if corner {
-        return if i < n { lead[i as usize] } else { i - n + 1 };
-    }
-    match i - first as i32 {
-        -1 => 0,
-        k if k < n => lead[k as usize],
-        _ => i - n,
-    }
+/// Resolve the same visible slot for painting and hit testing.
+fn slot_key(i: i32, lead: &[i32]) -> i32 {
+    // Index zero stays reserved internally, but takes no space on the Dock.
+    lead.get(i as usize).copied().unwrap_or(i - lead.len() as i32 + 1)
 }
 
 /// The gear, search and Task View; `dx` offsets shift Gear / Search / Task View when `Style::Glass` expands.
@@ -2345,7 +2337,6 @@ unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell
 
 struct Layout {
     gear_x: i32,  // Style/Bar settings gear: far left normally, or right of Start when start_left is on
-    start_x: i32, // Start (Windows) button: far left corner when start_left is on, or in the main group
     x0: i32,      // first slot of the main group: Search, Task View, then Start (unless start_left) and apps
     bw: i32,
     gap: i32,
@@ -2359,17 +2350,12 @@ struct Layout {
 
 impl Layout {
     fn btn_pos(&self, i: i32) -> i32 {
-        if i == 0 {
-            self.start_x
-        } else {
-            self.x0 + (i + self.lead - i32::from(i18n::style::start_left())) * (self.bw + self.gap)
-        }
+        self.x0 + (i + self.lead - 1) * (self.bw + self.gap)
     }
 
     /// Where a lead button (search, Task View) starts; None when it is hidden.
     fn lead_pos(&self, key: i32) -> Option<i32> {
-        let first = opt(Opt::StartFirst) != 0 && !i18n::style::start_left();
-        lead_keys().iter().position(|&k| k == key).map(|i| self.x0 + (i as i32 + first as i32) * (self.bw + self.gap))
+        lead_keys().iter().position(|&k| k == key).map(|i| self.x0 + i as i32 * (self.bw + self.gap))
     }
 }
 
@@ -2475,7 +2461,7 @@ unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
     }
     let layout = layout(length);
     let count = primary_n() as i32;
-    let lead = layout.lead - i32::from(i18n::style::start_left()); // the same slots as Layout::btn_pos
+    let lead = layout.lead - 1; // the same slots as Layout::btn_pos
     drag_slot(axis, layout.x0, layout.bw, layout.gap, count, layout.apps.0, lead).and_then(button_key)
 }
 
@@ -2501,8 +2487,7 @@ fn layout(w: i32) -> Layout {
     let right_edge = apps.0 - sc(8); // keep the button group clear of the tray on the right
     let gear_w = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
     let left_start = sc(GEAR_X.0) + end_pad;
-    let sl = i18n::style::start_left();
-    let btns_len = primary_n() as i32;
+    let btns_len = primary_n().saturating_sub(1) as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
     let bw = button_width(
@@ -2512,15 +2497,10 @@ fn layout(w: i32) -> Layout {
         sc(16),
         sc(max_bw_u),
     );
-    let group_n = total_n - i32::from(sl);
-    let group_w = (group_n * (bw + gap) - gap).max(0);
+    let group_w = (total_n * (bw + gap) - gap).max(0);
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = right_edge - group_w;
-    let (start_left_x, gear_x) = if sl {
-        (left_start, left_start + bw + gap)
-    } else {
-        (0, left_start)
-    };
+    let gear_x = left_start;
     let left_min = gear_x + gear_w;
     let centered = if dock() {
         left_min + ((right_edge - left_min - group_w) / 2).max(0)
@@ -2528,8 +2508,7 @@ fn layout(w: i32) -> Layout {
         (w - group_w) / 2
     };
     let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
-    let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
+    Layout { lead, gear_x, x0, bw, gap, power, apps, sys, wid, clock }
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -2573,11 +2552,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
                 if rx >= l.wid.0 { return NONE; }
                 if rx >= l.apps.0 { return TAPP + (rx - l.apps.0) / sc(24); }
                 let kx = lx + ldx;
-                let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
-                if sl {
-                    if kx < l.start_x + l.bw { return 0; }
-                    if gear && kx >= l.gear_x && kx < l.gear_x + sc(GEAR_X.1) { return GEAR; }
-                } else if gear && kx < l.gear_x + sc(GEAR_X.1) {
+                if opt(Opt::NoGear) == 0 && kx < l.gear_x + sc(GEAR_X.1) {
                     return GEAR;
                 }
                 return NONE;
@@ -2589,15 +2564,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         (lx, l, ly, ph)
     };
     let _ = (ly, ph);
-    let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
-    if sl {
-        if x < l.start_x + l.bw {
-            return 0; // Start reaches all the way to the screen corner
-        }
-        if gear && x >= l.gear_x && x < l.gear_x + sc(GEAR_X.1) {
-            return GEAR;
-        }
-    } else if gear && x < l.gear_x + sc(GEAR_X.1) {
+    if opt(Opt::NoGear) == 0 && x < l.gear_x + sc(GEAR_X.1) {
         return GEAR;
     }
     if x >= l.clock.1 {
@@ -2620,9 +2587,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.apps.0 {
         return TAPP + (x - l.apps.0) / sc(24);
     }
-    let n = primary_n() as i32 + l.lead - i32::from(sl);
+    let n = primary_n().saturating_sub(1) as i32 + l.lead;
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
+    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys()) }
 }
 
 // ---------- animation ----------
@@ -5903,7 +5870,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     paint_lead_shifted(dc, &l, hot, f_glyph, cell, 0, 0, 0);
 
     BTNS.with_borrow(|btns| {
-        for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
+        for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate().skip(1) {
             let y = l.btn_pos(i as i32);
             let r = cell(y, l.bw);
             let mid = y + l.bw / 2;
@@ -6194,20 +6161,18 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     let is_vert = vert();
     let l = layout(if is_vert { h } else { pw });
     let (mag_x, mag_s) = if is_vert { (0.0, 0.0) } else { step_magnify() };
-    let sl = i18n::style::start_left();
     let leads = lead_keys();
-    let sfirst = opt(Opt::StartFirst) != 0;
     let icon_limit = if win_reveal::compact() && glass_magnify() { (ph - sc(10)).max(1) } else { i32::MAX };
     let base_isz = icon_px().min(l.bw - sc(6)).min(icon_limit) as f32;
 
     let (slot_keys, base_centers, wave) = if !is_vert {
         let count = BTNS.with_borrow(|btns| btns.len().min(PRIMARY_N.get()));
-        let group_slots = (count as i32 + l.lead - i32::from(sl)).max(0);
+        let group_slots = (count as i32 + l.lead - 1).max(0);
         let mut keys = Vec::with_capacity(group_slots as usize);
         let mut centers = Vec::with_capacity(group_slots as usize);
         let mut is_app = Vec::with_capacity(group_slots as usize);
         for slot in 0..group_slots {
-            let k = slot_key(slot, leads, sfirst, sl);
+            let k = slot_key(slot, leads);
             keys.push(k);
             centers.push((l.x0 + slot * (l.bw + l.gap) + l.bw / 2) as f32);
             is_app.push(k >= 0 && (k as usize) < count);
@@ -6218,15 +6183,11 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
             let max_left = (pl - sc(8)).max(0) as f32;
             let max_right = (pr - sc(8)).max(0) as f32;
             let w = compute_dock_wave(&centers, &is_app, slot_step, base_isz, mag_x, mag_rad, 0.88, mag_s, max_left, max_right);
-            let mut hit_slots: Vec<(i32, f32, f32)> = keys
+            let hit_slots: Vec<(i32, f32, f32)> = keys
                 .iter()
                 .enumerate()
                 .map(|(idx, &k)| (k, w.centers[idx] - w.half_widths[idx], w.centers[idx] + w.half_widths[idx]))
                 .collect();
-            if sl && count > 0 {
-                let start_cx = (l.start_x + l.bw / 2) as f32 - w.left_exp;
-                hit_slots.push((0, start_cx - 0.5 * slot_step, start_cx + 0.5 * slot_step));
-            }
             LAST_WAVE.set(Some((w.left_exp, w.right_exp, hit_slots)));
             w
         } else {
@@ -6311,16 +6272,8 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     // Start, pinned apps, open windows (center) — drawn sorted by magnification so larger hovered icons sit on top
     BTNS.with_borrow(|btns| {
         let count = btns.len().min(PRIMARY_N.get());
-        let mut items: Vec<(usize, f32, f32)> = (0..count)
+        let mut items: Vec<(usize, f32, f32)> = (1..count)
             .map(|i| {
-                if sl && i == 0 {
-                    let scale = if glass_magnify() && mag_s > 0.001 {
-                        magnify_scale((l.start_x + l.bw / 2) as f32 - mag_x, (l.bw + l.gap).max(1) as f32 * 2.0, 0.55, mag_s)
-                    } else {
-                        1.0
-                    };
-                    return (i, scale, (l.start_x + left_dx) as f32 + 0.5 * l.bw as f32);
-                }
                 if let Some(pos) = slot_keys.iter().position(|&k| k == i as i32) {
                     (i, wave.scales[pos], wave.centers[pos])
                 } else {
@@ -6840,7 +6793,6 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
         Pin,
         Left,
         Right,
-        Start,
         Monitor,
         Close,
         Kill,
@@ -6883,10 +6835,6 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
             items.push((fly::MItem::new(if vert() { t!("Ниже", "Move down", ja: "下へ移動", pt: "Mover para baixo", zh: "下移") } else { t!("Сдвинуть вправо", "Move right", ja: "右へ移動", pt: "Mover para a direita", zh: "右移") }), A::Right));
         }
     }
-    if !launch.is_empty() {
-        let s = fly::start_pinned(&launch);
-        items.push((fly::MItem::new(if s { t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除") } else { t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单") }), A::Start));
-    }
     if !wins.is_empty() {
         if GetSystemMetrics(SM_CMONITORS) > 1 {
             items.push((fly::MItem::new(t!("На следующий монитор", "Move to the next monitor", ja: "次のモニターへ移動", pt: "Mover para o próximo monitor", zh: "移到下一个显示器")), A::Monitor));
@@ -6927,7 +6875,6 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                     }
                 }
             }
-            Some(A::Start) => fly::start_toggle(&launch),
             Some(A::Monitor) => wins.iter().for_each(|&w| next_monitor(w)),
             Some(A::Close) => wins.iter().for_each(|&w| close_window(w)),
             Some(A::Kill) => {
@@ -7461,6 +7408,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
 unsafe fn click_from(h: i32, left: bool, mid: bool, pressed_foreground: HWND) {
     app_click::cancel();
     match h {
+        SEARCH if left && !LEGACY_TASKBAR => keys(&[VK_LWIN, VK_S]),
         // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
         SEARCH if left && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => {
             fly::toggle(fly::Kind::Start);
@@ -7767,6 +7715,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
+        WM_TIMER if wp == win_reveal::MENU_TIMER => win_reveal::finish_menu(hwnd),
+        WM_TIMER if wp == win_reveal::SLIDE_TIMER => win_reveal::slide(hwnd),
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 7 => {
             KillTimer(hwnd, 7);
@@ -7898,7 +7848,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (left_exp, right_exp) = LAST_WAVE.with_borrow(|w| w.as_ref().map_or((0.0, 0.0), |w| (w.0, w.1)));
                 let left_pad = if was_on { sc(10) } else { sc(4) };
                 let right_pad = if was_on { 0 } else { sc(6) };
-                let min_x = l.x0.min(l.start_x) - left_exp.round() as i32 - left_pad;
+                let min_x = l.x0 - left_exp.round() as i32 - left_pad;
                 let max_x = l.apps.0 + right_exp.round() as i32 - right_pad;
                 let y_pad_out = if was_on { sc(52) } else { sc(44) };
                 let y_pad_in = if was_on { sc(12) } else { sc(8) };
@@ -7989,6 +7939,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             thumbs::hide_preview();
             if h != NONE {
                 press(h);
+            }
+            if msg == WM_RBUTTONDOWN && h >= 1 && win_reveal::defer_menu(hwnd, h) {
+                return 0;
+            }
+            // Passive buttons can skip WM_MOUSEACTIVATE. Hand the actual click
+            // to our surface before the flyout captures its backdrop.
+            if msg == WM_RBUTTONDOWN && win_reveal::panel_foreground() {
+                SetForegroundWindow(hwnd);
             }
             if (h == NONE || h == GEAR) && msg == WM_RBUTTONDOWN {
                 let anchor = if h == GEAR {
@@ -8493,15 +8451,12 @@ mod tests {
     }
 
     #[test]
-    fn slots_follow_the_hidden_buttons_and_start() {
+    fn slots_skip_start_without_leaving_a_gap() {
         use super::{SEARCH, TASKVIEW, slot_key};
-        let row = |lead: &[i32], first, corner| (0..4).map(|i| slot_key(i, lead, first, corner)).collect::<Vec<_>>();
-        assert_eq!(row(&[SEARCH, TASKVIEW], false, false), [SEARCH, TASKVIEW, 0, 1]);
-        assert_eq!(row(&[SEARCH, TASKVIEW], true, false), [0, SEARCH, TASKVIEW, 1]);
-        assert_eq!(row(&[SEARCH, TASKVIEW], true, true), [SEARCH, TASKVIEW, 1, 2]); // Start in the corner
-        assert_eq!(row(&[TASKVIEW], false, false), [TASKVIEW, 0, 1, 2]);
-        assert_eq!(row(&[], true, false), [0, 1, 2, 3]);
-        assert_eq!(row(&[], false, true), [1, 2, 3, 4]);
+        let row = |lead: &[i32]| (0..4).map(|i| slot_key(i, lead)).collect::<Vec<_>>();
+        assert_eq!(row(&[SEARCH, TASKVIEW]), [SEARCH, TASKVIEW, 1, 2]);
+        assert_eq!(row(&[TASKVIEW]), [TASKVIEW, 1, 2, 3]);
+        assert_eq!(row(&[]), [1, 2, 3, 4]);
     }
 
     #[test]

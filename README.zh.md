@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · v1.0.1**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · v1.0.2**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。玻璃样式使用 Windows 实时模糊，覆盖中间和圆弧两端。桌面和文件管理器继续由 Windows 管理。
 
@@ -13,7 +13,7 @@
 1. 普通安装或从旧版升级，双击 `WinRust-Dock-Setup.exe`。确认后安装到 `%LOCALAPPDATA%\WinRust\PureDock`，启动 Dock 并设置登录启动。卸载旧版时需要管理员确认。
 2. 默认只显示 Dock。右键 Dock 空白处，打开 **任务栏设置 → 位置与大小 → 同时显示 Windows 任务栏** 即可让两条栏共存。选择 **退出 Dock** 会恢复由 Dock 隐藏的系统任务栏。
 3. 点击语言栏左侧的箭头，打开 Dock 自己的托盘面板。悬停查看名称，按应用习惯单击、双击或右键操作图标，按 Esc 收起。首次打开时图标会陆续出现。如果图标没有返回，面板会自动重试。仍然为空时，可直接点击面板重试。未响应重新注册的应用可能缺席，面板也可能包含 Windows 原先固定的图标。
-4. 全屏时单按 Win 可唤出 Dock。系统开始菜单或搜索面板在前台时，Dock 保持显示，图标暂时停止放大和弹跳，底部空间不足时自动缩小图标和栏高。菜单关闭后恢复动画，回到全屏应用后收起。如果系统菜单没有出现，Dock 会短暂显示约 3 秒。
+4. 按 Win 打开 Windows 原生开始菜单，同时唤出 Dock。Dock 不再显示单独的开始按钮，搜索按钮调用 Windows 搜索。系统允许移动时，面板短距离上浮到所在屏幕中央。下方空间不足时，Dock 临时限制放大。右键点击应用图标可切换到应用操作菜单。
 5. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
