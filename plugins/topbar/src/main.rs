@@ -463,7 +463,7 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, SystemStartPosition, StartMotion, NoMagnify, NoStartDim, NativeStart }
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, SystemStartPosition, StartMotion, NoMagnify, StartDim, NativeStart }
 pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
@@ -488,7 +488,7 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::SystemStartPosition, "topbar-system-start-position.txt"),
     (Opt::StartMotion, "topbar-start-motion.txt"),
     (Opt::NoMagnify, "topbar-no-magnify.txt"),
-    (Opt::NoStartDim, "topbar-no-start-dim.txt"),
+    (Opt::StartDim, "topbar-start-dim.txt"),
     (Opt::NativeStart, "topbar-native-start.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 25]> = std::sync::OnceLock::new();

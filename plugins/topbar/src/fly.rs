@@ -195,6 +195,7 @@ thread_local! {
     static FLY_DARK_BG: Cell<bool> = const { Cell::new(false) };
     static SEL_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static AUDIO_OUTS: RefCell<Vec<AudioOut>> = const { RefCell::new(Vec::new()) };
+    static GHOST_START: Cell<bool> = const { Cell::new(false) };
     static GHOST_MOTION: Cell<u32> = const { Cell::new(0) };
     static GHOST_GLASS: Cell<bool> = const { Cell::new(false) };
     static FORCE_GLASS: Cell<bool> = const { Cell::new(false) };
@@ -1915,6 +1916,7 @@ pub fn close() {
             GHOST_GLASS.set(false);
         }
         let motion = if was_start { opt(Opt::StartMotion) } else { 0 };
+        GHOST_START.set(was_start);
         GHOST_MOTION.set(motion);
         GHOST.set((h, now_ms(), FIN.get()));
         if motion == 2 { kill_ghost(); return; }
@@ -1931,7 +1933,18 @@ pub fn close_now() {
     unsafe { kill_ghost() };
 }
 
+// A native shell panel can arrive before or after WM_ACTIVATE. Retire both
+// the live launcher and a closing animation without touching other flyouts.
+pub(super) unsafe fn yield_to_shell() {
+    if is_open(Kind::Start) {
+        close_now();
+    } else if GHOST_START.get() {
+        kill_ghost();
+    }
+}
+
 unsafe fn kill_ghost() {
+    GHOST_START.set(false);
     GHOST_GLASS.set(false);
     let (g, _, _) = GHOST.replace((null_mut(), 0, (0, 0)));
     if !g.is_null() {
@@ -3905,6 +3918,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if IN_DIALOG.get() {
                 return 0;
             }
+            if k == Kind::Start && win_reveal::panel_foreground() {
+                close_now();
+                return 0;
+            }
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
             if k == Kind::Start && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
@@ -4321,6 +4338,28 @@ mod tests {
             FH.set(null_mut());
             toggle(Kind::Start);
             assert!(is_open(Kind::Start) && IsWindow(FH.get()) != 0, "the press opens a real panel");
+            close_now();
+        }
+    }
+
+    #[test]
+    fn shell_transition_retires_start_before_and_after_deactivation() {
+        use super::{any_open, close, yield_to_shell};
+        unsafe {
+            init(GetModuleHandleW(null()));
+            toggle(Kind::Start);
+            let live = FH.get();
+            assert_ne!(IsWindow(live), 0);
+            yield_to_shell();
+            assert!(!any_open() && IsWindow(live) == 0);
+            toggle(Kind::Start);
+            let fading = FH.get();
+            close();
+            yield_to_shell();
+            assert_eq!(IsWindow(fading), 0);
+            toggle(Kind::Cal);
+            yield_to_shell();
+            assert!(is_open(Kind::Cal));
             close_now();
         }
     }

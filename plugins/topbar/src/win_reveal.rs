@@ -52,15 +52,41 @@ fn available_height(bottom: i32, menu_bottom: i32, gap: i32, margin: i32, minimu
 }
 
 pub(super) unsafe fn toggle_custom(bar: HWND) {
+    // A successful SendInput only means that the events were queued. A
+    // fullscreen shell transition may have opened Start in the meantime.
+    if panel_foreground() {
+        fly::yield_to_shell();
+        pressed(bar);
+        return;
+    }
     hide_tip(bar);
     thumbs::hide_preview();
     fly::toggle(fly::Kind::Start);
     fs_update(bar);
 }
 
+// Mark an unmodified Win press as used before key-up, even when the shell
+// starts processing the physical release before the replacement is delivered.
+// Do not replay the actual modifier or any shortcut key.
+const MASK_TAG: usize = 0x57524d4b;
+unsafe fn mask_start() {
+    let mut tap: [INPUT; 2] = zeroed();
+    for input in &mut tap {
+        input.r#type = INPUT_KEYBOARD;
+        input.Anonymous.ki.wVk = 0xe8;
+        input.Anonymous.ki.dwExtraInfo = MASK_TAG;
+    }
+    tap[1].Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, tap.as_ptr(), size_of::<INPUT>() as i32);
+}
+
 pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == 0 {
-        let key = (*(lp as *const KBDLLHOOKSTRUCT)).vkCode as u16;
+        let event = &*(lp as *const KBDLLHOOKSTRUCT);
+        let key = event.vkCode as u16;
+        if key == 0xe8 && event.dwExtraInfo == MASK_TAG {
+            return CallNextHookEx(null_mut(), code, wp, lp);
+        }
         let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if down {
             click_guard::new_action();
@@ -71,8 +97,10 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
                 .iter()
                 .any(|&k| GetAsyncKeyState(k as i32) < 0);
         let mut state = CHORD.take();
+        let first = down && state.held == 0 && !modified && matches!(key, VK_LWIN | VK_RWIN);
         let reveal = state.event(key, down, modified);
         CHORD.set(state);
+        if first && BAR.load(Relaxed) != 0 && opt(Opt::NativeStart) == 0 { mask_start(); }
         if reveal {
             let bar = BAR.load(Relaxed) as HWND;
             if !bar.is_null() && opt(Opt::NativeStart) == 0 && win_release(key) {
@@ -298,7 +326,7 @@ unsafe fn overlay(area: RECT, style: u32) -> HWND {
 // The shade never takes input. Only its opacity changes during opening.
 pub(super) unsafe fn custom_backdrop(progress: f32) {
     let bar = BAR.load(Relaxed) as HWND;
-    if bar.is_null() || opt(Opt::NoStartDim) != 0 { return; }
+    if bar.is_null() || opt(Opt::StartDim) == 0 { return; }
     let (left, top, right, bottom) = usable_screen();
     shade(bar, RECT { left, top, right, bottom }, (progress * 54.0) as u8);
 }
@@ -309,7 +337,7 @@ pub(super) unsafe fn close_backdrop() {
 }
 
 unsafe fn shade(bar: HWND, area: RECT, alpha: u8) {
-    if opt(Opt::NoStartDim) != 0 || alpha == 0 {
+    if opt(Opt::StartDim) == 0 || alpha == 0 {
         return;
     }
     let mut hw = SHADE.get();
@@ -401,7 +429,7 @@ pub(super) unsafe fn slide(bar: HWND) {
         return;
     };
     let ms = now_ms().saturating_sub(start);
-    let valid = GetForegroundWindow() == fg && panel_foreground();
+    let valid = opt(Opt::NativeStart) != 0 && GetForegroundWindow() == fg && panel_foreground();
     if valid {
         if let Some((panel, r)) = visible_panel(fg) {
             let mut mi: MONITORINFO = zeroed();
@@ -475,11 +503,14 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
     }
     let fg = GetForegroundWindow();
     let menu = !fg.is_null() && is_start(&exe_of(fg));
+    if menu {
+        fly::yield_to_shell();
+    }
     let previous = START.replace(if menu { fg } else { null_mut() });
     if previous != START.get() {
         clear_effects(bar);
     }
-    if menu && previous != fg && !bar.is_null() {
+    if menu && opt(Opt::NativeStart) != 0 && previous != fg && !bar.is_null() {
         SLIDE.set(Some((fg, now_ms())));
         if SetTimer(bar, SLIDE_TIMER, 15, None) != 0 {
             slide(bar);
