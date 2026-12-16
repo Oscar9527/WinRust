@@ -18,6 +18,14 @@ pub(super) fn new_action() {
     }
 }
 
+// Cancel pending focus retries on user input. Never inspect or consume the key.
+pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == 0 && matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        new_action();
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == 0 && is_action(wp as u32) {
         new_action();

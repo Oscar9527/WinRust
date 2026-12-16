@@ -35,7 +35,7 @@ pub(super) fn event(kind: &'static str) {
                         continue;
                     };
                     if sequence == 0 || new_file {
-                        let _ = writeln!(log, "-- Dock 1.0.8 focus-check 4 --");
+                        let _ = writeln!(log, "-- Dock 1.0.9 focus-check 4 --");
                     }
                     sequence = sequence.wrapping_add(1);
                     let _ = writeln!(log, "{sequence} {item}");

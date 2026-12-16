@@ -403,13 +403,11 @@ const SYS_END: i32 = 2; // air after the last icon, inside the pill
 const CLOCK_PAD: i32 = 10; // air on each side of the clock block
 const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block hug its edges
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
-const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
 const ALT_UP: u32 = WM_APP + 12; // posted by the keyboard hook: Alt released while switching (wp 1 = Esc: cancel)
 static SWITCHING: AtomicBool = AtomicBool::new(false); // Alt+Tab switcher open (the hook thread reads it)
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static DESK_HIDE: AtomicBool = AtomicBool::new(false); // the desktop in front and the pointer away from the bar for 2 s
-static WIN_ALONE: AtomicBool = AtomicBool::new(false);
 static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook thread
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
@@ -463,8 +461,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, SystemStartPosition, StartMotion, NoMagnify, StartDim, NativeStart }
-pub(crate) const OPTS: [(Opt, &str); 25] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, SystemStartPosition, StartMotion, NoMagnify, StartDim }
+pub(crate) const OPTS: [(Opt, &str); 24] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -489,11 +487,10 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::StartMotion, "topbar-start-motion.txt"),
     (Opt::NoMagnify, "topbar-no-magnify.txt"),
     (Opt::StartDim, "topbar-start-dim.txt"),
-    (Opt::NativeStart, "topbar-native-start.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 25]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 24]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 25] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 24] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -2303,10 +2300,6 @@ fn first_button() -> usize {
 }
 
 pub(crate) unsafe fn toggle_start() {
-    if opt(Opt::NativeStart) == 0 {
-        win_reveal::toggle_custom(BAR.load(Relaxed) as HWND);
-        return;
-    }
     if win_reveal::panel_foreground() { keys(&[VK_ESCAPE]); } else { keys(&[VK_LWIN]); }
 }
 
@@ -2338,10 +2331,7 @@ unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell
             text(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, lead_dim, DT_CENTER);
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
-            match fly::typed().filter(|q| !q.is_empty()) {
-                Some(q) => text(dc, &pill_text(&q), at, bar_ink(), DT_LEFT),
-                None => text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), at, lead_dim, DT_LEFT),
-            }
+            text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), at, lead_dim, DT_LEFT);
             SelectObject(dc, f_glyph);
             continue;
         }
@@ -4109,17 +4099,6 @@ pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     let w = wide(s);
     DrawTextW(dc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-}
-
-pub(crate) unsafe fn text_wrap(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
-    let raw = flags | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS;
-    if pargb_dc() {
-        draw_text_glass_raw(dc, s, r, c, raw);
-        return;
-    }
-    SetTextColor(dc, c);
-    let w = wide(s);
-    DrawTextW(dc, w.as_ptr(), -1, &mut r, raw);
 }
 
 unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<CachedIcon> {
@@ -6499,7 +6478,6 @@ unsafe fn keys(vks: &[u16]) {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
-        if vks.len() > 1 && vks.contains(&VK_LWIN) { i.Anonymous.ki.dwExtraInfo = win_reveal::MASK_TAG; }
         i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
         SendInput(1, &i, size_of::<INPUT>() as i32);
     };
@@ -6515,7 +6493,6 @@ unsafe fn win_release(vk: u16) -> bool {
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
         i.Anonymous.ki.dwFlags = flags;
-        i.Anonymous.ki.dwExtraInfo = win_reveal::MASK_TAG;
         i
     };
     let v = [key(0xE8, 0), key(0xE8, KEYEVENTF_KEYUP), key(vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
@@ -7086,8 +7063,7 @@ unsafe fn pin_exe(path: &str, args: &str) {
     }
 }
 
-/// Files dropped on the bar: on the Start button they are added to Start (the panel opens and the new row pulses),
-/// anywhere else they are pinned to the bar.
+/// Pin files dropped anywhere on the Dock.
 unsafe fn on_drop(hwnd: HWND, hd: HDROP) {
     let mut pt: POINT = zeroed();
     DragQueryPoint(hd, &mut pt);
@@ -7126,29 +7102,6 @@ unsafe fn open_cleaner() {
     if exe.is_file() {
         ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide("C: --clean --ask").as_ptr(), null(), SW_SHOWNORMAL);
     }
-}
-
-unsafe extern "system" fn find_launcher(h: HWND, lp: LPARAM) -> i32 {
-    let mut cls = [0u16; 32];
-    let n = GetClassNameW(h, cls.as_mut_ptr(), 32).max(0) as usize;
-    if String::from_utf16_lossy(&cls[..n]) == "rs_launcher" {
-        *(lp as *mut HWND) = h;
-        return 0;
-    }
-    1
-}
-
-/// Asks the running rs-launcher to show itself by sending the message its Alt+Space hotkey produces.
-/// Faking the key presses did not reliably reach it from this (elevated) process. false = it is not running.
-unsafe fn open_launcher() -> bool {
-    let mut h: HWND = null_mut();
-    EnumWindows(Some(find_launcher), &mut h as *mut _ as LPARAM);
-    if h.is_null() {
-        return false;
-    }
-    AllowSetForegroundWindow(u32::MAX); // else no focus, so no click-outside close (#292)
-    PostMessageW(h, WM_HOTKEY, 1, (MOD_ALT | MOD_NOREPEAT) as isize | ((VK_SPACE as isize) << 16));
-    true
 }
 
 /// Right click on Start: the Win+X menu (Explorer's own is gone with the bar).
@@ -7366,12 +7319,6 @@ unsafe fn tile_windows() {
     TileWindows(null_mut(), MDITILE_VERTICAL, &wa, wins.len() as u32, wins.as_ptr());
 }
 
-/// The end of what was typed (the pill is narrow), with a caret.
-fn pill_text(q: &str) -> String {
-    let skip = q.chars().count().saturating_sub(16);
-    format!("{}|", q.chars().skip(skip).collect::<String>())
-}
-
 /// A startup window can disappear during the window-event debounce. Re-find
 /// the pin on its original monitor; an old index could now point to another app.
 unsafe fn resolve_app_click(index: i32) -> Option<i32> {
@@ -7413,30 +7360,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
 unsafe fn click_from(h: i32, left: bool, mid: bool, pressed_foreground: HWND) {
     app_click::cancel();
     match h {
-        SEARCH if left && !LEGACY_TASKBAR => keys(&[VK_LWIN, VK_S]),
-        // the wide pill is a search field itself: typing goes into it, the results open over it (#228)
-        SEARCH if left && lead_keys().iter().filter(|&&k| k == SEARCH).count() > 1 => {
-            fly::toggle(fly::Kind::Start);
-            let bar = BAR.load(Relaxed) as HWND;
-            if fly::is_open(fly::Kind::Start) {
-                if let Some(x) = bar_layout(bar).lead_pos(SEARCH) {
-                    fly::move_over_pill(bar_x_w().0 + x);
-                }
-            }
-        }
-        SEARCH if left => {
-            // our search (rs-launcher listens for Alt+Space); without it the Start panel's own search
-            let exe = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rs-search\rs-launcher.exe")).filter(|p| p.is_file());
-            if let Some(exe) = exe {
-                if !open_launcher() {
-                    // killed: restart it; faked Alt+Space opens the window menu (#291)
-                    let _ = i18n::launch::program(&exe.to_string_lossy());
-                    fly::toggle(fly::Kind::Start);
-                }
-            } else {
-                fly::toggle(fly::Kind::Start);
-            }
-        }
+        SEARCH if left => keys(&[VK_LWIN, VK_S]),
         // virtual desktops (#83). Task View lives in explorer's shell: without it Win+Tab does nothing (#120), so the button
         // opens our window grid instead (the Alt+Tab one: click a card, arrows + Enter, Esc or the button again closes)
         TASKVIEW if left && !find_other("Shell_TrayWnd").is_null() => keys(&[VK_LWIN, VK_TAB]),
@@ -7599,35 +7523,6 @@ unsafe fn appbar_new(hwnd: HWND) {
     EXP_TRAY.set(tray()[0]);
 }
 
-/// Opens or closes Start on lone Win press, breaking out of fullscreen games cleanly first.
-unsafe fn win_start_press(hwnd: HWND) {
-    if fly::is_open(fly::Kind::Start) {
-        fly::toggle(fly::Kind::Start);
-        return;
-    }
-    if FULLSCREEN.load(Relaxed) || fullscreen_now(hwnd) {
-        let _ = ClipCursor(null());
-        let mut quns = 0;
-        if windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut quns) >= 0 && quns == 3 {
-            let fg = GetForegroundWindow();
-            if !fg.is_null() && fg != hwnd {
-                ShowWindow(fg, SW_MINIMIZE);
-            }
-        }
-        FS_LEFT.set(now_ms());
-        FS_OFF.set(0);
-        FULLSCREEN.store(false, Relaxed);
-        DESK_HIDE.store(false, Relaxed);
-        DESK_T.set(now_ms());
-        bar_anim(hwnd);
-    } else if DESK_HIDE.load(Relaxed) || IsWindowVisible(hwnd) == 0 || BAR_P.get() < 1.0 {
-        DESK_HIDE.store(false, Relaxed);
-        DESK_T.set(now_ms());
-        bar_anim(hwnd);
-    }
-    fly::toggle(fly::Kind::Start);
-}
-
 unsafe fn recover_after_display_reset(hwnd: HWND) {
     native_glass::reset();
     let sdc = GetDC(null_mut());
@@ -7720,7 +7615,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
-        WM_TIMER if wp == win_reveal::OWNER_TIMER => win_reveal::check_owner(hwnd),
         WM_TIMER if wp == win_reveal::RESTORE_TIMER => win_reveal::restore(hwnd, false),
         WM_TIMER if wp == win_reveal::MENU_TIMER => win_reveal::finish_menu(hwnd),
         WM_TIMER if wp == win_reveal::SLIDE_TIMER => win_reveal::slide(hwnd),
@@ -7745,9 +7639,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
-        WIN_START if !LEGACY_TASKBAR && wp == 1 => win_reveal::toggle_custom(hwnd),
-        WIN_START if !LEGACY_TASKBAR => win_reveal::pressed(hwnd),
-        WIN_START => win_start_press(hwnd),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
@@ -7948,7 +7839,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if h != NONE {
                 press(h);
             }
-            if msg == WM_RBUTTONDOWN && fly::is_open(fly::Kind::Start) { fly::close_now(); }
             if msg == WM_RBUTTONDOWN && h >= 1 && win_reveal::defer_menu(hwnd, h) {
                 return 0;
             }
@@ -8134,7 +8024,6 @@ fn main() {
             fly::PREVIEW.store(true, Relaxed);
             let kind = match p.as_str() {
                 "wifi" => fly::Kind::Wifi,
-                "start" => fly::Kind::Start,
                 _ => fly::Kind::Quick,
             };
             fly::toggle(kind);
@@ -8174,7 +8063,6 @@ fn main() {
         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
         load_pins();
         fly::init(GetModuleHandleW(null()));
-        thread::spawn(fly::load_apps);
         if LEGACY_TASKBAR {
             thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
             thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
@@ -8250,13 +8138,11 @@ fn main() {
         }
         {
             thread::spawn(|| {
-                let callback: HOOKPROC = if LEGACY_TASKBAR { Some(kb_hook) } else { Some(win_reveal::observe) };
+                let callback: HOOKPROC = if LEGACY_TASKBAR { Some(kb_hook) } else { Some(click_guard::observe) };
                 // every key waits for this thread: a game using all cores must not delay it (#308)
                 windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
                 let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0);
-                // Windows silently drops a low-level hook that once answers too slowly (busy boot), leaving Win+R, Start and
-                // Alt+Tab dead with no explorer to fall back on: set it again now and then. Callbacks run only inside
-                // GetMessageW on this thread, so swapping here never delivers a key twice.
+                // Renew the passive input observer if Windows has dropped it.
                 let refresh_hook = SetTimer(null_mut(), 0, 30_000, None);
                 let mut m: MSG = zeroed();
                 click_guard::ready();
@@ -8631,15 +8517,6 @@ mod restore_rect_tests {
         assert!(clamp_rect(&mut n, work));
         assert_eq!((n.left, n.top, n.right, n.bottom), (0, 0, 1920, 1040));
         assert!(!clamp_rect(&mut n, work));
-    }
-}
-
-#[cfg(test)]
-mod pill_tests {
-    #[test]
-    fn the_pill_shows_the_end_of_a_long_query() {
-        assert_eq!(super::pill_text("paint"), "paint|");
-        assert_eq!(super::pill_text("abcdefghijklmnopqrstuvwxyz"), "klmnopqrstuvwxyz|");
     }
 }
 

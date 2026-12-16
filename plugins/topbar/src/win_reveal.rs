@@ -1,72 +1,7 @@
-//! Route a lone Windows key to the selected menu. Pass system chords through.
+//! Observe the native Windows Start menu without consuming keyboard input.
 use super::*;
 
-#[derive(Debug, PartialEq)]
-enum Route {
-    Pass,
-    Hold,
-    Toggle,
-    Shortcut(u16),
-    Native,
-}
-
-#[derive(Default)]
-struct Chord {
-    held: u16,
-    custom: bool,
-    alone: bool,
-}
-
-impl Chord {
-    // After a desktop switch the release of a forwarded modifier may be lost.
-    // A suppressed Win down, however, is never reflected in async key state.
-    fn reconcile(&mut self, held_in_system: bool) {
-        if !self.custom && !held_in_system {
-            *self = Self::default();
-        }
-    }
-    fn event(&mut self, key: u16, down: bool, modified: bool, custom: bool) -> Route {
-        if self.held == 0 {
-            if down && matches!(key, VK_LWIN | VK_RWIN) {
-                self.held = key;
-                self.alone = !modified;
-                self.custom = custom && !modified;
-                if self.custom {
-                    return Route::Hold;
-                }
-            }
-            return Route::Pass;
-        }
-        if key == self.held {
-            if down {
-                return if self.custom {
-                    Route::Hold
-                } else {
-                    Route::Pass
-                };
-            }
-            let old = std::mem::take(self);
-            return if old.custom {
-                Route::Toggle
-            } else if old.alone {
-                Route::Native
-            } else {
-                Route::Pass
-            };
-        }
-        if down {
-            self.alone = false;
-            if std::mem::take(&mut self.custom) {
-                return Route::Shortcut(self.held);
-            }
-        }
-        Route::Pass
-    }
-}
-
 thread_local! {
-    static CHORD: Cell<Chord> = const { Cell::new(Chord { held: 0, custom: false, alone: false }) };
-    static UNTIL: Cell<u64> = const { Cell::new(0) };
     static SLIDE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
     static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
@@ -81,221 +16,6 @@ pub(super) fn height_cap() -> i32 {
 
 fn available_height(bottom: i32, menu_bottom: i32, gap: i32, margin: i32, minimum: i32) -> i32 {
     (bottom - menu_bottom - gap - margin).max(minimum)
-}
-
-pub(super) const OWNER_TIMER: usize = 44;
-
-#[derive(Clone, Copy)]
-struct StartRequest {
-    opened: u64,
-    shell_seen: Option<u64>,
-    dismissed: Option<u64>,
-    guard: Option<click_guard::Guard>,
-}
-
-thread_local! {
-    static REQUEST: Cell<Option<StartRequest>> = const { Cell::new(None) };
-}
-
-#[derive(Debug, PartialEq)]
-enum Action {
-    Stop,
-    Observe,
-    Dismiss,
-    Reopen,
-}
-
-fn resolve_start(age: u64, since_dismiss: Option<u64>, shell: bool, unchanged: bool) -> Action {
-    if !unchanged || age >= 900 {
-        return Action::Stop;
-    }
-    match (shell, since_dismiss) {
-        (true, None) if age < 650 => Action::Dismiss,
-        (false, Some(ms)) if ms >= 160 => Action::Reopen,
-        _ => Action::Observe,
-    }
-}
-
-unsafe fn show_custom(bar: HWND) {
-    hide_tip(bar);
-    thumbs::hide_preview();
-    if !fly::is_open(fly::Kind::Start) {
-        fly::toggle(fly::Kind::Start);
-    }
-    fs_update(bar);
-}
-
-// Only reconcile a recent explicit WinRust request. Ctrl+Esc, Win+S, a
-// subsequent click or typing in another app must not be overridden.
-pub(super) unsafe fn check_owner(bar: HWND) {
-    let Some(mut request) = REQUEST.take() else {
-        KillTimer(bar, OWNER_TIMER);
-        return;
-    };
-    let now = now_ms();
-    let fg = GetForegroundWindow();
-    let shell = !fg.is_null() && is_start(&exe_of(fg));
-    let unchanged = opt(Opt::NativeStart) == 0 && request.guard.is_some_and(|g| g.unchanged());
-    // Start can own the foreground before its content accepts Escape.
-    // Wait for a stable shell panel, still cancelling on any new action.
-    let age = now.saturating_sub(request.opened);
-    if !shell && request.dismissed.is_none() {
-        request.shell_seen = None;
-    } else if shell && unchanged && age < 650 {
-        request.shell_seen.get_or_insert(now);
-    }
-    // Bound the time to claim a conflict separately from the time to resolve it.
-    let elapsed = now.saturating_sub(request.shell_seen.unwrap_or(request.opened));
-    match resolve_start(
-        elapsed,
-        request.dismissed.map(|t| now.saturating_sub(t)),
-        shell,
-        unchanged,
-    ) {
-        Action::Stop => {
-            if shell {
-                click_status::event(if unchanged {
-                    "start-timeout"
-                } else {
-                    "start-new-action"
-                });
-            }
-            KillTimer(bar, OWNER_TIMER);
-            return;
-        }
-        Action::Dismiss => {
-            if elapsed < 220 {
-                REQUEST.set(Some(request));
-                return;
-            }
-            click_status::event("start-shell-dismiss");
-            fly::yield_to_shell();
-            if GetForegroundWindow() != fg {
-                KillTimer(bar, OWNER_TIMER);
-                return;
-            }
-            let mut escape: [INPUT; 2] = zeroed();
-            for event in &mut escape {
-                event.r#type = INPUT_KEYBOARD;
-                event.Anonymous.ki.wVk = VK_ESCAPE;
-                event.Anonymous.ki.dwExtraInfo = MASK_TAG;
-            }
-            escape[1].Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
-            if SendInput(2, escape.as_ptr(), size_of::<INPUT>() as i32) != 2 {
-                KillTimer(bar, OWNER_TIMER);
-                return;
-            }
-            request.dismissed = Some(now);
-            request.guard = click_guard::Guard::begin();
-        }
-        Action::Reopen if !fg.is_null() => {
-            KillTimer(bar, OWNER_TIMER);
-            if !fly::any_open() && !panel_foreground() {
-                click_status::event("start-reopen");
-                show_custom(bar);
-            }
-            return;
-        }
-        _ => {}
-    }
-    REQUEST.set(Some(request));
-}
-
-pub(super) unsafe fn toggle_custom(bar: HWND) {
-    click_status::event("start-toggle");
-    let waiting = REQUEST
-        .take()
-        .is_some_and(|r| r.dismissed.is_some() && r.guard.is_some_and(|g| g.unchanged()));
-    KillTimer(bar, OWNER_TIMER);
-    if fly::is_open(fly::Kind::Start) || waiting {
-        fly::yield_to_shell();
-        fs_update(bar);
-        return;
-    }
-    // Keep ownership even if Explorer takes focus after the first frame.
-    if SetTimer(bar, OWNER_TIMER, 25, None) != 0 {
-        REQUEST.set(Some(StartRequest {
-            opened: now_ms(),
-            shell_seen: None,
-            dismissed: None,
-            guard: click_guard::Guard::begin(),
-        }));
-    }
-    if panel_foreground() {
-        check_owner(bar);
-    } else {
-        show_custom(bar);
-    }
-}
-
-// Only forward Win once a second key makes this a real shortcut. A lone
-// press never reaches Explorer, including auto-repeat and the final release.
-pub(super) const MASK_TAG: usize = 0x57524d4b;
-
-unsafe fn forward_shortcut(win: u16, event: &KBDLLHOOKSTRUCT) -> bool {
-    let mut pair: [INPUT; 2] = zeroed();
-    for input in &mut pair {
-        input.r#type = INPUT_KEYBOARD;
-        input.Anonymous.ki.dwExtraInfo = MASK_TAG;
-    }
-    pair[0].Anonymous.ki.wVk = win;
-    pair[0].Anonymous.ki.wScan = if win == VK_LWIN { 0x5b } else { 0x5c };
-    pair[0].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-    pair[1].Anonymous.ki.wVk = event.vkCode as u16;
-    pair[1].Anonymous.ki.wScan = event.scanCode as u16;
-    if event.flags & LLKHF_EXTENDED != 0 {
-        pair[1].Anonymous.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
-    }
-    SendInput(2, pair.as_ptr(), size_of::<INPUT>() as i32) == 2
-}
-
-pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == 0 {
-        let event = &*(lp as *const KBDLLHOOKSTRUCT);
-        if event.flags & LLKHF_INJECTED != 0 && event.dwExtraInfo == MASK_TAG {
-            return CallNextHookEx(null_mut(), code, wp, lp);
-        }
-        let key = event.vkCode as u16;
-        let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        // Reserved mask taps used by other hotkey tools are not shortcuts.
-        // Leave real keys (including IME text and accessibility input) alone.
-        if event.flags & LLKHF_INJECTED != 0 && matches!(key, 0 | 0xe8 | 0xff) {
-            return CallNextHookEx(null_mut(), code, wp, lp);
-        }
-        if down {
-            click_guard::new_action();
-        }
-        let modified = down
-            && matches!(key, VK_LWIN | VK_RWIN)
-            && [VK_CONTROL, VK_SHIFT, VK_MENU]
-                .iter()
-                .any(|&k| GetAsyncKeyState(k as i32) < 0);
-        let bar = BAR.load(Relaxed) as HWND;
-        let mut state = CHORD.take();
-        if down && matches!(key, VK_LWIN | VK_RWIN) && state.held != 0 && !state.custom {
-            state.reconcile(GetAsyncKeyState(state.held as i32) < 0);
-        }
-        let route = state.event(
-            key,
-            down,
-            modified,
-            !bar.is_null() && opt(Opt::NativeStart) == 0,
-        );
-        CHORD.set(state);
-        match route {
-            Route::Hold => return 1,
-            Route::Toggle => {
-                PostMessageW(bar, WIN_START, 1, 0);
-                return 1;
-            }
-            Route::Shortcut(win) if forward_shortcut(win, event) => return 1,
-            Route::Native => {
-                PostMessageW(bar, WIN_START, 0, 0);
-            }
-            _ => {}
-        }
-    }
-    CallNextHookEx(null_mut(), code, wp, lp)
 }
 
 fn is_start(path: &str) -> bool {
@@ -507,32 +227,6 @@ unsafe fn overlay(area: RECT, style: u32) -> HWND {
     )
 }
 
-// The shade never takes input. Only its opacity changes during opening.
-pub(super) unsafe fn custom_backdrop(progress: f32) {
-    let bar = BAR.load(Relaxed) as HWND;
-    if bar.is_null() || opt(Opt::StartDim) == 0 {
-        return;
-    }
-    let (left, top, right, bottom) = usable_screen();
-    shade(
-        bar,
-        RECT {
-            left,
-            top,
-            right,
-            bottom,
-        },
-        (progress * 54.0) as u8,
-    );
-}
-
-pub(super) unsafe fn close_backdrop() {
-    let w = SHADE.replace(null_mut());
-    if !w.is_null() {
-        DestroyWindow(w);
-    }
-}
-
 unsafe fn shade(bar: HWND, area: RECT, alpha: u8) {
     if opt(Opt::StartDim) == 0 || alpha == 0 {
         return;
@@ -626,7 +320,7 @@ pub(super) unsafe fn slide(bar: HWND) {
         return;
     };
     let ms = now_ms().saturating_sub(start);
-    let valid = opt(Opt::NativeStart) != 0 && GetForegroundWindow() == fg && panel_foreground();
+    let valid = GetForegroundWindow() == fg && panel_foreground();
     if valid {
         if let Some((panel, r)) = visible_panel(fg) {
             let mut mi: MONITORINFO = zeroed();
@@ -684,33 +378,17 @@ pub(super) unsafe fn slide(bar: HWND) {
     }
 }
 
-pub(super) unsafe fn pressed(bar: HWND) {
-    // The native menu may take a few frames to appear, or be disabled entirely.
-    if START.get().is_null()
-        && (FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) || BAR_P.get() < 1.0)
-    {
-        UNTIL.set(now_ms() + 3000);
-    }
-    fs_update(bar);
-}
-
 pub(super) unsafe fn active(bar: HWND) -> bool {
     if LEGACY_TASKBAR {
         return false;
     }
     let fg = GetForegroundWindow();
     let menu = !fg.is_null() && is_start(&exe_of(fg));
-    if menu {
-        if START.get() != fg {
-            click_status::event("start-shell-foreground");
-        }
-        fly::yield_to_shell();
-    }
     let previous = START.replace(if menu { fg } else { null_mut() });
     if previous != START.get() {
         clear_effects(bar);
     }
-    if menu && opt(Opt::NativeStart) != 0 && previous != fg && !bar.is_null() {
+    if menu && previous != fg && !bar.is_null() {
         SLIDE.set(Some((fg, now_ms())));
         if SetTimer(bar, SLIDE_TIMER, 15, None) != 0 {
             slide(bar);
@@ -719,12 +397,10 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
         }
     }
     if !previous.is_null() && !menu {
-        UNTIL.set(0);
         if !bar.is_null() && MOVED.with_borrow(|v| !v.is_empty()) {
             SetTimer(bar, RESTORE_TIMER, 300, None);
         }
     }
-    let reveal = menu || fly::is_open(fly::Kind::Start) || now_ms() < UNTIL.get();
     let bounds = if menu {
         visible_panel(fg).map(|(_, r)| r)
     } else {
@@ -745,7 +421,7 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
     if changed && !bar.is_null() {
         sync_dock_size(bar);
     }
-    reveal
+    menu
 }
 
 #[cfg(test)]
@@ -790,79 +466,11 @@ mod tests {
             MAG_P.set(1.0);
             BOUNCE.set((3, now_ms()));
             LAST_WAVE.set(Some((20.0, 20.0, vec![(3, 40.0, 110.0)])));
-            UNTIL.set(now_ms() + 1000);
-            assert!(active(null_mut()));
+            active(null_mut());
             assert!(LAST_WAVE.take().is_some());
             assert_eq!(MAG_P.get(), 1.0);
             assert_eq!(BOUNCE.get().0, 3);
             MAG_ON.set(false);
-            UNTIL.set(0);
-        }
-    }
-
-    #[test]
-    fn a_native_race_cannot_change_the_selected_menu_or_override_new_input() {
-        assert_eq!(resolve_start(0, None, true, true), Action::Dismiss);
-        assert_eq!(resolve_start(320, None, true, true), Action::Dismiss);
-        assert_eq!(resolve_start(420, Some(100), true, true), Action::Observe);
-        assert_eq!(resolve_start(420, Some(100), false, true), Action::Observe);
-        assert_eq!(resolve_start(490, Some(170), false, true), Action::Reopen);
-        assert_eq!(resolve_start(490, Some(170), false, false), Action::Stop);
-        assert_eq!(resolve_start(290, None, true, false), Action::Stop);
-        assert_eq!(resolve_start(900, Some(300), false, true), Action::Stop);
-    }
-
-    #[test]
-    fn late_shell_after_initial_custom_frame_is_dismissed_only_once() {
-        assert_eq!(resolve_start(0, None, false, true), Action::Observe);
-        assert_eq!(resolve_start(395, None, true, true), Action::Dismiss);
-        assert_eq!(resolve_start(575, Some(180), true, true), Action::Observe);
-        assert_eq!(resolve_start(600, Some(205), false, true), Action::Reopen);
-        assert_eq!(resolve_start(395, None, true, false), Action::Stop);
-    }
-
-    #[test]
-    fn both_edges_and_repeats_of_a_lone_win_stay_out_of_explorer() {
-        let mut c = Chord::default();
-        for key in [VK_LWIN, VK_RWIN] {
-            for _ in 0..100 {
-                assert_eq!(c.event(key, true, false, true), Route::Hold);
-                assert_eq!(c.event(key, true, false, true), Route::Hold);
-                assert_eq!(c.event(key, false, false, true), Route::Toggle);
-                assert_eq!(c.event(key, false, false, true), Route::Pass);
-            }
-        }
-    }
-
-    #[test]
-    fn missing_shortcut_release_does_not_leak_the_next_win_to_explorer() {
-        let mut c = Chord::default();
-        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Hold);
-        c.reconcile(false);
-        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Hold);
-        assert_eq!(c.event(VK_TAB, true, false, true), Route::Shortcut(VK_LWIN));
-        c.reconcile(true);
-        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Pass);
-        c.reconcile(false);
-        assert_eq!(c.event(VK_LWIN, true, false, true), Route::Hold);
-        assert_eq!(c.event(VK_LWIN, false, false, true), Route::Toggle);
-    }
-
-    #[test]
-    fn shortcuts_forward_once_and_native_mode_keeps_both_edges() {
-        let mut c = Chord::default();
-        for key in [VK_LWIN, VK_RWIN] {
-            for other in [VK_SHIFT, VK_CONTROL, VK_TAB, VK_LEFT, b'R' as u16] {
-                assert_eq!(c.event(key, true, false, true), Route::Hold);
-                assert_eq!(c.event(other, true, false, true), Route::Shortcut(key));
-                assert_eq!(c.event(other, true, false, true), Route::Pass);
-                assert_eq!(c.event(other, false, false, true), Route::Pass);
-                assert_eq!(c.event(key, false, false, true), Route::Pass);
-            }
-            assert_eq!(c.event(key, true, true, true), Route::Pass);
-            assert_eq!(c.event(key, false, false, true), Route::Pass);
-            assert_eq!(c.event(key, true, false, false), Route::Pass);
-            assert_eq!(c.event(key, false, false, false), Route::Native);
         }
     }
 
