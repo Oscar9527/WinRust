@@ -6514,6 +6514,7 @@ unsafe fn win_release(vk: u16) -> bool {
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
         i.Anonymous.ki.dwFlags = flags;
+        i.Anonymous.ki.dwExtraInfo = win_reveal::MASK_TAG;
         i
     };
     let v = [key(0xE8, 0), key(0xE8, KEYEVENTF_KEYUP), key(vk, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)];
@@ -7718,6 +7719,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
+        WM_TIMER if wp == win_reveal::OWNER_TIMER => win_reveal::check_owner(hwnd),
         WM_TIMER if wp == win_reveal::RESTORE_TIMER => win_reveal::restore(hwnd, false),
         WM_TIMER if wp == win_reveal::MENU_TIMER => win_reveal::finish_menu(hwnd),
         WM_TIMER if wp == win_reveal::SLIDE_TIMER => win_reveal::slide(hwnd),

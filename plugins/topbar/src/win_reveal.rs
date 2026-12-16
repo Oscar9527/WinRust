@@ -51,24 +51,128 @@ fn available_height(bottom: i32, menu_bottom: i32, gap: i32, margin: i32, minimu
     (bottom - menu_bottom - gap - margin).max(minimum)
 }
 
-pub(super) unsafe fn toggle_custom(bar: HWND) {
-    // A successful SendInput only means that the events were queued. A
-    // fullscreen shell transition may have opened Start in the meantime.
-    if panel_foreground() {
-        fly::yield_to_shell();
-        pressed(bar);
-        return;
+pub(super) const OWNER_TIMER: usize = 44;
+
+#[derive(Clone, Copy)]
+struct StartRequest {
+    opened: u64,
+    dismissed: Option<u64>,
+    guard: Option<click_guard::Guard>,
+}
+
+thread_local! {
+    static REQUEST: Cell<Option<StartRequest>> = const { Cell::new(None) };
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Stop,
+    Observe,
+    Dismiss,
+    Reopen,
+}
+
+fn resolve_start(age: u64, since_dismiss: Option<u64>, shell: bool, unchanged: bool) -> Action {
+    if !unchanged || age >= 900 {
+        return Action::Stop;
     }
+    match (shell, since_dismiss) {
+        (true, None) if age < 650 => Action::Dismiss,
+        (false, Some(ms)) if ms >= 160 => Action::Reopen,
+        _ => Action::Observe,
+    }
+}
+
+unsafe fn show_custom(bar: HWND) {
     hide_tip(bar);
     thumbs::hide_preview();
-    fly::toggle(fly::Kind::Start);
+    if !fly::is_open(fly::Kind::Start) {
+        fly::toggle(fly::Kind::Start);
+    }
     fs_update(bar);
+}
+
+// Only reconcile a recent explicit WinRust request. Ctrl+Esc, Win+S, a
+// subsequent click or typing in another app must not be overridden.
+pub(super) unsafe fn check_owner(bar: HWND) {
+    let Some(mut request) = REQUEST.take() else {
+        KillTimer(bar, OWNER_TIMER);
+        return;
+    };
+    let now = now_ms();
+    let fg = GetForegroundWindow();
+    let shell = !fg.is_null() && is_start(&exe_of(fg));
+    let unchanged = opt(Opt::NativeStart) == 0 && request.guard.is_some_and(|g| g.unchanged());
+    match resolve_start(
+        now.saturating_sub(request.opened),
+        request.dismissed.map(|t| now.saturating_sub(t)),
+        shell,
+        unchanged,
+    ) {
+        Action::Stop => {
+            KillTimer(bar, OWNER_TIMER);
+            return;
+        }
+        Action::Dismiss => {
+            fly::yield_to_shell();
+            if GetForegroundWindow() != fg {
+                KillTimer(bar, OWNER_TIMER);
+                return;
+            }
+            let mut escape: [INPUT; 2] = zeroed();
+            for event in &mut escape {
+                event.r#type = INPUT_KEYBOARD;
+                event.Anonymous.ki.wVk = VK_ESCAPE;
+                event.Anonymous.ki.dwExtraInfo = MASK_TAG;
+            }
+            escape[1].Anonymous.ki.dwFlags = KEYEVENTF_KEYUP;
+            if SendInput(2, escape.as_ptr(), size_of::<INPUT>() as i32) != 2 {
+                KillTimer(bar, OWNER_TIMER);
+                return;
+            }
+            request.dismissed = Some(now);
+            request.guard = click_guard::Guard::begin();
+        }
+        Action::Reopen if !fg.is_null() => {
+            KillTimer(bar, OWNER_TIMER);
+            if !fly::any_open() && !panel_foreground() {
+                show_custom(bar);
+            }
+            return;
+        }
+        _ => {}
+    }
+    REQUEST.set(Some(request));
+}
+
+pub(super) unsafe fn toggle_custom(bar: HWND) {
+    let waiting = REQUEST
+        .take()
+        .is_some_and(|r| r.dismissed.is_some() && r.guard.is_some_and(|g| g.unchanged()));
+    KillTimer(bar, OWNER_TIMER);
+    if fly::is_open(fly::Kind::Start) || waiting {
+        fly::yield_to_shell();
+        fs_update(bar);
+        return;
+    }
+    if SetTimer(bar, OWNER_TIMER, 25, None) != 0 {
+        REQUEST.set(Some(StartRequest {
+            opened: now_ms(),
+            dismissed: None,
+            guard: click_guard::Guard::begin(),
+        }));
+    }
+    if panel_foreground() {
+        check_owner(bar);
+    } else {
+        show_custom(bar);
+    }
 }
 
 // Mark an unmodified Win press as used before key-up, even when the shell
 // starts processing the physical release before the replacement is delivered.
 // Do not replay the actual modifier or any shortcut key.
-const MASK_TAG: usize = 0x57524d4b;
+pub(super) const MASK_TAG: usize = 0x57524d4b;
 unsafe fn mask_start() {
     let mut tap: [INPUT; 2] = zeroed();
     for input in &mut tap {
@@ -84,7 +188,7 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
     if code == 0 {
         let event = &*(lp as *const KBDLLHOOKSTRUCT);
         let key = event.vkCode as u16;
-        if key == 0xe8 && event.dwExtraInfo == MASK_TAG {
+        if matches!(key, 0xe8 | VK_ESCAPE) && event.dwExtraInfo == MASK_TAG {
             return CallNextHookEx(null_mut(), code, wp, lp);
         }
         let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -100,15 +204,21 @@ pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) 
         let first = down && state.held == 0 && !modified && matches!(key, VK_LWIN | VK_RWIN);
         let reveal = state.event(key, down, modified);
         CHORD.set(state);
-        if first && BAR.load(Relaxed) != 0 && opt(Opt::NativeStart) == 0 { mask_start(); }
+        if first && BAR.load(Relaxed) != 0 && opt(Opt::NativeStart) == 0 {
+            mask_start();
+        }
         if reveal {
             let bar = BAR.load(Relaxed) as HWND;
-            if !bar.is_null() && opt(Opt::NativeStart) == 0 && win_release(key) {
+            if !bar.is_null() && opt(Opt::NativeStart) == 0 {
+                let released = win_release(key);
                 // The injected release has no held key in CHORD and passes through.
                 PostMessageW(bar, WIN_START, 1, 0);
-                return 1;
+                if released {
+                    return 1;
+                }
+            } else {
+                PostMessageW(bar, WIN_START, 0, 0);
             }
-            PostMessageW(bar, WIN_START, 0, 0);
         }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
@@ -326,14 +436,27 @@ unsafe fn overlay(area: RECT, style: u32) -> HWND {
 // The shade never takes input. Only its opacity changes during opening.
 pub(super) unsafe fn custom_backdrop(progress: f32) {
     let bar = BAR.load(Relaxed) as HWND;
-    if bar.is_null() || opt(Opt::StartDim) == 0 { return; }
+    if bar.is_null() || opt(Opt::StartDim) == 0 {
+        return;
+    }
     let (left, top, right, bottom) = usable_screen();
-    shade(bar, RECT { left, top, right, bottom }, (progress * 54.0) as u8);
+    shade(
+        bar,
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        (progress * 54.0) as u8,
+    );
 }
 
 pub(super) unsafe fn close_backdrop() {
     let w = SHADE.replace(null_mut());
-    if !w.is_null() { DestroyWindow(w); }
+    if !w.is_null() {
+        DestroyWindow(w);
+    }
 }
 
 unsafe fn shade(bar: HWND, area: RECT, alpha: u8) {
@@ -598,6 +721,18 @@ mod tests {
             MAG_ON.set(false);
             UNTIL.set(0);
         }
+    }
+
+    #[test]
+    fn a_native_race_cannot_change_the_selected_menu_or_override_new_input() {
+        assert_eq!(resolve_start(0, None, true, true), Action::Dismiss);
+        assert_eq!(resolve_start(320, None, true, true), Action::Dismiss);
+        assert_eq!(resolve_start(420, Some(100), true, true), Action::Observe);
+        assert_eq!(resolve_start(420, Some(100), false, true), Action::Observe);
+        assert_eq!(resolve_start(490, Some(170), false, true), Action::Reopen);
+        assert_eq!(resolve_start(490, Some(170), false, false), Action::Stop);
+        assert_eq!(resolve_start(290, None, true, false), Action::Stop);
+        assert_eq!(resolve_start(900, Some(300), false, true), Action::Stop);
     }
 
     #[test]

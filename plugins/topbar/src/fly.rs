@@ -258,8 +258,12 @@ fn fly_pad() -> i32 {
     if fly_glass() { sc(12) } else { 0 }
 }
 
+fn dark_surface(apple_glass: bool, sampled_dark: bool) -> bool {
+    !apple_glass && sampled_dark
+}
+
 fn fly_dark() -> bool {
-    fly_glass() && FLY_DARK_BG.get()
+    fly_glass() && dark_surface(glass(), FLY_DARK_BG.get())
 }
 fn fly_text() -> u32 {
     if fly_dark() { rgb(248, 250, 255) } else if fly_glass() { rgb(20, 24, 34) } else { pal().text }
@@ -268,7 +272,7 @@ fn fly_dim() -> u32 {
     if fly_dark() { rgb(204, 214, 230) } else if fly_glass() { rgb(78, 90, 112) } else { pal().dim }
 }
 fn fly_accent() -> u32 {
-    if fly_dark() { rgb(64, 167, 227) } else if fly_glass() { rgb(42, 171, 238) } else { pal().accent }
+    if fly_dark() { rgb(64, 167, 227) } else if fly_glass() { rgb(20, 91, 190) } else { pal().accent }
 }
 fn tile_tint(id: u8) -> u32 {
     match id {
@@ -397,7 +401,7 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
         return;
     }
     let pxs = std::slice::from_raw_parts_mut(bits, (win_w * win_h) as usize);
-    let dark = FLY_DARK_BG.get();
+    let dark = fly_dark();
     let clear_mode = clear();
     let fin = FIN.get();
     let bg_rev = FLY_BG_REV.get();
@@ -419,8 +423,10 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
     let sh_sigma = (sc(7) as f32).max(2.5);
     let sh_peak = if dark { 0.38 } else { 0.22 };
     let start_shell = FLY.get() == Some(Kind::Start);
+    let apple_glass = glass();
     let body_alpha = match (clear_mode, dark) {
         _ if start_shell => 1.0,
+        _ if apple_glass => 0.95,
         (true, true) => 0.72,
         (false, true) => 0.80,
         (true, false) => 0.74,
@@ -441,7 +447,7 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
             } else {
                 0.38 * (1.0 - vt) + 0.48 * vt
             };
-            let frost_w = if start_shell { 0.79 } else { frost_w };
+            let frost_w = if apple_glass { 0.90 } else if start_shell { 0.79 } else { frost_w };
             let sheen = (1.0 - vt / 0.28).clamp(0.0, 1.0);
             let sheen_add = if dark { 14.0 * sheen * sheen } else { 10.0 * sheen * sheen };
             let row = (y * win_w) as usize;
@@ -4362,6 +4368,14 @@ mod tests {
             assert!(is_open(Kind::Cal));
             close_now();
         }
+    }
+
+    #[test]
+    fn apple_glass_keeps_light_surfaces_on_dark_and_light_desktops() {
+        assert!(!super::dark_surface(true, true));
+        assert!(!super::dark_surface(true, false));
+        assert!(super::dark_surface(false, true));
+        assert!(!super::dark_surface(false, false));
     }
 
     #[test]
