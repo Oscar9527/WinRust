@@ -1755,7 +1755,8 @@ unsafe fn win_icon(w: HWND) -> HICON {
 
 fn is_host(exe: &str) -> bool {
     const HOSTS: [&str; 8] = ["applicationframehost.exe", "javaw.exe", "java.exe", "pythonw.exe", "python.exe", "mmc.exe", "rundll32.exe", "dllhost.exe"];
-    HOSTS.iter().any(|h| exe.rsplit('\\').next() == Some(*h))
+    let name = exe.rsplit('\\').next().unwrap_or_default();
+    HOSTS.contains(&name)
 }
 
 /// Icon of the Store app behind an ApplicationFrameHost window (cached by app id), null if it cannot be found.
@@ -2064,45 +2065,57 @@ fn window_pin(pins: &[Pin], exe: &str, id: &str) -> Option<usize> {
     pins.iter().position(|p| pin_of_other_exe(&p.target, &p.args, &p.aumid, exe, id))
 }
 
+// Use the same metadata for pin matching, grouping and painting. A second
+// lookup can observe a different window if the app exits during refresh.
+fn group_running_buttons(btns: &mut Vec<Btn>, loose: Vec<(HWND, String, String, HICON)>) {
+    ORDER.with_borrow_mut(|order| {
+        let mut rows: HashMap<_, _> = loose.iter().map(|row| (row.0, (row, false))).collect();
+        order.retain(|w| {
+            let Some((_, seen)) = rows.get_mut(w) else { return false };
+            !std::mem::replace(seen, true)
+        });
+        for &(w, ..) in &loose {
+            if let Some((_, seen)) = rows.get_mut(&w) {
+                if !std::mem::replace(seen, true) { order.push(w); }
+            }
+        }
+        let mut groups: HashMap<(&str, &str), usize> = HashMap::new();
+        for &w in order.iter() {
+            let (_, exe, id, icon) = rows[&w].0;
+            // Hosted apps stay separate. Browser apps can share an exe but differ by AUMID.
+            if !exe.is_empty() && !is_host(exe) {
+                let i = *groups.entry((exe, id)).or_insert(btns.len());
+                if i < btns.len() {
+                    btns[i].wins.push(w);
+                    continue;
+                }
+            }
+            btns.push(Btn { pin: None, wins: vec![w], icon: *icon, mon: 0 });
+        }
+    });
+}
+
 fn refresh_buttons() {
     let mut wins: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
     let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0 }];
     PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut(), mon: 0 })));
-    let mut loose: Vec<HWND> = Vec::new();
+    let mut loose = Vec::new();
     for w in wins {
         let exe = unsafe { exe_of(w) };
-        let id = unsafe { win_meta(w).0 };
+        let (id, icon) = unsafe { win_meta(w) };
         let pin = PINS.with_borrow(|p| window_pin(p, &exe, &id));
         match pin {
             Some(i) => {
                 let button = &mut btns[1 + i];
-                if button.icon.is_null() { button.icon = unsafe { win_meta(w).1 }; }
+                if button.icon.is_null() { button.icon = icon; }
                 button.wins.push(w);
             }
-            None => loose.push(w),
+            None => loose.push((w, exe, id, icon)),
         }
     }
     // EnumWindows lists by z-order, so clicking a window would jump its button to the front: keep the order they first appeared in
-    let mut keys: Vec<String> = vec![String::new(); btns.len()]; // keys[i] belongs to btns[i]; "" matches nothing
-    ORDER.with_borrow_mut(|o| {
-        o.retain(|w| loose.contains(w));
-        o.extend(loose.iter().filter(|w| !o.contains(w)).copied().collect::<Vec<_>>());
-        for &w in o.iter() {
-            // windows of one app share a button (a click then offers the list); generic hosts (Store apps, java...) stay apart (#90)
-            // the window's own AppUserModelID is part of the key: a web app installed from Brave runs as brave.exe too (#118, #117)
-            let exe = unsafe { exe_of(w) };
-            let key = format!("{exe}|{}", unsafe { win_meta(w).0 });
-            let same = (!exe.is_empty() && !is_host(&exe)).then(|| keys.iter().position(|k| *k == key)).flatten();
-            match same {
-                Some(i) => btns[i].wins.push(w),
-                None => {
-                    btns.push(Btn { pin: None, wins: vec![w], icon: unsafe { win_meta(w).1 }, mon: 0 });
-                    keys.push(key);
-                }
-            }
-        }
-    });
+    group_running_buttons(&mut btns, loose);
     let keys: Vec<DragButton> = btns.iter().skip(1).filter_map(key_for_button).collect();
     BUTTON_ORDER.with_borrow_mut(|order| {
         order.retain(|key| keys.contains(key));
@@ -2115,6 +2128,7 @@ fn refresh_buttons() {
         let main = unsafe { MonitorFromWindow(BAR.load(Relaxed) as HWND, MONITOR_DEFAULTTOPRIMARY) } as isize;
         (btns, primary) = by_monitor(btns, main, of);
     }
+    prune_appearances(&btns);
     PRIMARY_N.set(primary);
     BTNS.set(btns);
 }
@@ -2122,13 +2136,22 @@ fn refresh_buttons() {
 /// One entry per button and monitor, so every index-based click, menu and preview sees only that bar's windows (#350).
 /// The primary bar's entries come first (their number is returned); Start and pins stay on it even without windows.
 fn by_monitor(btns: Vec<Btn>, main: isize, of: impl Fn(HWND) -> isize) -> (Vec<Btn>, usize) {
-    let mut others: Vec<isize> = btns.iter().flat_map(|b| &b.wins).map(|&w| of(w)).filter(|&m| m != main).collect();
+    // Take one monitor snapshot. A window can move between two Win32 calls.
+    let monitors: Vec<_> = btns.iter().flat_map(|b| &b.wins).copied().map(of).collect();
+    if monitors.iter().all(|&m| m == main) {
+        let primary = btns.len();
+        return (btns, primary);
+    }
+    let mut others: Vec<_> = monitors.iter().copied().filter(|&m| m != main).collect();
     others.sort();
     others.dedup();
     let (mut out, mut primary) = (Vec::new(), 0);
     for m in std::iter::once(main).chain(others) {
+        let mut remaining = monitors.as_slice();
         for (i, b) in btns.iter().enumerate() {
-            let wins: Vec<HWND> = b.wins.iter().copied().filter(|&w| of(w) == m).collect();
+            let (on, rest) = remaining.split_at(b.wins.len());
+            remaining = rest;
+            let wins: Vec<_> = b.wins.iter().zip(on).filter_map(|(&w, &at)| (at == m).then_some(w)).collect();
             // secondary bars draw Start and idle pins from the primary entries
             if !wins.is_empty() || (m == main && (i == 0 || b.pin.is_some())) {
                 out.push(Btn { pin: b.pin, wins, icon: b.icon, mon: if m == main { 0 } else { m } });
@@ -2938,15 +2961,28 @@ unsafe fn press_t(key: i32) -> f32 {
     (1.0 - t) * (1.0 - t)
 }
 
+fn appearance_key(b: &Btn) -> isize {
+    b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0)
+}
+
+// Keep the first-paint timestamp across refreshes, including secondary bars.
+// Forget removed buttons before Windows can reuse their handles.
+fn prune_appearances(btns: &[Btn]) {
+    SEEN.with_borrow_mut(|seen| {
+        if seen.is_empty() { return; }
+        if btns.len() <= 32 {
+            seen.retain(|key, _| btns.iter().any(|b| appearance_key(b) == *key));
+        } else {
+            let live: std::collections::HashSet<_> = btns.iter().map(appearance_key).collect();
+            seen.retain(|key, _| live.contains(key));
+        }
+    });
+}
+
 /// 0..1 over 260 ms after a taskbar button first appears: new windows pop in instead of snapping into place.
 unsafe fn appear(key: isize) -> f32 {
     let now = now_ms();
-    let t0 = SEEN.with_borrow_mut(|m| {
-        if m.len() > 512 {
-            m.clear(); // shortcut: closed windows are never pruned one by one; a clear only replays the pop-in
-        }
-        *m.entry(key).or_insert(now)
-    });
+    let t0 = SEEN.with_borrow_mut(|m| *m.entry(key).or_insert(now));
     let t = now.saturating_sub(t0) as f32 / 260.0;
     if t >= 1.0 {
         return 1.0;
@@ -5962,7 +5998,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 None => b.icon,
             };
             let ic = button_icon(ic, b.icon);
-            let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
+            let key = appearance_key(b);
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
                 draw_icon(dc, cx - isz / 2, mid - isz / 2, ic, isz);
@@ -6393,7 +6429,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                 None => b.icon,
             };
             let ic = button_icon(ic, b.icon);
-            let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
+            let key = appearance_key(b);
             // squeezes on click, grows in when new, smoothly magnifies on Style::Glass hover
             let isz_f = base_isz * scale * (1.0 - 0.14 * tp) * (0.55 + 0.45 * appear(key));
             if !ic.is_null() {
@@ -8631,6 +8667,58 @@ mod restore_rect_tests {
 #[cfg(test)]
 mod monitor_tests {
     use super::*;
+
+    #[test]
+    fn running_buttons_preserve_order_and_distinguish_hosted_apps() {
+        let row = |n: usize, exe: &str, id: &str| (n as HWND, exe.to_owned(), id.to_owned(), n as HICON);
+        let mut buttons = Vec::new();
+        ORDER.set(vec![2 as HWND, 99 as HWND, 1 as HWND, 2 as HWND]);
+        group_running_buttons(&mut buttons, vec![
+            row(1, "browser.exe", "a"), row(2, "browser.exe", "a"), row(3, "browser.exe", "b"),
+            row(4, "java.exe", ""), row(5, "java.exe", ""), row(6, "", ""), row(7, "", ""),
+        ]);
+        assert_eq!(buttons.len(), 6);
+        assert_eq!(buttons[0].wins, [2 as HWND, 1 as HWND]);
+        assert_eq!(buttons[0].icon, 2 as HICON);
+        assert_eq!(buttons[1].wins, [3 as HWND]);
+        assert!(!ORDER.take().contains(&(99 as HWND)));
+    }
+
+    #[test]
+    fn refresh_regression_moving_window_is_assigned_once() {
+        let calls = Cell::new(0);
+        let w = 73 as HWND;
+        let b = Btn { pin: None, wins: vec![w], icon: null_mut(), mon: 0 };
+        let start = Btn { pin: None, wins: vec![], icon: null_mut(), mon: 0 };
+        let (out, primary) = by_monitor(vec![start, b], 1, |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 { 2 } else { 1 }
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(primary, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].mon, 2);
+        assert_eq!(out[1].wins, [w]);
+    }
+
+    #[test]
+    fn refresh_regression_churn_keeps_existing_animation_times() {
+        SEEN.with_borrow_mut(|seen| {
+            seen.insert(-1, 13);
+            for k in 1..=512 { seen.insert(k, 42); }
+        });
+        unsafe { appear(1); }
+        let mut buttons = vec![Btn { pin: Some(0), wins: vec![], icon: null_mut(), mon: 0 }];
+        buttons.extend((1..=40).map(|n| Btn { pin: None, wins: vec![n as HWND], icon: null_mut(), mon: 2 }));
+        prune_appearances(&buttons);
+        assert_eq!(SEEN.with_borrow(|m| m.len()), 41);
+        prune_appearances(&buttons[..2]);
+        SEEN.with_borrow(|seen| {
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen.get(&-1), Some(&13));
+            assert_eq!(seen.get(&1), Some(&42));
+        });
+    }
 
     #[test]
     fn each_bar_gets_its_own_windows() {
