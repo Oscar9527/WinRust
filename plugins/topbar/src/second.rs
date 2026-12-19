@@ -350,7 +350,7 @@ unsafe fn paint(hwnd: HWND) {
     if hot == CLOCK {
         fill(dc, cb, pal().hover, sc(8));
     }
-    let (tm, dt) = clock_texts();
+    let (tm, dt) = &*clock_texts();
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);

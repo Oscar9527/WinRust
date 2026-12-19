@@ -602,6 +602,7 @@ unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
 }
 thread_local! {
     // The clock uses TIME_NOSECONDS. Width is needed on every hover frame.
+    static CLOCK_TEXT: RefCell<Option<([u16; 5], ClockText)>> = const { RefCell::new(None) };
     static CLOCK_WIDTH: Cell<Option<([u16; 5], u64, i32)>> = const { Cell::new(None) };
 }
 
@@ -623,7 +624,7 @@ fn clock_w() -> i32 {
         }
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() { return sc(CLOCK_MIN); }
-        let (tm, dt) = format_clock(0x0400, &t);
+        let (tm, dt) = &*clock_text_at(&t);
         let tw = text_size(dc, f_bold, &tm).0;
         let dw = text_size(dc, f_small, &dt).0;
         DeleteDC(dc);
@@ -2228,6 +2229,7 @@ fn refresh_windows() {
 fn refresh_status() {
     let n = TICK.get();
     TICK.set(n + 1);
+    refresh_power_setting();
     unsafe {
         let mut p: SYSTEM_POWER_STATUS = zeroed();
         let ok = GetSystemPowerStatus(&mut p) != 0 && p.BatteryFlag & 128 == 0 && p.BatteryLifePercent <= 100;
@@ -2292,12 +2294,22 @@ fn power_keys() -> &'static [i32] {
     }
 }
 
+// Layout, hit-testing and animation all consult this setting. Check the
+// legacy marker once per status tick and immediately after a settings change.
+static POWER_SHOWN: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+
+fn refresh_power_setting() {
+    let shown = !power_off_marker().exists();
+    POWER_SHOWN.get_or_init(|| AtomicBool::new(shown)).store(shown, Relaxed);
+}
+
 pub(crate) fn power_shown() -> bool {
-    !power_off_marker().exists()
+    POWER_SHOWN.get_or_init(|| AtomicBool::new(!power_off_marker().exists())).load(Relaxed)
 }
 
 pub(crate) fn set_power_shown(on: bool) {
     let _ = if on { std::fs::remove_file(power_off_marker()) } else { std::fs::write(power_off_marker(), "1") };
+    refresh_power_setting();
 }
 
 /// Restart or shut down after a confirmation, so a stray click does not end the session.
@@ -5928,14 +5940,39 @@ unsafe fn view_sig() -> u64 {
             }
         }
     });
-    (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
+    (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), power_shown(), clock_texts(), lang_name()).hash(&mut h);
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()
 }
 
-unsafe fn clock_texts() -> (String, String) {
-    clock_texts_of(0x0400) // LOCALE_USER_DEFAULT
+type ClockText = std::rc::Rc<(String, String)>;
+
+unsafe fn clock_text_at(t: &SYSTEMTIME) -> ClockText {
+    let minute = clock_minute(t);
+    if let Some(text) = CLOCK_TEXT.with_borrow(|slot| {
+        slot.as_ref().filter(|(when, _)| *when == minute).map(|(_, text)| text.clone())
+    }) {
+        return text;
+    }
+    let text = ClockText::new(format_clock(0x0400, t)); // LOCALE_USER_DEFAULT
+    if !text.0.is_empty() && !text.1.is_empty() {
+        CLOCK_TEXT.set(Some((minute, text.clone())));
+    }
+    text
 }
+
+unsafe fn clock_texts() -> ClockText {
+    let mut t = zeroed();
+    GetLocalTime(&mut t);
+    clock_text_at(&t)
+}
+
+fn reset_clock_cache() {
+    CLOCK_WIDTH.set(None);
+    CLOCK_TEXT.set(None);
+}
+
+#[cfg(test)]
 /// The time and the date as `locale` (an LCID) formats them: short time without seconds, short date.
 unsafe fn clock_texts_of(locale: u32) -> (String, String) {
     let mut t: SYSTEMTIME = zeroed();
@@ -6077,7 +6114,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
-    let (tm, dt) = clock_texts();
+    let (tm, dt) = &*clock_texts();
     let mid = (cb.top + cb.bottom) / 2;
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, bar_ink(), DT_CENTER);
@@ -6545,7 +6582,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
     let cb = rcell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
-    let (tm, dt) = clock_texts();
+    let (tm, dt) = &*clock_texts();
     SelectObject(dc, f_bold);
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, bar_ink(), DT_CENTER);
     SelectObject(dc, f_small);
@@ -7644,7 +7681,7 @@ unsafe fn recover_after_display_reset(hwnd: HWND) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if matches!(msg, WM_SETTINGCHANGE | WM_TIMECHANGE | WM_FONTCHANGE | WM_DPICHANGED) {
-        CLOCK_WIDTH.set(None);
+        reset_clock_cache();
     }
     if LEGACY_TASKBAR && msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
@@ -8399,6 +8436,84 @@ mod tests {
         clock_w();
         eprintln!("5000 widths: forced remeasure {:?}, cached {:?}", run(true), run(false));
         assert!(CLOCK_WIDTH.get().is_some());
+    }
+
+    #[test]
+    fn clock_text_reuses_one_minute_and_refreshes_after_settings_changes() {
+        use super::*;
+        unsafe {
+            let mut t: SYSTEMTIME = zeroed();
+            GetLocalTime(&mut t);
+            t.wHour = 23;
+            t.wMinute = 59;
+            let first = clock_text_at(&t);
+            assert_eq!(*first, format_clock(0x0400, &t));
+            t.wSecond = (t.wSecond + 1) % 60;
+            assert!(ClockText::ptr_eq(&first, &clock_text_at(&t)));
+            t.wMinute = 58;
+            let other = clock_text_at(&t);
+            assert!(!ClockText::ptr_eq(&first, &other));
+            t.wDay = if t.wDay == 1 { 2 } else { 1 };
+            let day = clock_text_at(&t);
+            assert!(!ClockText::ptr_eq(&other, &day));
+            assert_eq!(*day, format_clock(0x0400, &t));
+            reset_clock_cache();
+            assert!(!ClockText::ptr_eq(&day, &clock_text_at(&t)));
+        }
+    }
+
+    #[test]
+    fn power_setting_refreshes_in_isolated_profile() {
+        use super::*;
+        const CHILD: &str = "WINRUST_POWER_TEST_PROFILE";
+        if let Some(profile) = std::env::var_os(CHILD) {
+            let marker = power_off_marker();
+            assert_eq!(marker.parent(), Some(std::path::Path::new(&profile)));
+            assert!(!marker.exists());
+            assert!(power_shown());
+            set_power_shown(false);
+            assert!(!power_shown() && marker.exists());
+            set_power_shown(true);
+            assert!(power_shown() && !marker.exists());
+            std::fs::write(&marker, "1").unwrap();
+            assert!(power_shown());
+            refresh_power_setting();
+            assert!(!power_shown());
+            std::fs::remove_file(marker).unwrap();
+            refresh_power_setting();
+            assert!(power_shown());
+            return;
+        }
+        let profile = std::env::temp_dir().join(format!("winrust-power-test-{}", std::process::id()));
+        std::fs::create_dir(&profile).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::power_setting_refreshes_in_isolated_profile"])
+            .env(CHILD, &profile).env("APPDATA", &profile)
+            .creation_flags(NO_WINDOW).output().unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && report.contains("1 passed"), "{report}");
+        std::fs::remove_dir(profile).unwrap();
+    }
+
+    #[test]
+    #[ignore = "read-only timing comparison using local Windows settings"]
+    fn status_lookup_timing() {
+        use super::*;
+        let measure = |cold| {
+            let start = std::time::Instant::now();
+            for _ in 0..5000 {
+                let power = if cold { !power_off_marker().exists() } else { power_shown() };
+                std::hint::black_box(power);
+                unsafe {
+                    if cold { std::hint::black_box(clock_texts_of(0x0400)); }
+                    else { std::hint::black_box(clock_texts()); }
+                }
+            }
+            start.elapsed()
+        };
+        refresh_power_setting();
+        assert_eq!(power_shown(), !power_off_marker().exists());
+        eprintln!("5000 status lookups: uncached {:?}, cached {:?}", measure(true), measure(false));
     }
 
     #[test]
