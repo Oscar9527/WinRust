@@ -208,8 +208,30 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
 thread_local! {
     pub(crate) static PVWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static PV: RefCell<(Vec<HWND>, Vec<RECT>, Vec<isize>, Option<usize>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), None)) };
+    static PV_PRESS: Cell<Option<PreviewPress>> = const { Cell::new(None) };
     static PV_BTN: Cell<i32> = const { Cell::new(NONE) };
     static PV_AWAY: Cell<u64> = const { Cell::new(0) };
+}
+
+struct PreviewPress {
+    task: TaskWindow,
+    middle: bool,
+    close: bool,
+}
+
+fn preview_hit(x: i32, y: i32) -> Option<(usize, HWND, bool)> {
+    PV.with_borrow(|p| {
+        let k = card_at(&p.1, x, y)?;
+        let c = close_rect(&p.1[k]);
+        let close = x >= c.left && x < c.right && y >= c.top && y < c.bottom;
+        Some((k, p.0[k], close))
+    })
+}
+
+unsafe fn cancel_press(hwnd: HWND) {
+    PV_PRESS.take();
+    if GetCapture() == hwnd { ReleaseCapture(); }
+    app_click::finish(hwnd);
 }
 
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
@@ -259,16 +281,22 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     InvalidateRect(pv, null(), 0);
 }
 
-pub(crate) unsafe fn hide_preview() {
-    let pv = PVWND.get();
-    if pv.is_null() || IsWindowVisible(pv) == 0 {
-        return;
-    }
+unsafe fn clear_preview(pv: HWND) {
+    cancel_press(pv);
     KillTimer(pv, 1);
-    ShowWindow(pv, SW_HIDE);
     let (_, _, mut ids, _) = PV.take();
     unregister(pv, &mut ids);
     PV_BTN.set(NONE);
+    PV_AWAY.set(0);
+}
+
+pub(crate) unsafe fn hide_preview() {
+    let pv = PVWND.get();
+    if pv.is_null() { return; }
+    let visible = IsWindowVisible(pv) != 0;
+    if !visible && PV_BTN.get() == NONE { return; }
+    clear_preview(pv);
+    if visible { ShowWindow(pv, SW_HIDE); }
 }
 
 pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -278,16 +306,34 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
         WM_MOUSEACTIVATE => {
             let mut pt = POINT::default();
             if (lp >> 16) as u16 as u32 == WM_LBUTTONDOWN && GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
-                if let Some((w, r)) = PV.with_borrow(|p| card_at(&p.1, pt.x, pt.y).map(|k| (p.0[k], p.1[k]))) {
-                    if PtInRect(&close_rect(&r), pt) == 0 {
-                        return app_click::mouse_activate(hwnd, w);
-                    }
+                if let Some((_, w, false)) = preview_hit(pt.x, pt.y) {
+                    return app_click::mouse_activate(hwnd, w);
                 }
             }
             return MA_NOACTIVATE as isize;
         }
-        WM_LBUTTONDOWN => { SetCapture(hwnd); }
-        WM_CAPTURECHANGED => app_click::finish(hwnd),
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            let Some((_, w, close)) = preview_hit(x, y) else { cancel_press(hwnd); return 0 };
+            let Some(task) = TaskWindow::capture(w) else { cancel_press(hwnd); return 0 };
+            let middle = msg == WM_MBUTTONDOWN;
+            if !middle && !close { app_click::begin_target(hwnd, w); }
+            PV_PRESS.set(Some(PreviewPress { task, middle, close: middle || close }));
+            SetCapture(hwnd);
+            if GetCapture() != hwnd { cancel_press(hwnd); }
+        }
+        WM_CAPTURECHANGED => {
+            PV_PRESS.take();
+            app_click::finish(hwnd);
+        }
+        WM_CANCELMODE => cancel_press(hwnd),
+        WM_SHOWWINDOW if wp == 0 => {
+            if PV_BTN.get() != NONE { clear_preview(hwnd); }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_DESTROY => {
+            clear_preview(hwnd);
+            PVWND.set(null_mut());
+        }
         WM_MOUSEMOVE => {
             let k = PV.with_borrow(|p| card_at(&p.1, x, y));
             if PV.with_borrow_mut(|p| std::mem::replace(&mut p.3, k)) != k {
@@ -295,13 +341,19 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
-            let Some((k, w, r)) = PV.with_borrow(|p| card_at(&p.1, x, y).map(|k| (k, p.0[k], p.1[k]))) else {
-                if GetCapture() == hwnd { ReleaseCapture(); }
+            let Some(press) = PV_PRESS.take() else { return 0 };
+            if press.middle != (msg == WM_MBUTTONUP) {
+                PV_PRESS.set(Some(press));
                 return 0;
-            };
-            let c = close_rect(&r);
-            if msg == WM_MBUTTONUP || (x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
-                task_window::post_close(w);
+            }
+            let Some((k, w, close)) = preview_hit(x, y) else { cancel_press(hwnd); return 0 };
+            if GetCapture() != hwnd || press.task.hwnd != w || !press.task.current()
+                || press.close != (press.middle || close) {
+                cancel_press(hwnd);
+                return 0;
+            }
+            if press.close {
+                if !task_window::post_close(w) { cancel_press(hwnd); return 0; }
                 let mut rest = PV.with_borrow(|p| p.0.clone());
                 rest.remove(k);
                 if rest.is_empty() {
@@ -315,7 +367,7 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 app_click::raise(w);
                 hide_preview();
             }
-            if GetCapture() == hwnd { ReleaseCapture(); }
+            cancel_press(hwnd);
         }
         WM_TIMER if wp == 1 => {
             let mut pt = POINT { x: 0, y: 0 };
@@ -339,6 +391,111 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
 #[cfg(test)]
 mod tests {
     use super::grid;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DWM"]
+    fn hiding_preview_releases_live_thumbnails_and_capture() {
+        use super::*;
+        unsafe {
+            let class = wide("WinRustPreviewTest");
+            let hi = GetModuleHandleW(null());
+            assert_ne!(RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(pv_proc), hInstance: hi, lpszClassName: class.as_ptr(), ..zeroed()
+            }), 0);
+            let make = |name| CreateWindowExW(WS_EX_TOOLWINDOW, name, null(), WS_POPUP,
+                -500, -500, 300, 180, null_mut(), null_mut(), hi, null());
+            let source = make(wide("Static").as_ptr());
+            let host = make(class.as_ptr());
+            assert!(!host.is_null() && !source.is_null());
+            PVWND.set(host);
+            ShowWindow(source, SW_SHOWNOACTIVATE);
+            let rect = RECT { left: 0, top: 0, right: 280, bottom: 160 };
+            for round in 0..10 {
+                ShowWindow(host, SW_SHOWNOACTIVATE);
+                let ids = register(host, &[source], &[rect]);
+                let id = ids[0];
+                assert_ne!(id, 0);
+                let mut size = SIZE { cx: 0, cy: 0 };
+                assert_eq!(DwmQueryThumbnailSourceSize(id, &mut size), 0);
+                PV.set((vec![source], vec![rect], ids, None));
+                PV_BTN.set(1);
+                SendMessageW(host, WM_MBUTTONDOWN, 0, (80 << 16) | 40);
+                assert_eq!(GetCapture(), host);
+                if round % 2 == 0 { ShowWindow(host, SW_HIDE); } else { hide_preview(); }
+                assert_ne!(GetCapture(), host);
+                assert_ne!(DwmQueryThumbnailSourceSize(id, &mut size), 0);
+                assert!(PV.with_borrow(|p| p.2.is_empty()));
+                assert!(CARD_ICONS.with_borrow(|all| !all.contains_key(&(host as usize))));
+                assert!(CARD_TITLES.with_borrow(|all| !all.contains_key(&(host as usize))));
+            }
+            DestroyWindow(host);
+            DestroyWindow(source);
+            assert!(PVWND.get().is_null());
+            clear_icon_cache();
+            UnregisterClassW(class.as_ptr(), hi);
+        }
+    }
+
+    #[test]
+    fn preview_close_requires_a_matching_press_and_release() {
+        use super::*;
+        unsafe {
+            let make = || {
+                let w = CreateWindowExW(WS_EX_TOOLWINDOW, wide("Static").as_ptr(), null(),
+                    WS_POPUP, -400, -400, 200, 120, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+                assert!(!w.is_null());
+                w
+            };
+            let (host, first, second) = (make(), make(), make());
+            let rect = RECT { left: 0, top: 0, right: 200, bottom: 120 };
+            let close = close_rect(&rect);
+            let point = |x: i32, y: i32| ((y << 16) | x) as LPARAM;
+            let cross = point(close.right - 1, close.top + 1);
+            let body = point(10, 90);
+            let show = |w| PV.set((vec![w], vec![rect], vec![], None));
+            let send = |msg, at| pv_proc(host, msg, 0, at);
+            let closed = |w| PeekMessageW(&mut MSG::default(), w, WM_CLOSE, WM_CLOSE, PM_REMOVE) != 0;
+            show(first);
+            send(WM_LBUTTONDOWN, body);
+            send(WM_LBUTTONUP, cross);
+            assert!(!closed(first), "sliding onto the X closed the window");
+            send(WM_LBUTTONDOWN, cross);
+            show(second);
+            send(WM_LBUTTONUP, cross);
+            assert!(!closed(first) && !closed(second), "card changed during press");
+            send(WM_MBUTTONUP, body);
+            assert!(!closed(second), "orphaned middle release");
+            send(WM_LBUTTONDOWN, cross);
+            send(WM_CAPTURECHANGED, 0);
+            send(WM_LBUTTONUP, cross);
+            assert!(!closed(second), "lost capture");
+            send(WM_LBUTTONDOWN, cross);
+            send(WM_CANCELMODE, 0);
+            send(WM_LBUTTONUP, cross);
+            assert!(!closed(second), "cancelled click");
+            PVWND.set(host);
+            PV_BTN.set(1);
+            send(WM_MBUTTONDOWN, body);
+            hide_preview();
+            assert_ne!(GetCapture(), host);
+            assert!(PV.with_borrow(|p| p.0.is_empty()));
+            assert_eq!(PV_BTN.get(), NONE);
+            show(second);
+            send(WM_MBUTTONUP, body);
+            assert!(!closed(second), "release after reopening");
+            PVWND.set(null_mut());
+            send(WM_LBUTTONDOWN, cross);
+            send(WM_LBUTTONUP, cross);
+            assert!(closed(second));
+            show(first);
+            send(WM_MBUTTONDOWN, body);
+            send(WM_MBUTTONUP, body);
+            assert!(closed(first));
+            assert_ne!(GetCapture(), host);
+            PV.take();
+            for w in [host, first, second] { DestroyWindow(w); }
+        }
+    }
 
     #[test]
     fn preview_clears_the_magnified_icon_at_multiple_scales() {
