@@ -20,6 +20,7 @@ enum Stage {
 
 #[derive(Clone, Copy)]
 struct Pending {
+    request: usize,
     window: HWND,
     identity: Option<WindowIdentity>,
     pid: u32,
@@ -255,7 +256,7 @@ pub(super) unsafe fn cancel() {
 // ticks. Only record the two windows involved in this click, never identities.
 pub(super) unsafe fn foreground_changed(w: HWND) {
     if let Some(p) = PENDING.get() {
-        if now_ms().saturating_sub(p.started) <= MAX_AGE && p.guard.unchanged() {
+        if now_ms().saturating_sub(p.started) <= MAX_AGE && p.unchanged() {
             if w == p.window {
                 event("focus-target");
             } else if w == p.previous {
@@ -345,6 +346,11 @@ fn due(stage: Stage) -> u64 {
 }
 
 unsafe fn schedule(bar: HWND, p: Pending) {
+    // Window calls can dispatch another click before the old handler returns.
+    // Reject the old request before it can replace either the timer or payload.
+    if p.request != REQUEST.get() {
+        return;
+    }
     let remaining = due(p.stage)
         .saturating_sub(now_ms().saturating_sub(p.started))
         .max(1);
@@ -357,7 +363,7 @@ unsafe fn schedule(bar: HWND, p: Pending) {
 // on this thread. A late completion must never act on a newer click.
 unsafe extern "system" fn responsive(_: HWND, _: u32, request: usize, _: LRESULT) {
     let Some(mut p) = PENDING.get() else { return };
-    if REQUEST.get() != request || p.stage != Stage::Waiting {
+    if p.request != request || REQUEST.get() != request || p.stage != Stage::Waiting {
         return;
     }
     let bar = BAR.load(Relaxed) as HWND;
@@ -379,6 +385,7 @@ unsafe extern "system" fn responsive(_: HWND, _: u32, request: usize, _: LRESULT
 
 pub(super) unsafe fn raise(w: HWND) {
     cancel();
+    let request = REQUEST.get();
     let pid = pid_of(w);
     if pid == 0 {
         // Leave the original click intact so finish() can restore focus.
@@ -404,9 +411,15 @@ pub(super) unsafe fn raise(w: HWND) {
     let started = now_ms();
     // A successful cross-queue request need not be observable yet. Never join
     // another application's input queue, inject Alt or call SetFocus on its HWND.
+    if request != REQUEST.get() {
+        return;
+    }
     let guard = click_guard::Guard::begin();
     restore_for_activation(w);
     let target = activation_target(w);
+    if request != REQUEST.get() {
+        return;
+    }
     let mut stage = Stage::First;
     if GetForegroundWindow() == target {
         uncover(target);
@@ -419,7 +432,7 @@ pub(super) unsafe fn raise(w: HWND) {
         event("requested");
     } else {
         event("request-rejected");
-        if SendMessageCallbackW(target, WM_NULL, 0, 0, Some(responsive), REQUEST.get()) != 0 {
+        if SendMessageCallbackW(target, WM_NULL, 0, 0, Some(responsive), request) != 0 {
             stage = Stage::Waiting;
         }
     }
@@ -431,6 +444,7 @@ pub(super) unsafe fn raise(w: HWND) {
         schedule(
             bar,
             Pending {
+                request,
                 window: w,
                 identity,
                 pid,
@@ -446,6 +460,10 @@ pub(super) unsafe fn raise(w: HWND) {
 }
 
 impl Pending {
+    fn unchanged(self) -> bool {
+        self.request == REQUEST.get() && self.guard.unchanged()
+    }
+
     fn should_retry(self, now: u64, fg: HWND, pid: u32, unchanged: bool) -> bool {
         let limit = match self.stage {
             Stage::First | Stage::Late => MAX_AGE,
@@ -462,15 +480,16 @@ impl Pending {
 pub(super) unsafe fn check(bar: HWND) {
     KillTimer(bar, TIMER);
     let Some(p) = PENDING.take() else { return };
-    let request = REQUEST.get();
+    if p.request != REQUEST.get() {
+        return;
+    }
     check_pending(bar, p);
     // A rescheduled check still owns the handoff. A newer click or input
     // cancels the old one even when a callback ran during verification.
     if !p.surface.is_null()
         && PENDING.get().is_none()
-        && REQUEST.get() == request
         && GetForegroundWindow() == p.surface
-        && p.guard.unchanged()
+        && p.unchanged()
         && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
     {
         return_focus(p.surface, p.previous, p.previous_pid);
@@ -484,16 +503,17 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
         return;
     }
     if pid_of(p.window) != p.pid || IsWindowVisible(p.window) == 0 {
-        if matches!(p.stage, Stage::First | Stage::Late)
-            && elapsed <= MAX_AGE
-            && p.guard.unchanged()
-        {
+        if matches!(p.stage, Stage::First | Stage::Late) && elapsed <= MAX_AGE && p.unchanged() {
             if let Some(next) = p.identity.and_then(|id| id.replacement()) {
                 let fg = GetForegroundWindow();
-                if fg == next || p.should_retry(now_ms(), fg, pid_of(next), p.guard.unchanged()) {
+                if fg == next || p.should_retry(now_ms(), fg, pid_of(next), p.unchanged()) {
                     event("window-replaced");
                     if fg != next {
-                        SetForegroundWindow(activation_target(next));
+                        let target = activation_target(next);
+                        if !p.unchanged() || GetForegroundWindow() != fg {
+                            return;
+                        }
+                        SetForegroundWindow(target);
                     }
                     p.window = next;
                     p.identity = None;
@@ -523,9 +543,7 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
     }
     if fg == target && IsIconic(target) == 0 {
         if covered(target) {
-            if matches!(p.stage, Stage::First | Stage::Late)
-                && elapsed <= MAX_AGE
-                && p.guard.unchanged()
+            if matches!(p.stage, Stage::First | Stage::Late) && elapsed <= MAX_AGE && p.unchanged()
             {
                 uncover(target);
             }
@@ -540,7 +558,7 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
                     && GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0
                 {
                     event("blocked-by-topmost");
-                    if p.guard.unchanged() && !TIPWND.get().is_null() {
+                    if p.unchanged() && !TIPWND.get().is_null() {
                         let mut pt = POINT::default();
                         GetCursorPos(&mut pt);
                         let tip = t!("Окно перекрыто закреплённым окном", "An always-on-top window is covering this app", ja:"最前面のウィンドウに隠れています", pt:"Uma janela sempre no topo cobre o aplicativo", zh:"有置顶窗口挡住了这个应用");
@@ -553,7 +571,7 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
                 return;
             }
         }
-        if p.stage == Stage::First && p.guard.unchanged() {
+        if p.stage == Stage::First && p.unchanged() {
             p.stage = Stage::Late;
             schedule(bar, p);
         } else {
@@ -577,7 +595,7 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
         event("not-foreground-after-retry");
         return;
     }
-    if !p.guard.unchanged() || GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
+    if !p.unchanged() || GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
         event("new-input");
         return;
     }
@@ -597,7 +615,7 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
             10,
             null_mut(),
         ) != 0
-            && p.guard.unchanged()
+            && p.unchanged()
             && GetForegroundWindow() == fg
             && IsIconic(target) != 0
             && pid_of(p.window) == p.pid
@@ -634,7 +652,7 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
         now_ms(),
         GetForegroundWindow(),
         pid_of(p.window),
-        p.guard.unchanged(),
+        p.unchanged(),
     ) || (fg == p.previous
         && !p.previous.is_null()
         && (IsWindow(p.previous) == 0 || IsIconic(p.previous) != 0))
@@ -658,6 +676,58 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_verification_cannot_replace_a_newer_click() {
+        unsafe {
+            let bar = CreateWindowExW(
+                0,
+                wide("Static").as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!bar.is_null());
+            let old = Pending {
+                request: REQUEST.get(),
+                window: 1 as HWND,
+                identity: None,
+                pid: 7,
+                previous: null_mut(),
+                previous_pid: 0,
+                surface: null_mut(),
+                guard: click_guard::Guard::begin().unwrap(),
+                started: now_ms(),
+                stage: Stage::Late,
+            };
+            // The timer already took the old request. A second press
+            // arrives while the first handler is inside a window call.
+            cancel();
+            let new = Pending {
+                request: REQUEST.get(),
+                window: 2 as HWND,
+                stage: Stage::First,
+                ..old
+            };
+            schedule(bar, new);
+            assert_eq!(PENDING.get().unwrap().window, new.window);
+            schedule(bar, old);
+            let remaining = PENDING.take().unwrap();
+            KillTimer(bar, TIMER);
+            DestroyWindow(bar);
+            assert_eq!(
+                remaining.window, new.window,
+                "the old timer overwrote the new request"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires a foreground-capable interactive Windows desktop"]
@@ -972,6 +1042,7 @@ mod tests {
             // A rejected retry leaves no CLICK for finish() to consume.
             // Only the terminal check can give the original app focus back.
             let rejected = || Pending {
+                request: REQUEST.get(),
                 window: target,
                 identity: None,
                 pid: pid_of(target),
@@ -1159,6 +1230,7 @@ mod tests {
             };
             let (target, cover, other) = (make(), make(), make());
             let pending = || Pending {
+                request: REQUEST.get(),
                 window: target,
                 identity: None,
                 pid: pid_of(target),
@@ -1215,6 +1287,7 @@ mod tests {
     #[test]
     fn retry_requires_the_original_foreground_and_no_new_input() {
         let p = Pending {
+            request: REQUEST.get(),
             window: 1 as HWND,
             identity: None,
             previous: 2 as HWND,
@@ -1248,6 +1321,7 @@ mod tests {
     #[test]
     fn a_slow_queue_must_reply_before_retrying_and_cannot_override_new_input() {
         let p = Pending {
+            request: REQUEST.get(),
             window: 1 as HWND,
             identity: None,
             previous: 2 as HWND,
@@ -1280,6 +1354,7 @@ mod tests {
         assert!(due(Stage::First) < due(Stage::Late));
         assert!(due(Stage::Late) < MAX_AGE);
         let p = Pending {
+            request: REQUEST.get(),
             window: 1 as HWND,
             identity: None,
             previous: 2 as HWND,

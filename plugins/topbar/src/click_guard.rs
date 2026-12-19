@@ -35,6 +35,9 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 pub(super) unsafe fn ready() {
+    // Publish the thread only after its message queue exists.
+    let mut message = MSG::default();
+    PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
     THREAD.store(
         windows_sys::Win32::System::Threading::GetCurrentThreadId(),
         SeqCst,
@@ -44,6 +47,11 @@ pub(super) unsafe fn ready() {
 // Runs on the existing keyboard message thread, never on the rendering thread.
 pub(super) unsafe fn dispatch(m: &MSG) -> bool {
     if m.message == START {
+        let serial = m.lParam as u32;
+        if serial != SERIAL.load(SeqCst) {
+            return true;
+        }
+        let continuous = WATCHING.load(SeqCst);
         let old = TIMEOUT.replace(0);
         if old != 0 {
             KillTimer(null_mut(), old);
@@ -72,9 +80,11 @@ pub(super) unsafe fn dispatch(m: &MSG) -> bool {
                 None,
             ));
             if TIMEOUT.get() != 0 {
-                // Any input in the gap before the hook was live must fail closed.
-                if input_time() != Some(m.wParam as u32) {
-                    SERIAL.fetch_add(1, SeqCst);
+                // Only the first install has a blind gap. When renewing,
+                // the hooks have already counted clicks, wheels and keys.
+                // GetLastInputInfo also counts harmless pointer movement.
+                if !continuous && input_time() != Some(m.wParam as u32) {
+                    let _ = SERIAL.compare_exchange(serial, serial.wrapping_add(1), SeqCst, SeqCst);
                 }
                 WATCHING.store(true, SeqCst);
                 return true;
@@ -114,11 +124,15 @@ pub(super) struct Guard {
 }
 impl Guard {
     pub(super) unsafe fn begin() -> Option<Self> {
-        let serial = SERIAL.load(SeqCst);
-        let input = input_time()?;
         let id = THREAD.load(SeqCst);
+        let serial = if id == 0 {
+            SERIAL.load(SeqCst)
+        } else {
+            SERIAL.fetch_add(1, SeqCst).wrapping_add(1)
+        };
+        let input = input_time()?;
         if id != 0 {
-            PostThreadMessageW(id, START, input as usize, 0);
+            PostThreadMessageW(id, START, input as usize, serial as LPARAM);
         }
         Some(Self { input, serial })
     }
@@ -150,6 +164,7 @@ mod tests {
         unsafe {
             let mut m: MSG = zeroed();
             m.message = START;
+            m.lParam = SERIAL.load(SeqCst) as LPARAM;
             m.wParam = input_time().unwrap() as usize;
             assert!(dispatch(&m));
             let keyboard = KEYBOARD.get();
@@ -162,13 +177,26 @@ mod tests {
                 serial: SERIAL.load(SeqCst),
                 input: m.wParam as u32,
             };
+            // GetLastInputInfo advances on pointer motion. While both hooks
+            // are live, no action was missed between these two starts.
+            m.wParam = guard.input.wrapping_sub(1) as usize;
+            assert!(dispatch(&m));
+            assert!(
+                guard.unchanged(),
+                "moving the pointer cancelled a rapid repeat click"
+            );
             new_action();
             assert!(!guard.unchanged());
+            // A delayed START must not renew a completed observation.
+            let stale = m;
             m.message = WM_TIMER;
             m.wParam = TIMEOUT.get();
             assert!(dispatch(&m));
             assert!(!WATCHING.load(SeqCst));
             assert!(KEYBOARD.get().is_null() && HOOK.get().is_null());
+            assert_eq!(TIMEOUT.get(), 0);
+            assert!(dispatch(&stale));
+            assert!(!WATCHING.load(SeqCst));
             assert_eq!(TIMEOUT.get(), 0);
         }
     }

@@ -14,7 +14,7 @@ win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索
 
 主屏和副屏都在左键按下时调用 `app_click::begin_press`。如果窗口已经通过 WM_MOUSEACTIVATE 激活，保留切换前的窗口。否则复核当前单窗口按钮，必要时在这次按下事件内申请激活 Dock。窗口组、未运行应用和当前未最小化的前台应用不走这条补救路径。
 
-本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 5 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
+本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 6 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
 
 当切换失败时，只有 Dock 仍持有前台、用户没有新操作、原窗口进程未变且仍可见可用时才尝试交还焦点。日志中的 `return-requested` 和 `return-rejected` 表示 Windows 对这次交还请求的返回值。
 
@@ -30,7 +30,7 @@ win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索
 
 当系统拒绝首次请求时，Dock 通过异步 WM_NULL 等待应用处理消息。仅在收到当前点击的回调后，才可按相同条件补试，最迟 900 毫秒。超过期限或收到新点击后，旧回调失效。若前台尚未确定或窗口仍最小化，最晚约 1100 毫秒只读确认一次。目标位于前台时还抽查五个点，若均被同一无关窗口遮挡，不执行最小化，也不取消其他应用的置顶。
 
-click_guard.rs 在现有按键观察线程上短暂监听鼠标按钮与滚轮，约 950 毫秒后解除。只判断是否有新操作，移动指针不取消补试。监听不可用时用系统的最后输入时间做保守判断。click_status.rs 在后台写入本地 Dock-click.log，约 16 KiB 后重新开始。只记录事件序号和结果，不记录应用名、窗口标题、窗口句柄、键值或鼠标位置，不上传。
+click_guard.rs 在现有按键观察线程上短暂监听鼠标按钮与滚轮，约 950 毫秒后解除。只判断是否有新操作，移动指针不取消补试。监听不可用时用系统的最后输入时间做保守判断。连续点击时，旧请求不能覆盖新请求的验证计时器，已启用的监听器会区分鼠标移动和新操作。click_status.rs 在后台合并已排队的日志事件，每批最多 64 条。写入将超过 16 KiB 时，从新文件头开始写这一批。只记录事件序号和结果，不记录应用名、窗口标题、窗口句柄、键值或鼠标位置，不上传。
 
 诊断时先看 press 后是否有 release。capture-lost 表示鼠标捕获被中断，window-picker 表示出现多窗口选择，window-gone 表示目标窗口消失，cloaked 表示系统隐藏了窗口。retry 表示执行了一次补试，new-input 表示检测到新操作，blocked-by-topmost 表示置顶遮挡。foreground 表示前台检查通过，not-foreground-after-retry 表示补试仍然没有切到目标窗口。 requested 表示系统接受请求，request-rejected 表示首次请求被拒绝。queue-ready 表示应用已响应，queue-timeout 表示在时限内没有收到响应。focus-target 和 focus-back 分别表示系统通知目标和原窗口到了前台，intermediate-foreground 表示首次复查时另有窗口在前台。click-activated 表示点击使 Dock 短暂得到前台。restore-command 和 restore-fallback 分别标记首次还原命令和备用还原。release-replaced 和 window-replaced 表示按下期间或请求后更换了窗口。
 
