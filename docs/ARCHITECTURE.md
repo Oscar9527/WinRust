@@ -10,6 +10,12 @@
 
 win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索面板，按设置调整位置、动效和 Dock 可用高度。Dock 上可选的 Windows 按钮调用系统开始菜单。键盘 Win 和组合键由系统直接处理。click_guard.rs 在点击后的窗口激活检查期间临时安装键鼠监听，用新输入取消待处理的重试，不读取键值。最后一次检查开始约 950 毫秒后卸载监听。
 
+### 检查应用点击
+
+主屏和副屏都在左键按下时调用 `app_click::begin_press`。如果窗口已经通过 WM_MOUSEACTIVATE 激活，保留切换前的窗口。否则复核当前单窗口按钮，必要时在这次按下事件内申请激活 Dock。窗口组、未运行应用和当前未最小化的前台应用不走这条补救路径。
+
+本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 5 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
+
 ### 空闲开销采样
 
 启动 Dock 后等界面稳定，移开鼠标，保持相同的显示器、应用和电源设置。运行 `./scripts/measure-dock.ps1 -Seconds 10 -Samples 3`。脚本按 Dock 主窗口定位进程，不包含守护进程和桌面窗口管理器。Cycles 是单段 CPU 周期数，TotalCycles 是累计值。比较时检查采样时长和可见模糊窗口数 Surfaces 是否一致，重复多轮。周期数不能直接换算成 CPU 占用率。

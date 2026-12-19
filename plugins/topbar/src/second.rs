@@ -380,7 +380,10 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
             if crate::opt(crate::Opt::OwnMonitor) != 0 {
                 wins.retain(|&w| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
             }
-            let at = wins.iter().position(|&w| w == app_window());
+            let previous = if msg == WM_LBUTTONDOWN && wins.len() == 1 {
+                app_click::begin_press(hwnd, i)
+            } else { app_window() };
+            let at = wins.iter().position(|&w| w == previous);
             match msg {
                 // several windows: the next one each click (the list menu belongs to the primary bar)
                 WM_LBUTTONDOWN if wins.len() > 1 => {
@@ -396,7 +399,7 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
                         }
                     }
                 }
-                WM_LBUTTONDOWN => click_from(i, true, false, app_window()),
+                WM_LBUTTONDOWN => click_from(i, true, false, previous),
                 WM_MBUTTONDOWN => click(i, false, true),
                 _ => {}
             }
@@ -441,7 +444,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             press_button(hwnd, hit(hwnd, x), msg);
             app_click::finish(hwnd);
-            app_click::hover(hwnd, NONE);
+            app_click::hover(hwnd, hit(hwnd, x));
             InvalidateRect(hwnd, null(), 0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

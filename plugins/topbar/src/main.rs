@@ -7881,7 +7881,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app_click::cancel();
                     click_status::event("press");
                     BUTTON_DRAG.set(Some(ButtonDrag {
-                        button, start_x: x, start_y: y, moved: false, foreground: app_window(),
+                        button, start_x: x, start_y: y, moved: false, foreground: app_click::begin_press(hwnd, h),
                         task: app_click::pressed_task(h),
                     }));
                     SetCapture(hwnd);

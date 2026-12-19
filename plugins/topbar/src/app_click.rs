@@ -99,15 +99,19 @@ thread_local! {
     static CLICK: Cell<Option<(HWND, HWND, u32)>> = const { Cell::new(None) };
 }
 
+unsafe fn needs_handoff(window: HWND, previous: HWND) -> bool {
+    !window.is_null()
+        && IsWindowVisible(window) != 0
+        && (window != previous || IsIconic(window) != 0)
+}
+
 // WS_EX_NOACTIVATE suppresses WM_MOUSEACTIVATE entirely. Let Windows route
 // actual left clicks to the Dock while keeping hover, system controls, picker
 // and minimize clicks non-activating. Remember the app *before* the handoff.
 pub(super) unsafe fn mouse_activate(surface: HWND, window: HWND) -> LRESULT {
     let previous = app_window();
-    if window.is_null()
-        || IsWindowVisible(window) == 0
-        || (window == previous && IsIconic(window) == 0)
-    {
+    CLICK.set(None);
+    if !needs_handoff(window, previous) {
         return MA_NOACTIVATE as LRESULT;
     }
     CLICK.set(Some((surface, previous, pid_of(previous))));
@@ -151,6 +155,46 @@ unsafe fn set_passive(surface: HWND, passive: bool) {
 
 pub(super) unsafe fn button_activation(surface: HWND, index: i32) -> LRESULT {
     mouse_activate(surface, button_window(index))
+}
+
+// A stationary pointer can outlive a foreground change, icon regrouping
+// or a press on another monitor. WS_EX_NOACTIVATE may then suppress
+// WM_MOUSEACTIVATE. Recheck on the actual down event, before capture or
+// release. Do not take focus on hover, on a timer, or for a minimize click.
+pub(super) unsafe fn begin_press(surface: HWND, index: i32) -> HWND {
+    let previous = app_window();
+    let current = GetForegroundWindow();
+    if current == surface {
+        if let Some((owner, before, pid)) = CLICK.get()
+            && owner == surface
+            && pid_of(before) == pid
+        {
+            return before;
+        }
+        return previous;
+    }
+    CLICK.set(None);
+    if current == previous && !current.is_null() {
+        handoff(surface, index, previous, |bar| {
+            SetForegroundWindow(bar) != 0
+        });
+    }
+    previous
+}
+
+unsafe fn handoff(surface: HWND, index: i32, previous: HWND, activate: impl FnOnce(HWND) -> bool) {
+    let target = button_window(index);
+    if !needs_handoff(target, previous) {
+        return;
+    }
+    set_passive(surface, false);
+    CLICK.set(Some((surface, previous, pid_of(previous))));
+    if activate(surface) {
+        event("press-activated");
+    } else {
+        CLICK.set(None);
+        event("press-rejected");
+    }
 }
 
 pub(super) unsafe fn finish(surface: HWND) {
@@ -574,6 +618,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stationary_press_rechecks_passive_surface_without_stealing_other_clicks() {
+        unsafe {
+            let make = || {
+                let w = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    wide("Static").as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    -200,
+                    -200,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                assert!(!w.is_null());
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                w
+            };
+            let (bar, front, target) = (make(), make(), make());
+            let button = |wins| Btn {
+                pin: None,
+                wins,
+                icon: null_mut(),
+                mon: 0,
+            };
+            BTNS.set(vec![
+                button(vec![]),
+                button(vec![front]),
+                button(vec![front, target]),
+            ]);
+            for i in [NONE, CLOCK, 0, 1, 2] {
+                handoff(bar, i, front, |_| panic!("unexpected focus request"));
+            }
+            // The same physical slot now represents a different application.
+            BTNS.with_borrow_mut(|b| b[1].wins = vec![target]);
+            let mut attempts = 0;
+            handoff(bar, 1, front, |surface| {
+                attempts += 1;
+                assert_eq!(surface, bar);
+                assert_eq!(
+                    GetWindowLongW(bar, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE,
+                    0
+                );
+                true
+            });
+            assert_eq!(CLICK.take(), Some((bar, front, pid_of(front))));
+            handoff(bar, 1, front, |_| {
+                attempts += 1;
+                false
+            });
+            assert_eq!(attempts, 2);
+            assert!(CLICK.get().is_none());
+            ShowWindow(target, SW_HIDE);
+            handoff(bar, 1, front, |_| panic!("hidden task"));
+            BTNS.set(vec![]);
+            for w in [bar, front, target] {
+                DestroyWindow(w);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn only_rebind_a_destroyed_window_with_a_unique_replacement() {
         unsafe {
@@ -657,6 +766,11 @@ mod tests {
                 button(vec![front, target]),
             ]);
             force_fg(front);
+            assert_eq!(
+                GetForegroundWindow(),
+                front,
+                "test setup: foreground unavailable before hover"
+            );
             let passive = || GetWindowLongW(bar, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0;
             for i in [NONE, CLOCK, 0, 1, 3] {
                 hover(bar, i);
@@ -720,6 +834,11 @@ mod tests {
             let mut results = Vec::new();
             for mode in [SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE, SW_SHOWMAXIMIZED] {
                 force_fg(cover);
+                assert_eq!(
+                    GetForegroundWindow(),
+                    cover,
+                    "test setup: foreground unavailable before worker startup"
+                );
                 let (tx, rx) = std::sync::mpsc::channel();
                 let (start, wait) = std::sync::mpsc::channel();
                 let worker = thread::spawn(move || {
