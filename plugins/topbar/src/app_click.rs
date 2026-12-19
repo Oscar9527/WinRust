@@ -16,6 +16,8 @@ enum Stage {
     Observe,
     Waiting,
     Ready,
+    RestoreProbe(HWND, HWND),
+    RestoreReady(HWND, HWND),
 }
 
 #[derive(Clone, Copy)]
@@ -359,8 +361,8 @@ fn due(stage: Stage) -> u64 {
         Stage::Late => 360,
         Stage::Verify => 180,
         Stage::Observe => 1100,
-        Stage::Waiting => QUEUE_LIMIT,
-        Stage::Ready => 0,
+        Stage::Waiting | Stage::RestoreProbe(..) => QUEUE_LIMIT,
+        Stage::Ready | Stage::RestoreReady(..) => 0,
     }
 }
 
@@ -399,6 +401,26 @@ unsafe extern "system" fn responsive(_: HWND, _: u32, request: usize, _: LRESULT
     } else {
         Stage::Ready
     };
+    schedule(bar, p);
+}
+
+// Keep the callback free of window actions. The timer rechecks the foreground,
+// target, input generation and deadline before dispatching any restore.
+unsafe extern "system" fn restore_responsive(w: HWND, _: u32, request: usize, _: LRESULT) {
+    let Some(mut p) = PENDING.get() else { return };
+    let Stage::RestoreProbe(target, fg) = p.stage else {
+        return;
+    };
+    let bar = BAR.load(Relaxed) as HWND;
+    if request != p.request
+        || request != REQUEST.get()
+        || target != w
+        || bar.is_null()
+        || now_ms().saturating_sub(p.started) >= QUEUE_LIMIT
+    {
+        return;
+    }
+    p.stage = Stage::RestoreReady(target, fg);
     schedule(bar, p);
 }
 
@@ -646,33 +668,47 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
         event("new-input");
         return;
     }
-    if IsIconic(target) != 0
-        && matches!(p.stage, Stage::Late | Stage::Ready)
-        && (fg == target || fg == p.previous || (!p.surface.is_null() && fg == p.surface))
-        && elapsed <= QUEUE_LIMIT
-    {
-        // Some custom windows eat SC_RESTORE. Only issue the alternate request
-        // after a responsive queue, never behind a long backlog of input.
-        if SendMessageTimeoutW(
-            target,
-            WM_NULL,
-            0,
-            0,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            10,
-            null_mut(),
-        ) != 0
-            && p.unchanged()
-            && GetForegroundWindow() == fg
+    if let Stage::RestoreReady(probed, previous) = p.stage {
+        if target == probed
+            && fg == previous
+            && elapsed <= QUEUE_LIMIT
             && IsIconic(target) != 0
             && pid_of(p.window) == p.pid
+            && GetForegroundWindow() == fg
+            && p.unchanged()
         {
             event("restore-fallback");
             show_app_window(target, SW_RESTORE);
+        }
+        p.stage = Stage::Observe;
+        schedule(bar, p);
+        return;
+    }
+    if matches!(p.stage, Stage::RestoreProbe(..)) {
+        event("restore-probe-timeout");
+        p.stage = Stage::Observe;
+        schedule(bar, p);
+        return;
+    }
+    if IsIconic(target) != 0
+        && matches!(p.stage, Stage::Late | Stage::Ready)
+        && (fg == target || fg == p.previous || (!p.surface.is_null() && fg == p.surface))
+        && elapsed < QUEUE_LIMIT
+    {
+        // Some custom windows consume SC_RESTORE. Wait asynchronously for
+        // their queue, publishing first because local callbacks can run inline.
+        p.stage = Stage::RestoreProbe(target, fg);
+        schedule(bar, p);
+        if PENDING
+            .get()
+            .is_some_and(|current| current.request == p.request && current.stage == p.stage)
+            && SendMessageCallbackW(target, WM_NULL, 0, 0, Some(restore_responsive), p.request) == 0
+        {
+            event("restore-probe-rejected");
             p.stage = Stage::Observe;
             schedule(bar, p);
-            return;
         }
+        return;
     }
     if (fg.is_null() && (!p.previous.is_null() || p.stage == Stage::First)) || IsIconic(target) != 0
     {
@@ -1264,6 +1300,116 @@ mod tests {
             for h in [bar, target, front] {
                 DestroyWindow(h);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a foreground-capable interactive Windows desktop"]
+    fn delayed_restore_probe_recovers_without_blocking_or_stealing_focus() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            let make = || {
+                let h = CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    wide("Static").as_ptr(),
+                    wide("Dock restore probe").as_ptr(),
+                    WS_POPUP | WS_CAPTION | WS_MINIMIZEBOX,
+                    240,
+                    240,
+                    220,
+                    110,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!h.is_null());
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                h
+            };
+            let bar = make();
+            let old = BAR.swap(bar as isize, Relaxed);
+            let other = make();
+            for case in ["cancelled", "expired", "switched", "responsive"] {
+                force_fg(bar);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (resume, pause) = std::sync::mpsc::channel();
+                let worker = thread::spawn(move || {
+                    let w = make();
+                    ShowWindow(w, SW_SHOWMINNOACTIVE);
+                    tx.send(w as usize).unwrap();
+                    pause.recv_timeout(Duration::from_secs(3)).unwrap();
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                        if msg.message == WM_APP {
+                            break;
+                        }
+                        DispatchMessageW(&msg);
+                    }
+                    DestroyWindow(w);
+                });
+                let w = rx.recv_timeout(Duration::from_secs(3)).unwrap() as HWND;
+                assert_ne!(IsIconic(w), 0);
+                assert_eq!(GetForegroundWindow(), bar);
+                let pending = Pending {
+                    request: REQUEST.get(),
+                    window: w,
+                    identity: None,
+                    pid: pid_of(w),
+                    previous: bar,
+                    previous_pid: pid_of(bar),
+                    surface: null_mut(),
+                    guard: click_guard::Guard::begin().unwrap(),
+                    stage: Stage::Late,
+                    started: now_ms() - due(Stage::Late),
+                };
+                PENDING.set(Some(pending));
+                let start = Instant::now();
+                check(bar);
+                let elapsed = start.elapsed();
+                let mut waiting = PENDING.get().expect("queue probe was not scheduled");
+                assert!(waiting.stage == Stage::RestoreProbe(w, bar));
+                match case {
+                    "cancelled" => cancel(),
+                    "expired" => {
+                        waiting.started = now_ms() - QUEUE_LIMIT;
+                        PENDING.set(Some(waiting));
+                    }
+                    "switched" => force_fg(other),
+                    _ => {}
+                }
+                thread::sleep(Duration::from_millis(80));
+                resume.send(()).unwrap();
+                let mut msg = MSG::default();
+                while start.elapsed() < Duration::from_millis(480) {
+                    while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        if msg.hwnd == bar && msg.message == WM_TIMER && msg.wParam == TIMER {
+                            check(bar);
+                        } else {
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if case == "responsive" && IsIconic(w) == 0 && GetForegroundWindow() == w {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(4));
+                }
+                let iconic = IsIconic(w) != 0;
+                let focused = GetForegroundWindow() == w;
+                let stayed = GetForegroundWindow() == if case == "switched" { other } else { bar };
+                cancel();
+                PostMessageW(w, WM_APP, 0, 0);
+                worker.join().unwrap();
+                eprintln!(
+                    "restore probe {elapsed:?} case={case} iconic={iconic} focused={focused}"
+                );
+                assert_eq!(iconic, case != "responsive");
+                assert_eq!(focused, case == "responsive");
+                assert_eq!(stayed, case != "responsive");
+            }
+            DestroyWindow(other);
+            BAR.store(old, Relaxed);
+            DestroyWindow(bar);
         }
     }
 
