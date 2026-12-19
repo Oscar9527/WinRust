@@ -24,6 +24,7 @@ struct Pending {
     identity: Option<WindowIdentity>,
     pid: u32,
     previous: HWND,
+    previous_pid: u32,
     surface: HWND,
     guard: click_guard::Guard,
     started: u64,
@@ -203,14 +204,37 @@ pub(super) unsafe fn finish(surface: HWND) {
             return;
         }
         CLICK.set(None);
-        if GetForegroundWindow() == s
-            && pid != 0
-            && pid_of(previous) == pid
-            && IsWindowVisible(previous) != 0
-            && IsIconic(previous) == 0
-        {
-            SetForegroundWindow(previous);
-        }
+        return_focus(s, previous, pid);
+    }
+}
+
+// A failed handoff must not leave the invisible keyboard focus on the Dock.
+// Never wake a minimized app or displace a third window.
+unsafe fn return_focus(surface: HWND, previous: HWND, pid: u32) {
+    if surface.is_null()
+        || previous == surface
+        || pid == 0
+        || GetForegroundWindow() != surface
+        || pid_of(previous) != pid
+        || IsWindowVisible(previous) == 0
+        || IsIconic(previous) != 0
+        || IsWindowEnabled(previous) == 0
+        || GetWindowLongW(previous, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0
+    {
+        return;
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(previous, 14, (&mut cloaked as *mut u32).cast(), 4) >= 0
+        && cloaked != 0
+    {
+        return;
+    }
+    if GetForegroundWindow() == surface {
+        event(if SetForegroundWindow(previous) != 0 {
+            "return-requested"
+        } else {
+            "return-rejected"
+        });
     }
 }
 
@@ -355,19 +379,20 @@ unsafe extern "system" fn responsive(_: HWND, _: u32, request: usize, _: LRESULT
 
 pub(super) unsafe fn raise(w: HWND) {
     cancel();
-    let current = GetForegroundWindow();
-    let (surface, previous) = match CLICK.take() {
-        Some((surface, previous, pid)) if current == surface && pid_of(previous) == pid => {
-            event("click-activated");
-            (surface, previous)
-        }
-        _ => (null_mut(), current),
-    };
     let pid = pid_of(w);
     if pid == 0 {
+        // Leave the original click intact so finish() can restore focus.
         event("window-gone");
         return;
     }
+    let current = GetForegroundWindow();
+    let (surface, previous, previous_pid) = match CLICK.take() {
+        Some((surface, previous, pid)) if current == surface && pid_of(previous) == pid => {
+            event("click-activated");
+            (surface, previous, pid)
+        }
+        _ => (null_mut(), current, 0),
+    };
     event(if IsIconic(w) != 0 {
         "restore"
     } else if IsWindowEnabled(w) == 0 {
@@ -410,6 +435,7 @@ pub(super) unsafe fn raise(w: HWND) {
                 identity,
                 pid,
                 previous,
+                previous_pid,
                 surface,
                 guard,
                 started,
@@ -435,7 +461,23 @@ impl Pending {
 
 pub(super) unsafe fn check(bar: HWND) {
     KillTimer(bar, TIMER);
-    let Some(mut p) = PENDING.take() else { return };
+    let Some(p) = PENDING.take() else { return };
+    let request = REQUEST.get();
+    check_pending(bar, p);
+    // A rescheduled check still owns the handoff. A newer click or input
+    // cancels the old one even when a callback ran during verification.
+    if !p.surface.is_null()
+        && PENDING.get().is_none()
+        && REQUEST.get() == request
+        && GetForegroundWindow() == p.surface
+        && p.guard.unchanged()
+        && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
+    {
+        return_focus(p.surface, p.previous, p.previous_pid);
+    }
+}
+
+unsafe fn check_pending(bar: HWND, mut p: Pending) {
     let elapsed = now_ms().saturating_sub(p.started);
     if elapsed < due(p.stage) {
         schedule(bar, p);
@@ -618,6 +660,137 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a foreground-capable interactive Windows desktop"]
+    fn cross_process_task_raises_minimizes_and_restores() {
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "WINRUST_TEST_TASK_WINDOW";
+        unsafe {
+            let make = |ex, title: &str| {
+                let h = CreateWindowExW(
+                    ex,
+                    wide("Static").as_ptr(),
+                    wide(title).as_ptr(),
+                    WS_POPUP | WS_CAPTION,
+                    220,
+                    220,
+                    250,
+                    130,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!h.is_null());
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                h
+            };
+            let pump = |bar: HWND, done: &dyn Fn() -> bool, limit| {
+                let start = Instant::now();
+                while !done() && start.elapsed() < limit {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        if !bar.is_null()
+                            && msg.hwnd == bar
+                            && msg.message == WM_TIMER
+                            && msg.wParam == TIMER
+                        {
+                            check(bar);
+                        } else {
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(done(), "timed out after {limit:?}");
+            };
+            if std::env::var_os(CHILD).is_some() {
+                let w = make(0, &format!("WinRust test task {}", std::process::id()));
+                pump(null_mut(), &|| IsWindow(w) == 0, Duration::from_secs(10));
+                return;
+            }
+            let cover = make(0, "Dock cover");
+            let bar = make(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, "Dock surface");
+            force_fg(cover);
+            assert_eq!(GetForegroundWindow(), cover);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "app_click::tests::cross_process_task_raises_minimizes_and_restores",
+                ])
+                .env(CHILD, "1")
+                .creation_flags(NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let name = wide(&format!("WinRust test task {}", child.id()));
+            let find = || FindWindowW(wide("Static").as_ptr(), name.as_ptr());
+            pump(
+                bar,
+                &|| IsWindowVisible(find()) != 0,
+                Duration::from_secs(3),
+            );
+            let w = find();
+            assert_eq!(pid_of(w), child.id());
+            assert_ne!(pid_of(w), std::process::id());
+            let old = BAR.swap(bar as isize, Relaxed);
+            BTNS.set(vec![
+                Btn {
+                    pin: None,
+                    wins: vec![],
+                    icon: null_mut(),
+                    mon: 0,
+                },
+                Btn {
+                    pin: None,
+                    wins: vec![w],
+                    icon: null_mut(),
+                    mon: 0,
+                },
+            ]);
+            // Drive the same handoff as WM_MOUSEACTIVATE, down and release.
+            // Never inject input into the user's desktop.
+            for (i, minimize) in [false, true, false, true, false].into_iter().enumerate() {
+                hover(bar, 1);
+                let activation = button_activation(bar, 1);
+                if minimize {
+                    assert_eq!(activation, MA_NOACTIVATE as isize);
+                } else {
+                    assert_eq!(activation, MA_ACTIVATE as isize);
+                    assert_ne!(SetForegroundWindow(bar), 0);
+                }
+                let previous = begin_press(bar, 1);
+                click_from(1, true, false, previous);
+                finish(bar);
+                pump(
+                    bar,
+                    &|| {
+                        if minimize {
+                            IsIconic(w) != 0 && GetForegroundWindow() != w
+                        } else {
+                            IsIconic(w) == 0
+                                && GetForegroundWindow() == w
+                                && PENDING.get().is_none()
+                        }
+                    },
+                    Duration::from_millis(1600),
+                );
+                eprintln!(
+                    "cross-process click {i}: minimized={}, foreground={}",
+                    IsIconic(w) != 0,
+                    GetForegroundWindow() == w
+                );
+            }
+            cancel();
+            BAR.store(old, Relaxed);
+            BTNS.set(Vec::new());
+            assert_ne!(PostMessageW(w, WM_CLOSE, 0, 0), 0);
+            assert!(child.wait().unwrap().success());
+            DestroyWindow(bar);
+            DestroyWindow(cover);
+        }
+    }
+
+    #[test]
     fn stationary_press_rechecks_passive_surface_without_stealing_other_clicks() {
         unsafe {
             let make = || {
@@ -796,6 +969,54 @@ mod tests {
                 target,
                 "do not undo a completed switch"
             );
+            // A rejected retry leaves no CLICK for finish() to consume.
+            // Only the terminal check can give the original app focus back.
+            let rejected = || Pending {
+                window: target,
+                identity: None,
+                pid: pid_of(target),
+                previous: front,
+                previous_pid: pid_of(front),
+                surface: bar,
+                guard: click_guard::Guard::begin().unwrap(),
+                stage: Stage::Verify,
+                started: now_ms() - due(Stage::Verify),
+            };
+            force_fg(bar);
+            assert_eq!(GetForegroundWindow(), bar);
+            PENDING.set(Some(rejected()));
+            check(bar);
+            assert_eq!(GetForegroundWindow(), front, "Dock retained keyboard focus");
+            force_fg(bar);
+            PENDING.set(Some(Pending {
+                previous_pid: u32::MAX,
+                ..rejected()
+            }));
+            check(bar);
+            assert_eq!(GetForegroundWindow(), bar, "mismatched previous process");
+            PENDING.set(Some(Pending {
+                started: now_ms(),
+                ..rejected()
+            }));
+            check(bar);
+            assert!(PENDING.take().is_some());
+            KillTimer(bar, TIMER);
+            assert_eq!(GetForegroundWindow(), bar, "verification is not finished");
+            let other = make(0);
+            force_fg(other);
+            PENDING.set(Some(rejected()));
+            check(bar);
+            assert_eq!(GetForegroundWindow(), other, "third app lost focus");
+            DestroyWindow(other);
+            force_fg(bar);
+            CLICK.set(Some((bar, front, pid_of(front))));
+            raise(null_mut());
+            finish(bar);
+            assert_eq!(
+                GetForegroundWindow(),
+                front,
+                "target disappeared before raise"
+            );
             hover(bar, NONE);
             assert!(passive());
             BTNS.set(Vec::new());
@@ -942,6 +1163,7 @@ mod tests {
                 identity: None,
                 pid: pid_of(target),
                 previous: cover,
+                previous_pid: pid_of(cover),
                 surface: null_mut(),
                 guard: click_guard::Guard::begin().unwrap(),
                 stage: Stage::First,
@@ -996,6 +1218,7 @@ mod tests {
             window: 1 as HWND,
             identity: None,
             previous: 2 as HWND,
+            previous_pid: 0,
             surface: null_mut(),
             pid: 7,
             guard: unsafe { click_guard::Guard::begin().unwrap() },
@@ -1028,6 +1251,7 @@ mod tests {
             window: 1 as HWND,
             identity: None,
             previous: 2 as HWND,
+            previous_pid: 0,
             surface: null_mut(),
             pid: 7,
             guard: unsafe { click_guard::Guard::begin().unwrap() },
@@ -1059,6 +1283,7 @@ mod tests {
             window: 1 as HWND,
             identity: None,
             previous: 2 as HWND,
+            previous_pid: 0,
             surface: null_mut(),
             pid: 8,
             guard: unsafe { click_guard::Guard::begin().unwrap() },

@@ -9394,7 +9394,10 @@ mod sdf_glass_magnify_tests {
             };
             let splash = make(0);
             let main = make(0);
-            let cover = make(WS_EX_TOOLWINDOW);
+            // Leave a normal, activatable window behind the task so that
+            // minimizing it does not hand the desktop to an unrelated app.
+            let cover = make(0);
+            SetWindowTextW(cover, wide("").as_ptr());
             force_fg(cover);
             assert_eq!(GetForegroundWindow(), cover);
             PINS.set(vec![Pin {
@@ -9413,8 +9416,10 @@ mod sdf_glass_magnify_tests {
             let raised_again = GetForegroundWindow() == main;
             click(1, true, false);
             let minimized = IsIconic(main) != 0;
+            assert_eq!(GetForegroundWindow(), cover, "test setup: minimize must reveal the cover");
             click(1, true, false);
-            let restored = GetForegroundWindow() == main && IsIconic(main) == 0;
+            let restored = IsIconic(main) == 0;
+            let focused = GetForegroundWindow() == main;
             DestroyWindow(cover);
             DestroyWindow(main);
             let retry = resolve_app_click(1);
@@ -9422,7 +9427,7 @@ mod sdf_glass_magnify_tests {
             PINS.set(Vec::new());
             assert_eq!(retry, Some(1), "a stale pin must still reach its launch action");
             assert!(activated, "Dock used the closed startup window instead of the new main window");
-            assert!(raised_again && minimized && restored, "raise={raised_again}, minimize={minimized}, restore={restored}");
+            assert!(raised_again && minimized && restored && focused, "raise={raised_again}, minimize={minimized}, restore={restored}, foreground={focused}");
         }
     }
 

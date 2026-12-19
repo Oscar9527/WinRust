@@ -137,35 +137,34 @@ unsafe fn create_surface() -> HWND {
     if hw.is_null() {
         return null_mut();
     }
-    // Windows 11 exposes DWMWA_WINDOW_CORNER_PREFERENCE. Its compositor
-    // supports acrylic instead of the Windows 10 blur-behind effect.
-    let mut corner = 0i32;
-    let acrylic = DwmGetWindowAttribute(hw, 33, (&mut corner as *mut i32).cast(), 4) >= 0;
-    let mut policy = if acrylic {
+    // Legacy blur can retain stale strips after a maximized window exits
+    // on Windows 10. Prefer acrylic wherever the compositor accepts it.
+    // The tint must have nonzero alpha. The Dock draws its own light fill.
+    for mut policy in [
         Accent {
             state: 4,
             flags: 2,
             color: 0x0100_0000,
             animation: 0,
-        }
-    } else {
+        },
         Accent {
             state: 3,
             flags: 0,
             color: 0,
             animation: 0,
+        },
+    ] {
+        let attr = Attribute {
+            id: 19,
+            data: &mut policy,
+            size: size_of::<Accent>(),
+        };
+        if set(hw, &attr) != 0 {
+            return hw;
         }
-    };
-    let attr = Attribute {
-        id: 19,
-        data: &mut policy,
-        size: size_of::<Accent>(),
-    };
-    if set(hw, &attr) == 0 {
-        DestroyWindow(hw);
-        return null_mut();
     }
-    hw
+    DestroyWindow(hw);
+    null_mut()
 }
 
 // Some DWM builds ignore a popup's HRGN. Use disjoint horizontal strips:
@@ -445,6 +444,14 @@ mod tests {
             let pixels = [mid - 40, mid - 1, mid + 40].map(|x| GetPixel(shot, x, 50));
             let markers = corners.map(|(x, y)| GetPixel(shot, x, y));
             let edges = [6, width - 7].map(|x| GetPixel(shot, x, 50));
+            if !ready {
+                for &(_, y, _, h) in &rows {
+                    let colors = [mid - 40, mid + 40].map(|x| GetPixel(shot, x, y - 150 + h / 2));
+                    eprintln!(
+                        "strip y={y} h={h} got={colors:06x?} left={left:06x} right={right:06x}"
+                    );
+                }
+            }
             SelectObject(shot, prev);
             DeleteObject(bitmap as _);
             DeleteDC(shot);

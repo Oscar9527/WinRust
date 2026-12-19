@@ -16,6 +16,8 @@ win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索
 
 本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 5 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
 
+当切换失败时，只有 Dock 仍持有前台、用户没有新操作、原窗口进程未变且仍可见可用时才尝试交还焦点。日志中的 `return-requested` 和 `return-rejected` 表示 Windows 对这次交还请求的返回值。
+
 ### 空闲开销采样
 
 启动 Dock 后等界面稳定，移开鼠标，保持相同的显示器、应用和电源设置。运行 `./scripts/measure-dock.ps1 -Seconds 10 -Samples 3`。脚本按 Dock 主窗口定位进程，不包含守护进程和桌面窗口管理器。Cycles 是单段 CPU 周期数，TotalCycles 是累计值。比较时检查采样时长和可见模糊窗口数 Surfaces 是否一致，重复多轮。周期数不能直接换算成 CPU 占用率。
@@ -34,13 +36,15 @@ click_guard.rs 在现有按键观察线程上短暂监听鼠标按钮与滚轮�
 
 ## 验证
 
-在 Windows x64 的 MSVC 环境中运行以下命令。第二条需要本地未锁屏会话、DWM 和系统透明效果，测试会短暂显示窗口。
+在 Windows x64 的 MSVC 环境中运行以下命令。第二条需要本地未锁屏会话、DWM 和系统透明效果，测试会短暂显示窗口。脚本自动枚举桌面用例，逐个启动独立的测试进程，避免前一个测试销毁窗口后丢失前台权限。任何用例失败或没有实际运行都会报错。
 
 ```powershell
-cargo test --locked --workspace
-cargo test --locked -p topbar -- --ignored --test-threads=1
+cargo test --locked --workspace -- --test-threads=1
+.\scripts\test-dock-desktop.ps1
 .\scripts\build-pure-dock.ps1
 ```
+
+跨进程用例会启动第二个测试进程，检查普通权限下应用切到前台、最小化和还原后的窗口状态。它直接调用点击处理函数，不模拟物理鼠标。管理员窗口在前台、其他程序锁定焦点和不同权限之间的切换仍需单独验证。
 
 主栏回归检查时，用其他普通窗口盖住待测应用。按下应用图标，向上移动 6 个物理像素后在同一图标内松开。确认主窗口到达前台且排序文件未改动。悬停至预览出现，检查放大图标上沿是否仍可点击。另测拖动到相邻位置并移回。用独立窗口在目标激活后约 60 毫秒弹出，约 250 毫秒后切回原前台，确认 Dock 只补试一次。如果用户点击了其他窗口，确认 Dock 不再抢回焦点。
 
