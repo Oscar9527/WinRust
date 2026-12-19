@@ -168,36 +168,39 @@ unsafe fn create_surface() -> HWND {
     hw
 }
 
-// Acrylic ignores the HRGN of a popup on some Windows builds. Keep one
-// central surface and tile just the two caps. Sampling in angle space gives
-// narrower strips near the tips where the circle is steepest.
+// Some DWM builds ignore a popup's HRGN. Use disjoint horizontal strips:
+// both rounded ends must sample the same background frame as the center.
+// Separate narrow left/right windows can reuse stale pixels from the other end.
 type Rect = (i32, i32, i32, i32);
 
 fn bands((x, y, w, h): Rect) -> Vec<Rect> {
     let r = h as f64 / 2.0;
-    let steps = (h / 6).clamp(5, 14);
+    let steps = (h / 12).clamp(4, 8);
     let mut out = Vec::with_capacity(1 + 2 * steps as usize);
-    let mut left = 1;
+    let mut top = 1;
     // Sample at pixel centers, as the foreground coverage shader does.
     let center = ((r - (r * r - (r - 1.5).powi(2)).sqrt() - 0.5).ceil() as i32).max(1);
     for i in 1..=steps {
         let angle = std::f64::consts::FRAC_PI_2 * i as f64 / steps as f64;
-        let right = ((r * (1.0 - angle.cos())).round() as i32).min(center);
-        if right <= left {
+        let bottom = ((r * (1.0 - angle.cos())).round() as i32).min(center);
+        if bottom <= top {
             continue;
         }
-        let reach = (r * r - (r - left as f64 - 0.5).powi(2)).sqrt();
-        let top = ((r - reach - 0.5).ceil() as i32).max(1);
-        if top == 1 {
+        let reach = (r * r - (r - top as f64 - 0.5).powi(2)).sqrt();
+        let inset = ((r - reach - 0.5).ceil() as i32).max(1);
+        if inset == 1 {
             break;
         }
-        out.push((x + left, y + top, right - left, h - 2 * top));
-        out.push((x + w - right, y + top, right - left, h - 2 * top));
-        left = right;
+        out.push((x + inset, y + top, w - 2 * inset, bottom - top));
+        top = bottom;
     }
-    // Put the largest surface furthest back so its blur kernel samples
-    // the desktop directly rather than the narrower cap surfaces.
-    out.push((x + left, y + 1, w - 2 * left, h - 2));
+    for i in (0..out.len()).rev() {
+        let (l, t, width, height) = out[i];
+        out.push((l, y + h - (t - y) - height, width, height));
+    }
+    // DeferWindowPos walks front to back. Behind the other strips the
+    // main surface can miss background updates on Windows 10.
+    out.insert(0, (x + 1, y + top, w - 2, h - 2 * top));
     out
 }
 
@@ -267,12 +270,14 @@ mod tests {
         for h in 4..=256 {
             for w in [h, 3 * h + 1, 1506] {
                 let mut parts = bands((-35, 11, w, h));
-                parts.sort_by_key(|p| p.0);
-                let mut next = -34;
+                assert_eq!((parts[0].0, parts[0].2), (-34, w - 2));
+                assert!(parts.len() <= 17);
+                parts.sort_by_key(|p| p.1);
+                let mut next = 12;
                 for (x, y, width, height) in parts {
-                    assert_eq!(x, next);
+                    assert_eq!(y, next);
                     assert!(width > 0 && height > 0);
-                    next += width;
+                    next += height;
                     for px in [x, x + width - 1] {
                         for py in [y, y + height - 1] {
                             let (d, _, _) = sdf_capsule(
@@ -287,7 +292,7 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(next, -35 + w - 1);
+                assert_eq!(next, 11 + h - 1);
             }
         }
     }
@@ -297,144 +302,199 @@ mod tests {
     fn compositor_tracks_background_without_repainting_the_dock() {
         unsafe {
             SetProcessDPIAware();
-            let hi = GetModuleHandleW(null());
-            let class = wide("WinRust_Glass_Test");
-            RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(DefWindowProcW),
-                hInstance: hi,
-                lpszClassName: class.as_ptr(),
-                ..zeroed()
-            });
-            let make = |extra| {
-                CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | extra,
-                    class.as_ptr(),
-                    null(),
-                    WS_POPUP,
-                    120,
-                    150,
-                    320,
-                    100,
-                    null_mut(),
-                    null_mut(),
-                    hi,
-                    null(),
-                )
-            };
-            let bg = make(0);
-            let bar = make(WS_EX_LAYERED);
-            assert!(!bg.is_null() && !bar.is_null());
-            ShowWindow(bg, SW_SHOWNOACTIVATE);
-            let (dc, bmp, old, bits) = create_pargb_dib(null_mut(), 320, 100).unwrap();
-            let foreground = std::slice::from_raw_parts_mut(bits, 320 * 100);
-            for (i, pixel) in foreground.iter_mut().enumerate() {
-                let (x, y) = ((i % 320) as f32 + 0.5, (i / 320) as f32 + 0.5);
-                *pixel = if sdf_capsule(x, y, 0.0, 10.0, 320.0, 80.0).0 <= 0.0 {
-                    0x605a_5b5e
-                } else {
-                    0
-                };
+            check_compositor(320, 80);
+            if GetSystemMetrics(SM_CXSCREEN) >= 1320 {
+                check_compositor(1200, 56);
             }
-            let r = RECT {
-                left: 120,
-                top: 150,
-                right: 440,
-                bottom: 250,
-            };
-            assert!(commit_pargb_frame(bar, dc, r, 320, 100));
-            ShowWindow(bar, SW_SHOWNOACTIVATE);
-            configure(true);
-            assert!(active() && place_behind(bar, 120, 160, 320, 80));
-            assert_eq!(GetWindow(bar, GW_HWNDNEXT), SURFACE.get());
-            let draw = |left, right| {
-                let dc = GetDC(bg);
-                for (x, color) in [(0, left), (160, right)] {
-                    let brush = CreateSolidBrush(color);
-                    FillRect(
-                        dc,
-                        &RECT {
-                            left: x,
-                            top: 0,
-                            right: x + 160,
-                            bottom: 100,
-                        },
-                        brush,
-                    );
-                    DeleteObject(brush as _);
-                }
-                // Single-pixel contrast markers inside the old bounding box but
-                // outside the pill. A leaking DWM blur smears them into the fill.
-                let corners = [(13, 12), (306, 12), (13, 87), (306, 87)];
-                for (x, y) in corners {
-                    SetPixel(dc, x, y, 0x00112233);
-                }
-                // A sharp black pixel on either cap must be blurred into its
-                // surroundings, not merely covered by the translucent foreground.
-                for x in [6, 313] {
-                    SetPixel(dc, x, 50, 0);
-                }
-                GdiFlush();
-                ReleaseDC(bg, dc);
-                // A flush can complete before the compositor samples the new
-                // scene. The acrylic surface can trail the exposed pixel by
-                // several frames. Allow it to settle without repainting the bar.
-                let screen = GetDC(null_mut());
-                for _ in 0..12 {
-                    DwmFlush();
-                    if GetPixel(screen, 200, 154) == left { break; }
-                }
-                assert_eq!(GetPixel(screen, 200, 154), left);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-                loop {
-                    DwmFlush();
-                    let green = (GetPixel(screen, 279, 200) >> 8) & 255;
-                    if (green > 160) == (left == 0x00ff00) || std::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                let pixels = [240, 279, 320].map(|x| GetPixel(screen, x, 200));
-                let markers = corners.map(|(x, y)| GetPixel(screen, 120 + x, 150 + y));
-                let edges = [126, 433].map(|x| GetPixel(screen, x, 200));
-                ReleaseDC(null_mut(), screen);
-                assert!(
-                    edges
-                        .iter()
-                        .all(|&c| (c & 255).max((c >> 8) & 255).max((c >> 16) & 255) > 145),
-                    "unblurred edges: {edges:06x?}"
-                );
-                assert_eq!(
-                    markers, [0x00112233; 4],
-                    "native glass extends beyond the four rounded corners"
-                );
-                pixels
-            };
-            // No messages, capture thread or foreground updates between frames.
-            for _ in 0..3 {
-                let a = draw(0x0000ff, 0xff0000);
-                let b = draw(0x00ff00, 0xffffff);
-                eprintln!("red/blue={a:06x?}, green/white={b:06x?}");
-                let red = |c: u32| (c & 255) as i32;
-                let green = |c: u32| ((c >> 8) & 255) as i32;
-                assert!(red(a[0]) > red(a[1]) + 12 && red(a[1]) > red(a[2]) + 12);
-                assert!(green(b[1]) > green(a[1]) + 50);
-            }
-            assert!(place_behind(bar, 125, 163, 300, 70));
-            let mut actual = zeroed();
-            assert_ne!(GetWindowRect(SURFACE.get(), &mut actual), 0);
-            assert_eq!((actual.left, actual.top, actual.right, actual.bottom), {
-                let (x, y, w, h) = bands((125, 163, 300, 70))[0];
-                (x, y, x + w, y + h)
-            });
-            hide();
-            assert_eq!(IsWindowVisible(SURFACE.get()), 0);
-            configure(false);
-            assert!(!active());
-            SelectObject(dc, old);
-            DeleteObject(bmp as _);
-            DeleteDC(dc);
-            DestroyWindow(bar);
-            DestroyWindow(bg);
         }
+    }
+
+    unsafe fn check_compositor(width: i32, height: i32) {
+        let mid = width / 2;
+        let pad = (100 - height) / 2;
+        let hi = GetModuleHandleW(null());
+        let class = wide("WinRust_Glass_Test");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: hi,
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        });
+        let make = |extra| {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | extra,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                120,
+                150,
+                width,
+                100,
+                null_mut(),
+                null_mut(),
+                hi,
+                null(),
+            )
+        };
+        let bg = make(0);
+        let bar = make(WS_EX_LAYERED);
+        assert!(!bg.is_null() && !bar.is_null());
+        ShowWindow(bg, SW_SHOWNOACTIVATE);
+        let (dc, bmp, old, bits) = create_pargb_dib(null_mut(), width, 100).unwrap();
+        let foreground = std::slice::from_raw_parts_mut(bits, width as usize * 100);
+        for (i, pixel) in foreground.iter_mut().enumerate() {
+            let (x, y) = (
+                (i % width as usize) as f32 + 0.5,
+                (i / width as usize) as f32 + 0.5,
+            );
+            *pixel = if sdf_capsule(x, y, 0.0, pad as f32, width as f32, height as f32).0 <= 0.0 {
+                0x605a_5b5e
+            } else {
+                0
+            };
+        }
+        let r = RECT {
+            left: 120,
+            top: 150,
+            right: 120 + width,
+            bottom: 250,
+        };
+        assert!(commit_pargb_frame(bar, dc, r, width, 100));
+        ShowWindow(bar, SW_SHOWNOACTIVATE);
+        configure(true);
+        assert!(active() && place_behind(bar, 120, 150 + pad, width, height));
+        assert_eq!(GetWindow(bar, GW_HWNDNEXT), SURFACE.get());
+        let draw = |left, right| {
+            let dc = GetDC(bg);
+            for (x, color) in [(0, left), (mid, right)] {
+                let brush = CreateSolidBrush(color);
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: x,
+                        top: 0,
+                        right: x + mid,
+                        bottom: 100,
+                    },
+                    brush,
+                );
+                DeleteObject(brush as _);
+            }
+            // Single-pixel contrast markers inside the old bounding box but
+            // outside the pill. A leaking DWM blur smears them into the fill.
+            let a = height / 6;
+            let b = width - 1 - a;
+            let corners = [(a, pad + 2), (b, pad + 2), (a, 97 - pad), (b, 97 - pad)];
+            for (x, y) in corners {
+                SetPixel(dc, x, y, 0x00112233);
+            }
+            // A sharp black pixel on either cap must be blurred into its
+            // surroundings, not merely covered by the translucent foreground.
+            for x in [6, width - 7] {
+                SetPixel(dc, x, 50, 0);
+            }
+            GdiFlush();
+            ReleaseDC(bg, dc);
+            // A flush can complete before the compositor samples the new
+            // scene. The acrylic surface can trail the exposed pixel by
+            // several frames. Allow it to settle without repainting the bar.
+            let screen = GetDC(null_mut());
+            for _ in 0..12 {
+                DwmFlush();
+                if GetPixel(screen, 200, 154) == left {
+                    break;
+                }
+            }
+            assert_eq!(GetPixel(screen, 200, 154), left);
+            // Read every strip from one frame so a delayed cap cannot
+            // borrow a passing result from the next frame.
+            let rows = bands((120, 150 + pad, width, height));
+            let shot = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, width, 100);
+            let prev = SelectObject(shot, bitmap as _);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let ready = loop {
+                DwmFlush();
+                assert_ne!(
+                    BitBlt(
+                        shot,
+                        0,
+                        0,
+                        width,
+                        100,
+                        screen,
+                        120,
+                        150,
+                        SRCCOPY | CAPTUREBLT
+                    ),
+                    0
+                );
+                if rows.iter().all(|&(_, y, _, h)| {
+                    [mid - 40, mid + 40].iter().all(|&x| {
+                        let c = GetPixel(shot, x, y - 150 + h / 2);
+                        c != CLR_INVALID && ((c >> 8 & 255) > 160) == (left == 0x00ff00)
+                    })
+                }) {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let pixels = [mid - 40, mid - 1, mid + 40].map(|x| GetPixel(shot, x, 50));
+            let markers = corners.map(|(x, y)| GetPixel(shot, x, y));
+            let edges = [6, width - 7].map(|x| GetPixel(shot, x, 50));
+            SelectObject(shot, prev);
+            DeleteObject(bitmap as _);
+            DeleteDC(shot);
+            ReleaseDC(null_mut(), screen);
+            assert!(ready, "stale strip on {width}x{height}, {pixels:06x?}");
+            for (edge, sample) in edges.into_iter().zip([pixels[0], pixels[2]]) {
+                for shift in [0, 8, 16] {
+                    assert!(
+                        ((edge >> shift) & 255u32).abs_diff((sample >> shift) & 255u32) < 55,
+                        "wrong cap color on {width}x{height}: {edges:06x?} vs {pixels:06x?}"
+                    );
+                }
+            }
+            assert!(
+                edges
+                    .iter()
+                    .all(|&c| (c & 255).max((c >> 8) & 255).max((c >> 16) & 255) > 145),
+                "unblurred edges: {edges:06x?}"
+            );
+            assert_eq!(
+                markers, [0x00112233; 4],
+                "native glass extends beyond the four rounded corners"
+            );
+            pixels
+        };
+        // No messages, capture thread or foreground updates between frames.
+        for _ in 0..3 {
+            let a = draw(0x0000ff, 0xff0000);
+            let b = draw(0x00ff00, 0xffffff);
+            eprintln!("red/blue={a:06x?}, green/white={b:06x?}");
+            let red = |c: u32| (c & 255) as i32;
+            let green = |c: u32| ((c >> 8) & 255) as i32;
+            assert!(red(a[0]) > red(a[1]) + 12 && red(a[1]) > red(a[2]) + 12);
+            assert!(green(b[1]) > green(a[1]) + 50);
+        }
+        assert!(place_behind(bar, 125, 163, 300, 70));
+        let mut actual = zeroed();
+        assert_ne!(GetWindowRect(SURFACE.get(), &mut actual), 0);
+        assert_eq!((actual.left, actual.top, actual.right, actual.bottom), {
+            let (x, y, w, h) = bands((125, 163, 300, 70))[0];
+            (x, y, x + w, y + h)
+        });
+        hide();
+        assert_eq!(IsWindowVisible(SURFACE.get()), 0);
+        configure(false);
+        assert!(!active());
+        SelectObject(dc, old);
+        DeleteObject(bmp as _);
+        DeleteDC(dc);
+        DestroyWindow(bar);
+        DestroyWindow(bg);
     }
 }
