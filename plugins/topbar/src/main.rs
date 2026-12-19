@@ -7921,7 +7921,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let h = hit(hwnd, x, y);
             if msg == WM_LBUTTONDOWN {
                 if let Some(button) = button_key(h) {
-                    app_click::cancel();
                     click_status::event("press");
                     BUTTON_DRAG.set(Some(ButtonDrag {
                         button, start_x: x, start_y: y, moved: false, foreground: app_click::begin_press(hwnd, h),

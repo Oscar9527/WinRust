@@ -15,6 +15,8 @@ win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索
 
 主屏和副屏都在左键按下时调用 `app_click::begin_press`。如果窗口已经通过 WM_MOUSEACTIVATE 激活，保留切换前的窗口。否则复核当前单窗口按钮，必要时在这次按下事件内申请激活 Dock。窗口组、未运行应用和当前未最小化的前台应用不走这条补救路径。
 
+当第二次按下时同一 Dock 仍持有前台，取消旧请求并复核原窗口进程和显示状态。若有效，记录 `press-inherited`，沿用原窗口作为取消时的返回目标。副屏多窗口按钮直接轮换到下一个窗口，主屏多窗口按钮保留预览行为。
+
 点击后的首次检查若发现原窗口已销毁，且尚无匹配窗口，记录 `awaiting-replacement`，复用点击后约 360 毫秒的检查。仅跟随进程、线程、窗口类和显示器均匹配的唯一窗口。匹配不唯一或用户已切换至其他应用时停止。若新窗口处于最小化状态，先请求恢复，再检查前台结果。此路径不延长原有的重试期限。
 
 本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 6 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。

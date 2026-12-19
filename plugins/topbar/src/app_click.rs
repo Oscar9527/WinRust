@@ -159,7 +159,10 @@ pub(super) unsafe fn leave(surface: HWND) {
 }
 
 pub(super) unsafe fn hover(surface: HWND, index: i32) {
-    let target = button_window(index);
+    hover_target(surface, button_window(index));
+}
+
+pub(super) unsafe fn hover_target(surface: HWND, target: HWND) {
     let allow = !target.is_null() && (target != GetForegroundWindow() || IsIconic(target) != 0);
     set_passive(surface, !allow);
 }
@@ -185,6 +188,16 @@ pub(super) unsafe fn button_activation(surface: HWND, index: i32) -> LRESULT {
 // WM_MOUSEACTIVATE. Recheck on the actual down event, before capture or
 // release. Do not take focus on hover, on a timer, or for a minimize click.
 pub(super) unsafe fn begin_press(surface: HWND, index: i32) -> HWND {
+    begin_target(surface, button_window(index))
+}
+
+pub(super) unsafe fn begin_target(surface: HWND, target: HWND) -> HWND {
+    // A rapid second press on the already active surface skips WM_MOUSEACTIVATE.
+    // Retire the old request, but preserve its validated return address.
+    let prior = PENDING
+        .get()
+        .filter(|p| p.surface == surface && p.request == REQUEST.get());
+    cancel();
     let previous = app_window();
     let current = GetForegroundWindow();
     if current == surface {
@@ -194,19 +207,33 @@ pub(super) unsafe fn begin_press(surface: HWND, index: i32) -> HWND {
         {
             return before;
         }
+        if let Some(p) = prior
+            && p.previous_pid != 0
+            && pid_of(p.previous) == p.previous_pid
+            && IsWindowVisible(p.previous) != 0
+            && IsIconic(p.previous) == 0
+        {
+            CLICK.set(Some((surface, p.previous, p.previous_pid)));
+            event("press-inherited");
+            return p.previous;
+        }
         return previous;
     }
     CLICK.set(None);
     if current == previous && !current.is_null() {
-        handoff(surface, index, previous, |bar| {
+        handoff(surface, target, previous, |bar| {
             SetForegroundWindow(bar) != 0
         });
     }
     previous
 }
 
-unsafe fn handoff(surface: HWND, index: i32, previous: HWND, activate: impl FnOnce(HWND) -> bool) {
-    let target = button_window(index);
+unsafe fn handoff(
+    surface: HWND,
+    target: HWND,
+    previous: HWND,
+    activate: impl FnOnce(HWND) -> bool,
+) {
     if !needs_handoff(target, previous) {
         return;
     }
@@ -1011,12 +1038,14 @@ mod tests {
                 button(vec![front, target]),
             ]);
             for i in [NONE, CLOCK, 0, 1, 2] {
-                handoff(bar, i, front, |_| panic!("unexpected focus request"));
+                handoff(bar, button_window(i), front, |_| {
+                    panic!("unexpected focus request")
+                });
             }
             // The same physical slot now represents a different application.
             BTNS.with_borrow_mut(|b| b[1].wins = vec![target]);
             let mut attempts = 0;
-            handoff(bar, 1, front, |surface| {
+            handoff(bar, button_window(1), front, |surface| {
                 attempts += 1;
                 assert_eq!(surface, bar);
                 assert_eq!(
@@ -1026,14 +1055,14 @@ mod tests {
                 true
             });
             assert_eq!(CLICK.take(), Some((bar, front, pid_of(front))));
-            handoff(bar, 1, front, |_| {
+            handoff(bar, button_window(1), front, |_| {
                 attempts += 1;
                 false
             });
             assert_eq!(attempts, 2);
             assert!(CLICK.get().is_none());
             ShowWindow(target, SW_HIDE);
-            handoff(bar, 1, front, |_| panic!("hidden task"));
+            handoff(bar, button_window(1), front, |_| panic!("hidden task"));
             BTNS.set(vec![]);
             for w in [bar, front, target] {
                 DestroyWindow(w);
@@ -1264,6 +1293,45 @@ mod tests {
             PENDING.set(Some(rejected()));
             check(bar);
             assert_eq!(GetForegroundWindow(), front, "Dock retained keyboard focus");
+            // A second press can arrive while the first handoff is waiting
+            // for a foreign queue. Windows does not reactivate an active bar.
+            force_fg(bar);
+            let old_bar = BAR.swap(bar as isize, Relaxed);
+            PENDING.set(Some(rejected()));
+            let before = begin_press(bar, 2);
+            finish(bar);
+            assert_eq!(
+                GetForegroundWindow(),
+                front,
+                "repeat click left focus on Dock"
+            );
+            assert_eq!(before, front);
+            assert!(PENDING.get().is_none());
+            force_fg(bar);
+            PENDING.set(Some(Pending {
+                previous_pid: u32::MAX,
+                ..rejected()
+            }));
+            begin_press(bar, 2);
+            finish(bar);
+            assert_eq!(GetForegroundWindow(), bar, "stale return process");
+            PENDING.set(Some(Pending {
+                surface: target,
+                ..rejected()
+            }));
+            begin_press(bar, 2);
+            finish(bar);
+            assert_eq!(GetForegroundWindow(), bar, "another surface's handoff");
+            PENDING.set(Some(rejected()));
+            begin_press(bar, 2);
+            force_fg(target);
+            finish(bar);
+            assert_eq!(
+                GetForegroundWindow(),
+                target,
+                "a completed switch was reversed"
+            );
+            BAR.store(old_bar, Relaxed);
             force_fg(bar);
             PENDING.set(Some(Pending {
                 previous_pid: u32::MAX,

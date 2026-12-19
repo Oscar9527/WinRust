@@ -254,10 +254,12 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
     if x >= r.right - clock_w() {
         return CLOCK;
     }
-    let n_icons = icons(w).len();
-    if LEGACY_TASKBAR && x >= tray_x(r.right, n_icons, 0) {
-        let k = ((x - tray_x(r.right, n_icons, 0)) / sc(TRAY_W).max(1)) as usize;
-        return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
+    if LEGACY_TASKBAR {
+        let tray_left = tray_x(r.right, icons(w).len(), 0);
+        if x >= tray_left {
+            let k = ((x - tray_left) / sc(TRAY_W).max(1)) as usize;
+            return if k == 0 { CHEV } else { TAPP + k as i32 - 1 };
+        }
     }
     let list = shown(w);
     let (x0, bw, n) = geometry(r.right, list.len() as i32);
@@ -370,6 +372,27 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
     fly::move_to_bar(kind, b, at_top());
 }
 
+// Unlike the main Dock, grouped buttons cycle directly to a window. Idle
+// pins borrowed from the primary bar only launch on this monitor.
+fn cycle_target(wins: &[HWND], foreground: HWND) -> HWND {
+    if wins.is_empty() { return null_mut(); }
+    let next = wins.iter().position(|&w| w == foreground).map_or(0, |i| (i + 1) % wins.len());
+    wins[next]
+}
+
+fn activation_window(index: i32, foreground: HWND, own_monitor: bool) -> HWND {
+    BTNS.with_borrow(|buttons| {
+        let Some(b) = buttons.get(index as usize) else { return null_mut() };
+        if own_monitor && b.mon == 0 { return null_mut(); }
+        cycle_target(&b.wins, foreground)
+    })
+}
+
+unsafe fn hover_button(hwnd: HWND, index: i32) {
+    let w = activation_window(index, GetForegroundWindow(), opt(Opt::OwnMonitor) != 0);
+    app_click::hover_target(hwnd, w);
+}
+
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
     match i {
         0 if msg == WM_LBUTTONDOWN => toggle_start(),
@@ -378,16 +401,16 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
         1.. => {
             let mut wins = BTNS.with_borrow(|b| b.get(i as usize).map(|b| b.wins.clone())).unwrap_or_default();
             if crate::opt(crate::Opt::OwnMonitor) != 0 {
-                wins.retain(|&w| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                wins.retain(|&w| MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == monitor);
             }
-            let previous = if msg == WM_LBUTTONDOWN && wins.len() == 1 {
-                app_click::begin_press(hwnd, i)
+            let previous = if msg == WM_LBUTTONDOWN && !wins.is_empty() {
+                app_click::begin_target(hwnd, cycle_target(&wins, app_window()))
             } else { app_window() };
-            let at = wins.iter().position(|&w| w == previous);
             match msg {
                 // several windows: the next one each click (the list menu belongs to the primary bar)
                 WM_LBUTTONDOWN if wins.len() > 1 => {
-                    let w = wins[at.map_or(0, |a| (a + 1) % wins.len())];
+                    let w = cycle_target(&wins, previous);
                     app_click::raise(w);
                 }
                 // idle here but maybe open elsewhere: launch, and never touch that monitor's windows
@@ -414,7 +437,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEACTIVATE => {
             let mut pt = POINT::default();
             if (lp >> 16) as u16 as u32 == WM_LBUTTONDOWN && GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
-                return app_click::button_activation(hwnd, hit(hwnd, pt.x));
+                let target = activation_window(hit(hwnd, pt.x), app_window(), opt(Opt::OwnMonitor) != 0);
+                return app_click::mouse_activate(hwnd, target);
             }
             return MA_NOACTIVATE as isize;
         }
@@ -424,7 +448,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             let now = (hwnd, hit(hwnd, x));
-            app_click::hover(hwnd, now.1);
+            hover_button(hwnd, now.1);
             if HOT.replace(now) != now {
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -444,7 +468,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             press_button(hwnd, hit(hwnd, x), msg);
             app_click::finish(hwnd);
-            app_click::hover(hwnd, hit(hwnd, x));
+            hover_button(hwnd, hit(hwnd, x));
             InvalidateRect(hwnd, null(), 0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -455,6 +479,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_handoff_follows_the_cycle_but_skips_remote_pins() {
+        let a = 11 as HWND;
+        let b = 12 as HWND;
+        let button = |mon, wins| Btn { pin: Some(0), wins, icon: null_mut(), mon };
+        BTNS.set(vec![button(0, vec![]), button(0, vec![a]), button(2, vec![a, b])]);
+        assert_eq!(activation_window(2, a, true), b);
+        assert_eq!(activation_window(2, b, true), a);
+        assert_eq!(activation_window(2, null_mut(), true), a);
+        assert!(activation_window(1, b, true).is_null());
+        assert_eq!(activation_window(1, b, false), a);
+        assert!(activation_window(CLOCK, b, false).is_null());
+        assert!(activation_window(0, b, false).is_null());
+        BTNS.set(Vec::new());
+    }
 
     #[test]
     fn strip_at_the_monitors_edge() {
