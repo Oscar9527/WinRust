@@ -19,6 +19,8 @@ use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
 const LEGACY_TASKBAR: bool = false;
 mod app_click;
+mod task_window;
+use task_window::TaskWindow;
 mod click_guard;
 mod click_status;
 mod clip;
@@ -1076,7 +1078,7 @@ unsafe fn alt_close() {
         w
     });
     if let Some(w) = w {
-        PostMessageW(w, WM_CLOSE, 0, 0);
+        task_window::post_close(w);
     }
     if SW.with_borrow(|(v, _)| v.is_empty()) {
         alt_done(true);
@@ -1503,15 +1505,24 @@ unsafe fn exe_of(h: HWND) -> String {
     exe
 }
 
-unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+unsafe fn task_candidate(h: HWND) -> bool {
+    if IsWindowVisible(h) == 0 { return false; }
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-    let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
-    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
+    if ex & WS_EX_NOACTIVATE != 0
+        || (ex & WS_EX_APPWINDOW == 0 && (ex & WS_EX_TOOLWINDOW != 0 || !GetWindow(h, GW_OWNER).is_null()))
+        || SKIP.with_borrow(|s| s.contains(&h)) {
+        return false;
+    }
     let mut cls = [0u16; 32];
-    let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
-    let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
-    let skipped = SKIP.with_borrow(|s| s.contains(&h));
-    if IsWindowVisible(h) != 0 && (GetWindow(h, GW_OWNER).is_null() || ex & WS_EX_APPWINDOW != 0) && ex & WS_EX_NOACTIVATE == 0 && cloaked == 0 && !ours && GetWindowTextLengthW(h) > 0 && (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) && !skipped {
+    let n = GetClassNameW(h, cls.as_mut_ptr(), 32);
+    n > 0 && !task_window::is_surface(&cls[..n as usize])
+}
+
+unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
+    if !task_candidate(h) { return 1; }
+    let mut cloaked = 0u32; // Suspended UWP windows and other desktops.
+    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
+    if cloaked == 0 && GetWindowTextLengthW(h) > 0 {
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
@@ -6553,13 +6564,11 @@ unsafe fn win_release(vk: u16) -> bool {
     SendInput(v.len() as u32, v.as_ptr(), size_of::<INPUT>() as i32) == v.len() as u32
 }
 
-/// WM_CLOSE. A window of an elevated app ignores it from our normal-rights process (UIPI), so then
-/// ask for admin once (UAC) and let an elevated taskkill send the close request.
+// Never convert a folder close into a process-wide request to Explorer.
 unsafe fn close_window(w: HWND) {
-    if PostMessageW(w, WM_CLOSE, 0, 0) == 0 {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(w, &mut pid);
-        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/PID {pid}")).as_ptr(), null(), SW_HIDE);
+    let Some(task) = TaskWindow::capture(w) else { return };
+    if PostMessageW(w, WM_CLOSE, 0, 0) == 0 && GetLastError() == ERROR_ACCESS_DENIED && task.can_end() {
+        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/PID {}",task.pid)).as_ptr(), null(), SW_HIDE);
     }
 }
 
@@ -6847,6 +6856,8 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
         Kill,
     }
     let (wins, pin, bicon) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon)).unwrap_or((vec![], None, null_mut())));
+    // Menu callbacks can run after a task exits and its HWND is reused.
+    let tasks: Vec<_> = wins.iter().filter_map(|&w| TaskWindow::capture(w)).collect();
     let exe = wins.first().map(|&w| exe_of(w)).unwrap_or_default();
     let (lnk, picon) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon)))).unwrap_or_default();
     let launch = if lnk.is_empty() { exe.clone() } else { lnk.clone() };
@@ -6889,15 +6900,17 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
             items.push((fly::MItem::new(t!("На следующий монитор", "Move to the next monitor", ja: "次のモニターへ移動", pt: "Mover para o próximo monitor", zh: "移到下一个显示器")), A::Monitor));
         }
         items.push((fly::MItem::new(if wins.len() > 1 { t!("Закрыть все окна", "Close all windows", ja: "すべてのウィンドウを閉じる", pt: "Fechar todas as janelas", zh: "关闭所有窗口") } else { t!("Закрыть окно", "Close window", ja: "ウィンドウを閉じる", pt: "Fechar janela", zh: "关闭窗口") }).hint("Alt+F4").sep(), A::Close));
-        items.push((fly::MItem::new(t!("Завершить процесс", "End process", ja: "プロセスを終了", pt: "Finalizar processo", zh: "结束进程")).danger(), A::Kill));
+        if tasks.len() == wins.len() && tasks.iter().all(|t| t.can_end()) {
+            items.push((fly::MItem::new(t!("Завершить процесс", "End process", ja: "プロセスを終了", pt: "Finalizar processo", zh: "结束进程")).danger(), A::Kill));
+        }
     }
     let acts: Vec<A> = items.iter().map(|x| x.1).collect();
     let items = items.into_iter().map(|x| x.0).collect();
-    let first_pid = wins.first().map_or(0, |&w| { let mut pid = 0; GetWindowThreadProcessId(w, &mut pid); pid });
+    let first_pid = tasks.first().filter(|t| Some(&t.hwnd) == wins.first()).map_or(0, |t| t.pid);
     fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
-                app_click::raise(w);
+                if tasks.iter().any(|t| t.hwnd == w && t.current()) { app_click::raise(w); }
             }
             Some(A::Open) => open(&wide(&launch)),
             Some(A::Pin) => {
@@ -6924,23 +6937,17 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                     }
                 }
             }
-            Some(A::Monitor) => wins.iter().for_each(|&w| next_monitor(w)),
-            Some(A::Close) => wins.iter().for_each(|&w| close_window(w)),
+            Some(A::Monitor) => tasks.iter().filter(|t| t.current()).for_each(|t| next_monitor(t.hwnd)),
+            Some(A::Close) => tasks.iter().filter(|t| t.current()).for_each(|t| close_window(t.hwnd)),
             Some(A::Kill) => {
-                let mut pids: Vec<u32> = wins
-                    .iter()
-                    .map(|&w| {
-                        let mut pid = 0u32;
-                        GetWindowThreadProcessId(w, &mut pid);
-                        pid
-                    })
-                    .collect();
+                let mut pids: Vec<u32> = tasks.iter().filter(|t| t.can_end()).map(|t| t.pid).collect();
                 pids.sort_unstable();
                 pids.dedup(); // several windows of one app: one kill (and at most one UAC prompt), not one per window
                 for pid in pids {
                     let p = OpenProcess(1, 0, pid); // PROCESS_TERMINATE; works on elevated apps when the bar itself runs elevated
-                    if p.is_null() || TerminateProcess(p, 1) == 0 {
-                        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
+                    let valid = || tasks.iter().any(|t| t.pid == pid && t.can_end());
+                    if valid() && (p.is_null() || TerminateProcess(p, 1) == 0) && valid() {
+                        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /PID {pid}")).as_ptr(), null(), SW_HIDE);
                     }
                     if !p.is_null() {
                         CloseHandle(p);
