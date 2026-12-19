@@ -41,6 +41,12 @@ pub(super) struct WindowIdentity {
     monitor: HMONITOR,
 }
 
+enum Replacement {
+    Missing,
+    Unique(HWND),
+    Ineligible,
+}
+
 impl WindowIdentity {
     unsafe fn matches(self, w: HWND) -> bool {
         let mut pid = 0;
@@ -80,14 +86,27 @@ impl WindowIdentity {
     }
 
     pub(super) unsafe fn replacement(self) -> Option<HWND> {
+        match self.find_replacement() {
+            Replacement::Unique(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    unsafe fn find_replacement(self) -> Replacement {
         if IsWindow(self.original) != 0 {
-            return None;
+            return Replacement::Ineligible;
         }
         let mut windows: Vec<HWND> = Vec::new();
         EnumWindows(Some(collect), (&mut windows as *mut Vec<HWND>) as LPARAM);
         let mut candidates = windows.into_iter().filter(|&w| self.matches(w));
-        let next = candidates.next()?;
-        (candidates.next().is_none() && !is_host(&exe_of(next))).then_some(next)
+        let Some(next) = candidates.next() else {
+            return Replacement::Missing;
+        };
+        if candidates.next().is_some() || is_host(&exe_of(next)) {
+            Replacement::Ineligible
+        } else {
+            Replacement::Unique(next)
+        }
     }
 }
 
@@ -504,23 +523,51 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
     }
     if pid_of(p.window) != p.pid || IsWindowVisible(p.window) == 0 {
         if matches!(p.stage, Stage::First | Stage::Late) && elapsed <= MAX_AGE && p.unchanged() {
-            if let Some(next) = p.identity.and_then(|id| id.replacement()) {
+            if let Some(id) = p.identity {
+                let replacement = id.find_replacement();
                 let fg = GetForegroundWindow();
-                if fg == next || p.should_retry(now_ms(), fg, pid_of(next), p.unchanged()) {
-                    event("window-replaced");
-                    if fg != next {
+                if !p.unchanged() || GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
+                    event("new-input");
+                    return;
+                }
+                match replacement {
+                    Replacement::Missing
+                        if p.stage == Stage::First && p.should_retry(now_ms(), fg, p.pid, true) =>
+                    {
+                        // A splash can disappear before its main window is published.
+                        // Reuse the existing late tick, without extending the deadline.
+                        event("awaiting-replacement");
+                        p.stage = Stage::Late;
+                        schedule(bar, p);
+                        return;
+                    }
+                    Replacement::Unique(next)
+                        if id.matches(next)
+                            && (fg == next || p.should_retry(now_ms(), fg, pid_of(next), true)) =>
+                    {
+                        event("window-replaced");
+                        if IsIconic(next) != 0 {
+                            restore_for_activation(next);
+                        }
                         let target = activation_target(next);
-                        if !p.unchanged() || GetForegroundWindow() != fg {
+                        let current = GetForegroundWindow();
+                        if !p.unchanged()
+                            || !id.matches(next)
+                            || (current != fg && current != next && current != target)
+                        {
                             return;
                         }
-                        SetForegroundWindow(target);
+                        if current != target {
+                            SetForegroundWindow(target);
+                        }
+                        p.window = next;
+                        p.identity = None;
+                        p.stage = Stage::Verify;
+                        p.started = now_ms();
+                        schedule(bar, p);
+                        return;
                     }
-                    p.window = next;
-                    p.identity = None;
-                    p.stage = Stage::Verify;
-                    p.started = now_ms();
-                    schedule(bar, p);
-                    return;
+                    _ => {}
                 }
             }
         }
@@ -776,6 +823,9 @@ mod tests {
             if std::env::var_os(CHILD).is_some() {
                 let w = make(0, &format!("WinRust test task {}", std::process::id()));
                 pump(null_mut(), &|| IsWindow(w) == 0, Duration::from_secs(10));
+                let next = make(0, &format!("WinRust successor {}", std::process::id()));
+                ShowWindow(next, SW_SHOWMINNOACTIVE);
+                pump(null_mut(), &|| IsWindow(next) == 0, Duration::from_secs(5));
                 return;
             }
             let cover = make(0, "Dock cover");
@@ -850,10 +900,40 @@ mod tests {
                     GetForegroundWindow() == w
                 );
             }
+            // Exercise the asynchronous restore on a different process's input queue.
             cancel();
+            let id = WindowIdentity::capture(w).unwrap();
+            force_fg(cover);
+            assert_ne!(PostMessageW(w, WM_CLOSE, 0, 0), 0);
+            let name = wide(&format!("WinRust successor {}", child.id()));
+            let successor = || FindWindowW(wide("Static").as_ptr(), name.as_ptr());
+            pump(bar, &|| IsIconic(successor()) != 0, Duration::from_secs(2));
+            let next = successor();
+            assert_eq!(pid_of(next), child.id());
+            assert_eq!(GetForegroundWindow(), cover);
+            let pending = Pending {
+                request: REQUEST.get(),
+                window: w,
+                identity: Some(id),
+                pid: id.pid,
+                previous: cover,
+                previous_pid: pid_of(cover),
+                surface: null_mut(),
+                guard: click_guard::Guard::begin().unwrap(),
+                started: now_ms() - due(Stage::First),
+                stage: Stage::First,
+            };
+            PENDING.set(Some(pending));
+            check(bar);
+            pump(
+                bar,
+                &|| IsIconic(next) == 0 && GetForegroundWindow() == next && PENDING.get().is_none(),
+                Duration::from_secs(2),
+            );
+            eprintln!("cross-process successor restored and foreground");
+            assert_ne!(PostMessageW(next, WM_CLOSE, 0, 0), 0);
             BAR.store(old, Relaxed);
             BTNS.set(Vec::new());
-            assert_ne!(PostMessageW(w, WM_CLOSE, 0, 0), 0);
             assert!(child.wait().unwrap().success());
             DestroyWindow(bar);
             DestroyWindow(cover);
@@ -922,6 +1002,96 @@ mod tests {
             for w in [bar, front, target] {
                 DestroyWindow(w);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a foreground-capable interactive Windows desktop"]
+    fn replacement_restores_a_minimized_task_even_after_a_startup_gap() {
+        unsafe {
+            let make = |ex| {
+                let w = CreateWindowExW(
+                    ex,
+                    wide("Static").as_ptr(),
+                    wide("Dock startup test").as_ptr(),
+                    WS_POPUP | WS_CAPTION | WS_MINIMIZEBOX,
+                    270,
+                    270,
+                    230,
+                    110,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!w.is_null());
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                w
+            };
+            let cover = make(WS_EX_TOOLWINDOW);
+            for delayed in [false, true] {
+                let original = make(WS_EX_APPWINDOW);
+                BTNS.set(vec![Btn {
+                    pin: None,
+                    wins: vec![original],
+                    icon: null_mut(),
+                    mon: 0,
+                }]);
+                let identity = WindowIdentity::capture(original).unwrap();
+                DestroyWindow(original);
+                force_fg(cover);
+                let mut p = Pending {
+                    request: REQUEST.get(),
+                    window: original,
+                    identity: Some(identity),
+                    pid: identity.pid,
+                    previous: cover,
+                    previous_pid: pid_of(cover),
+                    surface: null_mut(),
+                    guard: click_guard::Guard::begin().unwrap(),
+                    started: now_ms() - due(Stage::First),
+                    stage: Stage::First,
+                };
+                if delayed {
+                    PENDING.set(Some(p));
+                    check(cover);
+                    p = PENDING
+                        .take()
+                        .expect("allow the new main window time to appear");
+                    assert!(p.stage == Stage::Late);
+                    p.started = now_ms() - due(Stage::Late);
+                }
+                let next = make(WS_EX_APPWINDOW);
+                ShowWindow(next, SW_SHOWMINNOACTIVE);
+                assert_ne!(IsIconic(next), 0);
+                assert_eq!(identity.replacement(), Some(next));
+                assert_eq!(GetForegroundWindow(), cover);
+                let other = make(WS_EX_TOOLWINDOW);
+                force_fg(other);
+                PENDING.set(Some(p));
+                check(cover);
+                assert!(
+                    IsIconic(next) != 0
+                        && GetForegroundWindow() == other
+                        && PENDING.get().is_none()
+                );
+                force_fg(cover);
+                DestroyWindow(other);
+                PENDING.set(Some(p));
+                check(cover);
+                let raised = GetForegroundWindow() == next && IsIconic(next) == 0;
+                let verify = PENDING
+                    .take()
+                    .is_some_and(|check| check.window == next && check.stage == Stage::Verify);
+                KillTimer(cover, TIMER);
+                DestroyWindow(next);
+                assert!(
+                    raised && verify,
+                    "delayed={delayed} raised={raised} verify={verify}"
+                );
+            }
+            BTNS.set(Vec::new());
+            DestroyWindow(cover);
         }
     }
 
