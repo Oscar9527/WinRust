@@ -12,13 +12,13 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyProduct("WinRust Dock")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.9")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.10")]
 [assembly: System.Reflection.AssemblyTitle("WinRust Dock Setup")]
-[assembly: System.Reflection.AssemblyVersion("1.0.9.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.9.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.10.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.10.0")]
 
 static class SwitchDock {
-    const string Title = "WinRust Dock 1.0.9";
+    const string Title = "WinRust Dock 1.0.10";
     const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static readonly string Legacy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "topbar");
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"WinRust\PureDock");

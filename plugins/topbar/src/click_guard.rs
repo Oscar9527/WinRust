@@ -8,6 +8,7 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 static WATCHING: AtomicBool = AtomicBool::new(false);
 thread_local! {
+    static KEYBOARD: Cell<HHOOK> = const { Cell::new(null_mut()) };
     static HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
     static TIMEOUT: Cell<usize> = const { Cell::new(0) };
 }
@@ -19,7 +20,7 @@ pub(super) fn new_action() {
 }
 
 // Cancel pending focus retries on user input. Never inspect or consume the key.
-pub(super) unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+unsafe extern "system" fn observe(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == 0 && matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
         new_action();
     }
@@ -55,7 +56,15 @@ pub(super) unsafe fn dispatch(m: &MSG) -> bool {
                 0,
             ));
         }
-        if !HOOK.get().is_null() {
+        if !LEGACY_TASKBAR && KEYBOARD.get().is_null() {
+            KEYBOARD.set(SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(observe),
+                GetModuleHandleW(null()),
+                0,
+            ));
+        }
+        if !HOOK.get().is_null() && (LEGACY_TASKBAR || !KEYBOARD.get().is_null()) {
             TIMEOUT.set(SetTimer(
                 null_mut(),
                 0,
@@ -78,6 +87,10 @@ pub(super) unsafe fn dispatch(m: &MSG) -> bool {
     let timer = TIMEOUT.replace(0);
     if timer != 0 {
         KillTimer(null_mut(), timer);
+    }
+    let keyboard = KEYBOARD.replace(null_mut());
+    if !keyboard.is_null() {
+        UnhookWindowsHookEx(keyboard);
     }
     let hook = HOOK.replace(null_mut());
     if !hook.is_null() {
@@ -131,6 +144,35 @@ fn is_action(msg: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn observer_is_scoped_to_the_focus_check() {
+        unsafe {
+            let mut m: MSG = zeroed();
+            m.message = START;
+            m.wParam = input_time().unwrap() as usize;
+            assert!(dispatch(&m));
+            let keyboard = KEYBOARD.get();
+            let mouse = HOOK.get();
+            assert!(!keyboard.is_null() && !mouse.is_null());
+            assert!(dispatch(&m));
+            assert_eq!(KEYBOARD.get(), keyboard);
+            assert_eq!(HOOK.get(), mouse);
+            let guard = Guard {
+                serial: SERIAL.load(SeqCst),
+                input: m.wParam as u32,
+            };
+            new_action();
+            assert!(!guard.unchanged());
+            m.message = WM_TIMER;
+            m.wParam = TIMEOUT.get();
+            assert!(dispatch(&m));
+            assert!(!WATCHING.load(SeqCst));
+            assert!(KEYBOARD.get().is_null() && HOOK.get().is_null());
+            assert_eq!(TIMEOUT.get(), 0);
+        }
+    }
+
     #[test]
     fn pointer_motion_and_release_are_not_new_clicks() {
         for msg in [WM_MOUSEMOVE, WM_LBUTTONUP, WM_RBUTTONUP] {

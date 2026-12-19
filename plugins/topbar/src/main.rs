@@ -598,16 +598,38 @@ unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
     GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut sz);
     (sz.cx, sz.cy)
 }
-/// The clock cell: the wider of the time and the date in the bar's own fonts (the ones it paints them with), with the
-/// same air on both sides, so a narrow clock ("9:05") and a wide date sit the same in it.
+thread_local! {
+    // The clock uses TIME_NOSECONDS. Width is needed on every hover frame.
+    static CLOCK_WIDTH: Cell<Option<([u16; 5], u64, i32)>> = const { Cell::new(None) };
+}
+
+fn clock_minute(t: &SYSTEMTIME) -> [u16; 5] {
+    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute]
+}
+
 fn clock_w() -> i32 {
     unsafe {
         let [_, f_small, _, f_bold] = bar_fonts();
+        let font_key = FONTS.get().1;
+        let mut t = zeroed();
+        GetLocalTime(&mut t);
+        let minute = clock_minute(&t);
+        if let Some((when, fonts, width)) = CLOCK_WIDTH.get()
+            && (when, fonts) == (minute, font_key)
+        {
+            return width;
+        }
         let dc = CreateCompatibleDC(null_mut());
-        let (tm, dt) = clock_texts();
-        let w = clock_cell_w(text_size(dc, f_bold, &tm).0, text_size(dc, f_small, &dt).0);
+        if dc.is_null() { return sc(CLOCK_MIN); }
+        let (tm, dt) = format_clock(0x0400, &t);
+        let tw = text_size(dc, f_bold, &tm).0;
+        let dw = text_size(dc, f_small, &dt).0;
         DeleteDC(dc);
-        w
+        let width = clock_cell_w(tw, dw);
+        if tw > 0 && dw > 0 {
+            CLOCK_WIDTH.set(Some((minute, font_key, width)));
+        }
+        width
     }
 }
 /// The cell of the clock: the wider of its two lines plus the same air on both sides.
@@ -1633,6 +1655,23 @@ unsafe fn reload_icons() {
         icons.clear();
     });
     refresh_buttons();
+}
+
+// Shell icons are owned here. Metadata, buttons on all monitors and open
+// menus borrow them. Keep a small warm cache between app launches.
+unsafe fn trim_shell_icons() {
+    if EXE_ICONS.with_borrow(|m| m.len() <= 64) || fly::any_open() || SWITCHING.load(Relaxed) {
+        return;
+    }
+    let mut live = std::collections::HashSet::new();
+    META.with_borrow(|m| live.extend(m.values().map(|entry| entry.3)));
+    BTNS.with_borrow(|buttons| live.extend(buttons.iter().map(|button| button.icon)));
+    EXE_ICONS.with_borrow_mut(|icons| icons.retain(|_, icon| {
+        if live.contains(icon) { return true; }
+        evict_icon_cache(*icon);
+        DestroyIcon(*icon);
+        false
+    }));
 }
 
 // A temporary shell failure must not become a permanent null cache entry.
@@ -3219,26 +3258,13 @@ fn should_desk_hide(mode: i18n::style::AutoHide, covered: bool, fs: bool, elapse
     }
 }
 
-unsafe fn fs_update(hwnd: HWND) {
-    let reveal = win_reveal::active(hwnd);
-    second::update(hwnd, reveal);
-    let fs = if reveal {
-        FS_OFF.set(0);
-        FS_IS_OVERLAY.set(false);
-        false
-    } else {
-        fs_settled(fullscreen_now(hwnd))
-    };
-    // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
-    // edges all the time); Win opens Start, which brings the bar with it
+unsafe fn pointer_over_dock() -> bool {
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    // auto-hide: the bar leaves 2 s after the pointer does and comes back at the bottom edge (an open flyout keeps it)
-    let now = now_ms();
     let (left, top, right, bottom) = usable_screen();
     let (sw, sh) = (right - left, bottom - top);
     let (bx, bw) = bar_x_w();
-    let over = pointer_over_bar(
+    pointer_over_bar(
         pt.x - left,
         pt.y - top,
         sw,
@@ -3252,7 +3278,21 @@ unsafe fn fs_update(hwnd: HWND) {
         bar_h(),
         dock_gap(),
         BAR_P.get(),
-    );
+    )
+}
+
+unsafe fn fs_update(hwnd: HWND) {
+    let reveal = win_reveal::active(hwnd);
+    second::update(hwnd, reveal);
+    let fs = if reveal {
+        FS_OFF.set(0);
+        FS_IS_OVERLAY.set(false);
+        false
+    } else {
+        fs_settled(fullscreen_now(hwnd))
+    };
+    // Skip cursor and layout work unless the pointer can affect auto-hide.
+    let now = now_ms();
     let mode = i18n::style::autohide_mode();
     let ah = mode != i18n::style::AutoHide::Off;
     let covered = if mode == i18n::style::AutoHide::Smart { bar_covered(hwnd) } else { false };
@@ -3261,7 +3301,7 @@ unsafe fn fs_update(hwnd: HWND) {
         i18n::style::AutoHide::Always => true,
         i18n::style::AutoHide::Smart => covered,
     };
-    if reveal || fs || !want_auto || fly::any_open() || over || tray_in_use() {
+    if reveal || fs || !want_auto || fly::any_open() || pointer_over_dock() || tray_in_use() {
         DESK_T.set(now);
     }
     let delay = match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
@@ -5798,7 +5838,10 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     if bar.is_null() {
         return;
     }
-    if ev != 0x0003 && is_task_view_or_switcher_window(w) {
+    if ev == 0x8001 {
+        EXE_CACHE.with_borrow_mut(|m| m.remove(&(w as usize)));
+    }
+    if !matches!(ev, 0x0003 | 0x8001) && is_task_view_or_switcher_window(w) {
         return;
     }
     // A browser can assign the app ID after creating its window. Forget
@@ -5830,7 +5873,14 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
 unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
+    BTNS.with_borrow(|buttons| {
+        for b in buttons {
+            (b.pin, b.icon as usize, b.wins.len()).hash(&mut h);
+            for &w in &b.wins {
+                (w as usize, IsIconic(w)).hash(&mut h);
+            }
+        }
+    });
     (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()
@@ -5843,9 +5893,13 @@ unsafe fn clock_texts() -> (String, String) {
 unsafe fn clock_texts_of(locale: u32) -> (String, String) {
     let mut t: SYSTEMTIME = zeroed();
     GetLocalTime(&mut t);
+    format_clock(locale, &t)
+}
+
+unsafe fn format_clock(locale: u32, t: &SYSTEMTIME) -> (String, String) {
     let (mut a, mut b) = ([0u16; 40], [0u16; 40]);
-    let n = GetTimeFormatW(locale, 2, &t, null(), a.as_mut_ptr(), 40).max(1) as usize - 1; // TIME_NOSECONDS
-    let m = GetDateFormatW(locale, 1, &t, null(), b.as_mut_ptr(), 40).max(1) as usize - 1; // DATE_SHORTDATE
+    let n = GetTimeFormatW(locale, 2, t, null(), a.as_mut_ptr(), 40).max(1) as usize - 1; // TIME_NOSECONDS
+    let m = GetDateFormatW(locale, 1, t, null(), b.as_mut_ptr(), 40).max(1) as usize - 1; // DATE_SHORTDATE
     (String::from_utf16_lossy(&a[..n]), String::from_utf16_lossy(&b[..m]))
 }
 
@@ -7546,6 +7600,9 @@ unsafe fn recover_after_display_reset(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(msg, WM_SETTINGCHANGE | WM_TIMECHANGE | WM_FONTCHANGE | WM_DPICHANGED) {
+        CLOCK_WIDTH.set(None);
+    }
     if LEGACY_TASKBAR && msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
             min_rect(lp as *mut ShellHookInfo, hwnd); // HSHELL_GETMINRECT
@@ -7717,6 +7774,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if TICK.get() % 5 == 0 {
                 let repaired = retry_failed_icons();
                 refresh_windows(); // safety net for a window event the hook did not report
+                trim_shell_icons();
                 if repaired { InvalidateRect(hwnd, null(), 0); second::invalidate(); }
             }
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
@@ -8138,12 +8196,14 @@ fn main() {
         }
         {
             thread::spawn(|| {
-                let callback: HOOKPROC = if LEGACY_TASKBAR { Some(kb_hook) } else { Some(click_guard::observe) };
+                let callback: HOOKPROC = Some(kb_hook);
                 // every key waits for this thread: a game using all cores must not delay it (#308)
                 windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
-                let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0);
-                // Renew the passive input observer if Windows has dropped it.
-                let refresh_hook = SetTimer(null_mut(), 0, 30_000, None);
+                // Standalone Dock only needs input observation during focus verification.
+                let (mut hook, refresh_hook) = if LEGACY_TASKBAR {
+                    (SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0),
+                     SetTimer(null_mut(), 0, 30_000, None))
+                } else { (null_mut(), 0) };
                 let mut m: MSG = zeroed();
                 click_guard::ready();
                 while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -8280,6 +8340,47 @@ mod tests {
         assert_eq!(super::meta_ttl_ms(true, false), 4_000);
         assert_eq!(super::meta_ttl_ms(false, false), 4_000);
         assert_eq!(super::meta_ttl_ms(false, true), 60_000);
+    }
+
+    #[test]
+    #[ignore = "manual GDI timing comparison on an interactive Windows desktop"]
+    fn clock_width_timing() {
+        use super::*;
+        let run = |cold: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..5000 {
+                if cold { CLOCK_WIDTH.set(None); }
+                std::hint::black_box(clock_w());
+            }
+            start.elapsed()
+        };
+        clock_w();
+        eprintln!("5000 widths: forced remeasure {:?}, cached {:?}", run(true), run(false));
+        assert!(CLOCK_WIDTH.get().is_some());
+    }
+
+    #[test]
+    fn clock_width_cache_tracks_date_minute_and_font() {
+        use super::*;
+        unsafe {
+            let mut t: SYSTEMTIME = zeroed();
+            GetLocalTime(&mut t);
+            let minute = clock_minute(&t);
+            t.wSecond = (t.wSecond + 1) % 60;
+            assert_eq!(minute, clock_minute(&t));
+            t.wMinute = (t.wMinute + 1) % 60;
+            assert_ne!(minute, clock_minute(&t));
+            t.wMinute = minute[4];
+            t.wDay = t.wDay % 28 + 1;
+            assert_ne!(minute, clock_minute(&t));
+            let old = SCALE.replace(1.0);
+            let w = clock_w();
+            assert_eq!(w, clock_w());
+            SCALE.set(2.0);
+            assert!(clock_w() > w);
+            SCALE.set(old);
+            CLOCK_WIDTH.set(None);
+        }
     }
 
     /// The clock cell is measured from the time and the date in the bar's own fonts, so the air around the block is the
@@ -8552,6 +8653,38 @@ mod icon_recovery_tests {
             assert!(decode_icon_pargb(null_mut(), empty, 16).is_none());
             DestroyIcon(empty);
             assert!(decode_icon_pargb(null_mut(), button_icon(null_mut(), null_mut()), 32).is_some());
+        }
+    }
+
+    #[test]
+    fn shell_icon_churn_preserves_metadata_and_secondary_buttons() {
+        unsafe {
+            let make_icon = || {
+                let icon = CopyIcon(LoadIconW(null_mut(), IDI_APPLICATION));
+                assert!(!icon.is_null());
+                icon
+            };
+            let (meta, secondary) = (make_icon(), make_icon());
+            META.with_borrow_mut(|m| { m.insert(1, (1, 0, String::new(), meta, true)); });
+            BTNS.with_borrow_mut(|v| v.push(Btn { pin: None, wins: vec![], icon: secondary, mon: 2 }));
+            EXE_ICONS.with_borrow_mut(|m| {
+                m.insert("meta".into(), meta);
+                m.insert("secondary".into(), secondary);
+            });
+            for _ in 0..10 {
+                EXE_ICONS.with_borrow_mut(|m| {
+                    for i in 0..64 { m.insert(i.to_string(), make_icon()); }
+                });
+                trim_shell_icons();
+                EXE_ICONS.with_borrow(|m| {
+                    assert_eq!(m.len(), 2);
+                    assert_eq!(m["meta"], meta);
+                    assert_eq!(m["secondary"], secondary);
+                });
+            }
+            META.with_borrow_mut(|m| m.clear());
+            BTNS.with_borrow_mut(|v| v.clear());
+            for icon in EXE_ICONS.take().into_values() { DestroyIcon(icon); }
         }
     }
 
