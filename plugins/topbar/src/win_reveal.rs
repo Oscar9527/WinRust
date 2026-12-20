@@ -2,6 +2,8 @@
 use super::*;
 
 thread_local! {
+    static PREVIOUS_APP: Cell<HWND> = const { Cell::new(null_mut()) };
+    static SAMPLE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
     static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
     static POSITION: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
@@ -191,6 +193,38 @@ pub(super) unsafe fn restore(bar: HWND, exiting: bool) {
     }
 }
 
+pub(super) const SAMPLE_TIMER: usize = 53;
+
+// A foreground sample is not proof that an application launched. Never
+// activate or relaunch anything based on it. No handles leave the process.
+pub(super) unsafe fn sample(bar: HWND) {
+    let Some((before, due)) = SAMPLE.get() else {
+        KillTimer(bar, SAMPLE_TIMER);
+        return;
+    };
+    if now_ms() < due {
+        return;
+    }
+    KillTimer(bar, SAMPLE_TIMER);
+    SAMPLE.set(None);
+    let fg = GetForegroundWindow();
+    let mut pid = 0;
+    GetWindowThreadProcessId(fg, &mut pid);
+    click_status::event(if fg.is_null() {
+        "shell-after-none"
+    } else if pid == std::process::id() {
+        "shell-after-dock"
+    } else if is_start(&exe_of(fg)) {
+        "shell-after-panel"
+    } else if before.is_null() {
+        "shell-after-unknown"
+    } else if before == fg {
+        "shell-after-same"
+    } else {
+        "shell-after-changed"
+    });
+}
+
 pub(super) const POSITION_TIMER: usize = 41;
 
 fn centered(area: RECT, w: i32, h: i32) -> Option<(i32, i32)> {
@@ -262,6 +296,16 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
         null_mut()
     };
     let previous = START.get();
+    if !bar.is_null() && panel != previous {
+        KillTimer(bar, SAMPLE_TIMER);
+        SAMPLE.set(None);
+        if panel.is_null() && SetTimer(bar, SAMPLE_TIMER, 1500, None) != 0 {
+            SAMPLE.set(Some((PREVIOUS_APP.get(), now_ms() + 1500)));
+        }
+    }
+    if panel.is_null() && !fg.is_null() {
+        PREVIOUS_APP.set(fg);
+    }
     let open = observe_panel(bar, panel);
     if !bar.is_null() && previous != panel {
         KillTimer(bar, POSITION_TIMER);

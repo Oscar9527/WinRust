@@ -3015,6 +3015,7 @@ unsafe fn bar_anim(hwnd: HWND) {
 }
 
 unsafe fn bar_step(hwnd: HWND) {
+    if native_taskbar::yielded() { KillTimer(hwnd, 5); BAR_ANIM_DIR.set(0); return; }
     // hides for a fullscreen game or video, or when DESK_HIDE is active (auto-hide or dock covered by foreground window)
     let target = if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) { 0.0 } else { 1.0 };
     if target == 0.0 {
@@ -3340,7 +3341,23 @@ unsafe fn pointer_over_dock() -> bool {
 
 unsafe fn fs_update(hwnd: HWND) {
     let reveal = win_reveal::active(hwnd);
+    let was_yielded = native_taskbar::yielded();
+    let yielded = native_taskbar::handoff(reveal);
     second::update(hwnd, reveal);
+    if yielded {
+        if !was_yielded || IsWindowVisible(hwnd) != 0 {
+            KillTimer(hwnd, 5);
+            BAR_ANIM_DIR.set(0);
+            BAR_P.set(0.0);
+            LIVE_CAP_PAUSED.store(true, Relaxed);
+            native_glass::hide();
+            SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
+            sync_live_capture_state(hwnd, false);
+        }
+        if !FS_POLL.replace(true) { SetTimer(hwnd, 3, 250, None); }
+        return;
+    }
+    if was_yielded { DESK_T.set(now_ms()); }
     let fs = if reveal {
         FS_OFF.set(0);
         FS_IS_OVERLAY.set(false);
@@ -3439,6 +3456,7 @@ unsafe fn is_bar_buried(hwnd: HWND) -> bool {
 
 /// A bar that should be on screen but is hidden, buried, off its edge or missing an ULW surface is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
+    if native_taskbar::yielded() { return; }
     if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) {
         return;
     }
@@ -7697,7 +7715,7 @@ unsafe fn recover_after_display_reset(hwnd: HWND) {
     LIVE_READY.with_borrow_mut(|r| *r = None);
     LAST_LIVE_RECT.set((0, 0, 0, 0));
     place(hwnd);
-    if !FULLSCREEN.load(Relaxed) && !DESK_HIDE.load(Relaxed) {
+    if !native_taskbar::yielded() && !FULLSCREEN.load(Relaxed) && !DESK_HIDE.load(Relaxed) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if pargb_bar() {
             paint_bar_core(hwnd, None);
@@ -7779,6 +7797,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
+        WM_TIMER if wp == win_reveal::SAMPLE_TIMER => win_reveal::sample(hwnd),
         WM_TIMER if wp == win_reveal::POSITION_TIMER => win_reveal::position(hwnd),
         WM_TIMER if wp == win_reveal::RESTORE_TIMER => win_reveal::restore(hwnd, false),
         WM_TIMER if wp == win_reveal::MENU_TIMER => win_reveal::finish_menu(hwnd),

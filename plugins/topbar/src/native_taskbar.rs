@@ -6,6 +6,8 @@ use windows_sys::Win32::System::Threading::WaitForSingleObject;
 const MARK: &str = "WinRust.Dock.HiddenBy";
 type Bounds = (i32, i32, i32, i32);
 thread_local! {
+    static REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static YIELDED: Cell<bool> = const { Cell::new(false) };
     static GUARD: RefCell<Option<std::process::Child>> = const { RefCell::new(None) };
     static EDGES: RefCell<Vec<Bounds>> = const { RefCell::new(Vec::new()) };
 }
@@ -75,6 +77,43 @@ pub(super) unsafe fn restore(pid: u32) {
     EDGES.with_borrow_mut(Vec::clear);
 }
 
+pub(super) fn yielded() -> bool {
+    YIELDED.get()
+}
+
+fn wants_shell(open: bool, requested: bool, busy: bool) -> bool {
+    open || (requested && busy)
+}
+
+// While Start owns input, return Explorer's own taskbars. Keep the ownership
+// mark so only bars we hid are shown and the watchdog can still restore them.
+pub(super) unsafe fn handoff(open: bool) -> bool {
+    if LEGACY_TASKBAR {
+        return false;
+    }
+    let old = REQUESTED.get();
+    if !old && !open {
+        return false;
+    }
+    let request = wants_shell(open, old, old && !open && win_reveal::defer_taskbar_hide());
+    if REQUESTED.replace(request) != request {
+        sync();
+    }
+    let primary = find_other("Shell_TrayWnd");
+    let ready = request
+        && !primary.is_null()
+        && IsWindowVisible(primary) != 0
+        && exe_of(primary).ends_with("\\explorer.exe");
+    if YIELDED.replace(ready) != ready {
+        click_status::event(if ready {
+            "shell-native-bar-visible"
+        } else {
+            "shell-return-dock"
+        });
+    }
+    ready
+}
+
 pub(super) unsafe fn sync() {
     let key = wide(MARK);
     let pid = std::process::id();
@@ -89,6 +128,12 @@ pub(super) unsafe fn sync() {
         }
         let owned = GetPropW(h, key.as_ptr()) as usize == pid as usize;
         let shown = IsWindowVisible(h) != 0;
+        if REQUESTED.get() {
+            if owned && !shown {
+                visibility_without_activation(h, true);
+            }
+            continue;
+        }
         if (!owned && !shown) || !guard_ready() {
             continue;
         }
@@ -103,7 +148,7 @@ pub(super) unsafe fn sync() {
             if win_reveal::defer_taskbar_hide() {
                 deferred = true;
             } else {
-                hide_without_activation(h);
+                visibility_without_activation(h, false);
             }
         }
     }
@@ -120,7 +165,7 @@ pub(super) unsafe fn sync() {
 
 // SW_HIDE can select another active window. Do not let a visibility
 // update compete with the application Windows is about to launch.
-unsafe fn hide_without_activation(h: HWND) {
+unsafe fn visibility_without_activation(h: HWND, show: bool) {
     SetWindowPos(
         h,
         null_mut(),
@@ -129,7 +174,7 @@ unsafe fn hide_without_activation(h: HWND) {
         0,
         0,
         SWP_ASYNCWINDOWPOS
-            | SWP_HIDEWINDOW
+            | (if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW })
             | SWP_NOACTIVATE
             | SWP_NOZORDER
             | SWP_NOOWNERZORDER
@@ -187,13 +232,26 @@ mod tests {
             ShowWindow(mock, SW_SHOWNOACTIVATE);
             assert_ne!(IsWindowVisible(mock), 0);
             let before = GetForegroundWindow();
-            hide_without_activation(mock);
+            visibility_without_activation(mock, false);
+            assert_eq!(IsWindowVisible(mock), 0);
+            visibility_without_activation(mock, true);
+            assert_ne!(IsWindowVisible(mock), 0);
+            assert_eq!(before, GetForegroundWindow());
+            visibility_without_activation(mock, false);
             let after = GetForegroundWindow();
             let visible = IsWindowVisible(mock);
             DestroyWindow(mock);
             assert_eq!(visible, 0);
             assert_eq!(before, after);
         }
+    }
+    #[test]
+    fn shell_handoff_only_extends_an_existing_menu_session() {
+        assert!(!wants_shell(false, false, true));
+        assert!(wants_shell(true, false, false));
+        assert!(wants_shell(false, true, true));
+        assert!(wants_shell(true, true, false));
+        assert!(!wants_shell(false, true, false));
     }
     #[test]
     fn respects_unrelated_reserved_space() {
