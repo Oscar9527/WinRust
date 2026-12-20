@@ -840,6 +840,94 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn shell_panel_entry_cancels_old_retries_without_moving_the_panel() {
+        unsafe {
+            let make = |x| {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    wide("Static").as_ptr(),
+                    wide("Panel observation test").as_ptr(),
+                    WS_POPUP,
+                    x,
+                    60,
+                    400,
+                    320,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                )
+            };
+            let bar = make(-800);
+            // When a real shell panel already owns the foreground, exercise the
+            // native observer directly without asking Windows to move focus.
+            let native = win_reveal::panel_foreground();
+            let panel = if native {
+                GetForegroundWindow()
+            } else {
+                make(80)
+            };
+            assert!(!bar.is_null() && !panel.is_null());
+            let old = BAR.swap(bar as isize, Relaxed);
+            if !native {
+                ShowWindow(panel, SW_SHOWNOACTIVATE);
+                force_fg(panel);
+            }
+            assert_eq!(GetForegroundWindow(), panel);
+            let observe = || {
+                if native {
+                    win_reveal::active(bar)
+                } else {
+                    win_reveal::observe_panel(bar, panel)
+                }
+            };
+            eprintln!("native shell foreground={native}");
+            let rect = || {
+                let mut r = RECT::default();
+                assert_ne!(GetWindowRect(panel, &mut r), 0);
+                (r.left, r.top, r.right, r.bottom)
+            };
+            let before = rect();
+            let request = REQUEST.get();
+            let p = Pending {
+                request,
+                window: bar,
+                identity: None,
+                pid: pid_of(bar),
+                previous: panel,
+                previous_pid: pid_of(panel),
+                surface: null_mut(),
+                guard: click_guard::Guard::begin().unwrap(),
+                stage: Stage::Waiting,
+                started: now_ms(),
+            };
+            schedule(bar, p);
+            assert!(PENDING.get().is_some());
+            assert_ne!(SetTimer(bar, 2, 500, None), 0);
+            assert!(observe());
+            assert!(PENDING.get().is_none());
+            assert_eq!(KillTimer(bar, 2), 0, "old preview timer survived");
+            responsive(bar, WM_NULL, request, 0);
+            assert!(PENDING.get().is_none());
+            let serial = REQUEST.get();
+            for _ in 0..20 {
+                assert!(observe());
+                assert_eq!(rect(), before);
+                assert_eq!(GetForegroundWindow(), panel);
+                assert_eq!(REQUEST.get(), serial);
+            }
+            assert!(!win_reveal::observe_panel(bar, null_mut()));
+            assert_eq!(rect(), before);
+            BAR.store(old, Relaxed);
+            if !native {
+                DestroyWindow(panel);
+            }
+            DestroyWindow(bar);
+        }
+    }
+
+    #[test]
     #[ignore = "requires a foreground-capable interactive Windows desktop"]
     fn cross_process_task_raises_minimizes_and_restores() {
         use std::time::{Duration, Instant};

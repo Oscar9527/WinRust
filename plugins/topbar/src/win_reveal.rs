@@ -2,11 +2,7 @@
 use super::*;
 
 thread_local! {
-    static SLIDE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
-    static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
-    static SHADE: Cell<HWND> = const { Cell::new(null_mut()) };
-    static SHADOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static HEIGHT: Cell<i32> = const { Cell::new(i32::MAX) };
 }
 
@@ -25,7 +21,6 @@ fn is_start(path: &str) -> bool {
     )
 }
 
-pub(super) const SLIDE_TIMER: usize = 41;
 pub(super) const MENU_TIMER: usize = 42;
 thread_local! {
     static MENU: Cell<Option<(DragButton, u64, Option<click_guard::Guard>)>> = const { Cell::new(None) };
@@ -76,17 +71,6 @@ pub(super) unsafe fn panel_foreground() -> bool {
     !fg.is_null() && is_start(&exe_of(fg))
 }
 
-fn centered(area: RECT, w: i32, h: i32, lift: i32, elapsed: u64) -> Option<(i32, i32)> {
-    let dx = area.right - area.left - w;
-    let dy = area.bottom - area.top - h;
-    if w <= 0 || h <= 0 || dx < 0 || dy < 0 || (dx == 0 && dy == 0) {
-        return None;
-    }
-    let remaining = 1.0 - (elapsed.min(180) as f32 / 180.0);
-    let offset = (lift.min(dy / 2) as f32 * remaining.powi(3)).round() as i32;
-    Some((area.left + dx / 2, area.top + dy / 2 + offset))
-}
-
 // Windows 10 can focus an empty SearchApp window while Start is a clipped
 // region of a monitor-sized CoreWindow. Use the region in window coordinates.
 unsafe fn panel_bounds(hw: HWND) -> Option<RECT> {
@@ -129,286 +113,35 @@ unsafe fn visible_panel(fg: HWND) -> Option<(HWND, RECT)> {
     None
 }
 
-pub(super) const RESTORE_TIMER: usize = 43;
-struct Placement {
-    hwnd: HWND,
-    pid: u32,
-    original: (i32, i32),
-    last: (i32, i32),
-}
-
-const MOVE_FLAGS: u32 =
-    SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-
-unsafe fn move_panel(panel: HWND, origin: (i32, i32), pos: (i32, i32)) {
-    let mut pid = 0;
-    GetWindowThreadProcessId(panel, &mut pid);
-    if pid == 0 || SetWindowPos(panel, null_mut(), pos.0, pos.1, 0, 0, MOVE_FLAGS) == 0 {
-        return;
-    }
-    MOVED.with_borrow_mut(|panels| {
-        if let Some(p) = panels.iter_mut().find(|p| p.hwnd == panel && p.pid == pid) {
-            p.last = pos;
-        } else {
-            panels.push(Placement {
-                hwnd: panel,
-                pid,
-                original: origin,
-                last: pos,
-            });
-        }
-    });
-}
-
-// The shell can reuse a hidden CoreWindow. Put it back after its exit transition,
-// but never undo a move made by Windows or target a replacement process.
-pub(super) unsafe fn restore(bar: HWND, exiting: bool) {
-    KillTimer(bar, RESTORE_TIMER);
-    if !exiting && panel_foreground() {
-        return;
-    }
-    for p in MOVED.take() {
-        let mut r: RECT = zeroed();
-        let mut pid = 0;
-        GetWindowThreadProcessId(p.hwnd, &mut pid);
-        if pid == p.pid
-            && GetWindowRect(p.hwnd, &mut r) != 0
-            && (r.left, r.top) == p.last
-            && is_start(&exe_of(p.hwnd))
-        {
-            SetWindowPos(
-                p.hwnd,
-                null_mut(),
-                p.original.0,
-                p.original.1,
-                0,
-                0,
-                MOVE_FLAGS,
-            );
-        }
-    }
-}
-
-pub(super) unsafe fn clear_effects(bar: HWND) {
-    if SLIDE.take().is_some() {
-        KillTimer(bar, SLIDE_TIMER);
-    }
-    for w in [SHADOW.replace(null_mut()), SHADE.replace(null_mut())] {
-        if !w.is_null() {
-            DestroyWindow(w);
-        }
-    }
-}
-
-fn effect(motion: u32, ms: u64) -> (i32, u8) {
-    let lift = if motion == 0 { 26 } else { 0 };
-    let progress = if motion == 2 {
-        1.0
-    } else {
-        ms.min(180) as f32 / 180.0
-    };
-    (lift, (48.0 * progress * (2.0 - progress)).round() as u8)
-}
-
-unsafe fn overlay(area: RECT, style: u32) -> HWND {
-    CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        wide("Static").as_ptr(),
-        null(),
-        WS_POPUP | style,
-        area.left,
-        area.top,
-        area.right - area.left,
-        area.bottom - area.top,
-        null_mut(),
-        null_mut(),
-        GetModuleHandleW(null()),
-        null(),
-    )
-}
-
-unsafe fn shade(bar: HWND, area: RECT, alpha: u8) {
-    if opt(Opt::StartDim) == 0 || alpha == 0 {
-        return;
-    }
-    let mut hw = SHADE.get();
-    if hw.is_null() {
-        hw = overlay(area, 4); // SS_BLACKRECT
-        if hw.is_null() {
-            return;
-        }
-        SHADE.set(hw);
-        SetLayeredWindowAttributes(hw, 0, alpha, LWA_ALPHA);
-        SetWindowPos(
-            hw,
-            bar,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    } else {
-        SetLayeredWindowAttributes(hw, 0, alpha, LWA_ALPHA);
-    }
-}
-
-// Draw only the soft outer edge, once after the shell has settled.
-unsafe fn shadow(bar: HWND, r: RECT) {
-    let pad = sc(24).max(1);
-    let (pw, ph) = (r.right - r.left, r.bottom - r.top);
-    let (w, h) = (pw + 2 * pad, ph + 2 * pad);
-    if !SHADOW.get().is_null() || w as i64 * h as i64 > 4_000_000 {
-        return;
-    }
-    let Some((dc, bmp, old, bits)) = create_pargb_dib(null_mut(), w, h) else {
-        return;
-    };
-    let pixels = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
-    pixels.fill(0);
-    for y in 0..h {
-        let row = &mut pixels[(y * w) as usize..((y + 1) * w) as usize];
-        for x in 0..w {
-            if x >= pad && x < pad + pw && y >= pad && y < pad + ph {
-                continue;
-            }
-            let d = sdf_rounded_rect(
-                x as f32,
-                y as f32,
-                pad as f32,
-                pad as f32,
-                pw as f32,
-                ph as f32,
-                sc(12) as f32,
-            )
-            .0;
-            let a = (1.0 - d / pad as f32).clamp(0.0, 1.0);
-            row[x as usize] = ((54.0 * a * a) as u32) << 24;
-        }
-    }
-    let outer = RECT {
-        left: r.left - pad,
-        top: r.top - pad,
-        right: r.right + pad,
-        bottom: r.bottom + pad,
-    };
-    let hw = overlay(outer, 0);
-    if !hw.is_null() {
-        if commit_pargb_frame(hw, dc, outer, w, h) {
-            SHADOW.set(hw);
-            SetWindowPos(
-                hw,
-                bar,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        } else {
-            DestroyWindow(hw);
-        }
-    }
-    SelectObject(dc, old);
-    DeleteObject(bmp as _);
-    DeleteDC(dc);
-}
-
-// Reposition only during opening. Preserve native size, activation and Z order.
-pub(super) unsafe fn slide(bar: HWND) {
-    let Some((fg, start)) = SLIDE.get() else {
-        return;
-    };
-    let ms = now_ms().saturating_sub(start);
-    let valid = GetForegroundWindow() == fg && panel_foreground();
-    if valid {
-        if let Some((panel, r)) = visible_panel(fg) {
-            let mut mi: MONITORINFO = zeroed();
-            mi.cbSize = size_of::<MONITORINFO>() as u32;
-            let mut outer: RECT = zeroed();
-            if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
-                && GetWindowRect(panel, &mut outer) != 0
-            {
-                let (lift, alpha) = effect(opt(Opt::StartMotion), ms);
-                shade(bar, mi.rcMonitor, alpha);
-                // A monitor-sized, clipped Windows 10 Start host may already
-                // have been offset by 1.0.2 before this build was installed.
-                let screen = mi.rcMonitor;
-                let full_host = panel != fg
-                    && outer.right - outer.left == screen.right - screen.left
-                    && outer.bottom - outer.top <= screen.bottom - screen.top;
-                let origin = if full_host {
-                    (screen.left, screen.top)
-                } else {
-                    (outer.left, outer.top)
-                };
-                if opt(Opt::SystemStartPosition) != 0 {
-                    if full_host && origin != (outer.left, outer.top) {
-                        SetWindowPos(panel, null_mut(), origin.0, origin.1, 0, 0, MOVE_FLAGS);
-                    }
-                } else {
-                    if let Some((x, y)) = centered(
-                        mi.rcMonitor,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        sc(lift),
-                        ms,
-                    ) {
-                        if ms >= 180 && (r.left, r.top) == (x, y) {
-                            // The clipped host includes the shell's own shadow.
-                            if !full_host {
-                                shadow(bar, r);
-                            }
-                        }
-                        if (r.left, r.top) != (x, y) {
-                            move_panel(
-                                panel,
-                                origin,
-                                (outer.left + x - r.left, outer.top + y - r.top),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !valid || ms >= 240 {
-        KillTimer(bar, SLIDE_TIMER);
-        SLIDE.set(None);
-    }
-}
-
+// Start and Search own their geometry, animation and input. Never reposition
+// a shell host, including a monitor-sized host with a clipped content region.
 pub(super) unsafe fn active(bar: HWND) -> bool {
     if LEGACY_TASKBAR {
         return false;
     }
     let fg = GetForegroundWindow();
-    let menu = !fg.is_null() && is_start(&exe_of(fg));
-    let previous = START.replace(if menu { fg } else { null_mut() });
-    if previous != START.get() {
-        clear_effects(bar);
-    }
-    if menu && previous != fg && !bar.is_null() {
-        SLIDE.set(Some((fg, now_ms())));
-        if SetTimer(bar, SLIDE_TIMER, 15, None) != 0 {
-            slide(bar);
-        } else {
-            SLIDE.set(None);
-        }
-    }
-    if !previous.is_null() && !menu {
-        if !bar.is_null() && MOVED.with_borrow(|v| !v.is_empty()) {
-            SetTimer(bar, RESTORE_TIMER, 300, None);
-        }
-    }
-    let bounds = if menu {
-        visible_panel(fg).map(|(_, r)| r)
+    let panel = if !fg.is_null() && is_start(&exe_of(fg)) {
+        fg
     } else {
-        None
+        null_mut()
     };
+    observe_panel(bar, panel)
+}
+
+pub(super) unsafe fn observe_panel(bar: HWND, fg: HWND) -> bool {
+    let menu = !fg.is_null();
+    if START.replace(fg).is_null() && menu && !bar.is_null() {
+        // Cancel any pending activation from before the menu opened. An old
+        // hover timer must not raise a preview on top of the shell either.
+        app_click::cancel();
+        hide_tip(bar);
+        thumbs::hide_preview();
+    }
     let cap = if menu && glass_magnify() && !at_top() && !vert() {
         let (left, _, right, bottom) = usable_screen();
-        let r = bounds.unwrap_or_else(|| frame(fg));
+        let r = visible_panel(fg)
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| frame(fg));
         if r.right > left && r.left < right {
             available_height(bottom, r.bottom, dock_gap(), sc(2), sc(32))
         } else {
@@ -429,29 +162,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn motion_modes_separate_position_from_backdrop_opacity() {
-        assert_eq!(effect(0, 0), (26, 0));
-        assert_eq!(effect(1, 90), (0, 36));
-        assert_eq!(effect(2, 0), (0, 48));
-        assert_eq!(effect(1, 250), (0, 48));
-    }
-
-    #[test]
-    fn native_panel_rises_to_center_on_its_own_monitor() {
-        let area = RECT {
-            left: -1920,
-            top: 0,
-            right: 0,
-            bottom: 1080,
-        };
-        assert_eq!(centered(area, 640, 724, 26, 0), Some((-1280, 204)));
-        assert_eq!(centered(area, 640, 724, 26, 180), Some((-1280, 178)));
-        assert_eq!(centered(area, 640, 1070, 26, 0), Some((-1280, 10)));
-        assert_eq!(centered(area, 640, 1100, 26, 0), None);
-        assert_eq!(centered(area, 1920, 1080, 26, 0), None);
-    }
-
-    #[test]
     fn panel_clearance_limits_only_the_height_that_would_overlap() {
         assert_eq!(48.min(available_height(1080, 1042, 2, 2, 32)), 34);
         assert_eq!(48.min(available_height(945, 885, 2, 2, 32)), 48);
@@ -466,7 +176,8 @@ mod tests {
             MAG_P.set(1.0);
             BOUNCE.set((3, now_ms()));
             LAST_WAVE.set(Some((20.0, 20.0, vec![(3, 40.0, 110.0)])));
-            active(null_mut());
+            assert!(observe_panel(null_mut(), GetDesktopWindow()));
+            assert!(!observe_panel(null_mut(), null_mut()));
             assert!(LAST_WAVE.take().is_some());
             assert_eq!(MAG_P.get(), 1.0);
             assert_eq!(BOUNCE.get().0, 3);
