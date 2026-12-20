@@ -364,6 +364,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 head(t!("Меню «Пуск» Windows", "Windows Start menu", ja: "Windows スタート メニュー", pt: "Menu Iniciar do Windows", zh: "开始菜单")),
                 toggle(t!("Показывать кнопку Windows", "Show Windows button", ja: "Windows ボタンを表示", pt: "Mostrar botão do Windows", zh: "显示 Windows 按钮"), crate::opt(Opt::ShowStart) != 0, tb(|| { flip(Opt::ShowStart); LAST_WAVE.set(None); second::invalidate(); })),
                 choice(t!("Положение меню", "Menu position", ja: "メニューの位置", pt: "Posição do menu", zh: "菜单位置"), &[(0, t!("По центру", "Screen center", ja: "画面中央", pt: "Centro da tela", zh: "屏幕居中").to_string()), (1, t!("Как в системе", "System default", ja: "システム既定", pt: "Padrão do sistema", zh: "系统默认").to_string())], crate::opt(Opt::SystemStartPosition), |v| crate::set_opt(Opt::SystemStartPosition, v)),
+                choice(t!("Фон Dock", "Glass Dock background", ja: "ガラス Dock の背景", pt: "Fundo do Dock de vidro", zh: "玻璃 Dock 背景"), &[
+                    (0, t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动").to_string()),
+                    (1, t!("Лёгкий", "Lightweight", ja: "軽量", pt: "Leve", zh: "轻量半透明").to_string()),
+                    (2, t!("Размытие", "Live blur", ja: "ぼかし", pt: "Desfoque", zh: "实时模糊").to_string()),
+                ], crate::opt(Opt::GlassMode), |v| { crate::set_opt(Opt::GlassMode, v); relook(false); }),
                 toggle(t!("Увеличение значков Dock", "Magnify glass Dock icons", ja: "Dock アイコンを拡大", pt: "Ampliar ícones do Dock", zh: "玻璃 Dock 图标放大"), crate::opt(Opt::NoMagnify) == 0, tb(|| { flip(Opt::NoMagnify); LAST_WAVE.set(None); second::invalidate(); })),
                 head(t!("Какие видны", "Which are shown", ja: "表示するボタン", pt: "Quais aparecem", zh: "显示哪些")),
                 toggle(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索"), crate::opt(Opt::NoSearch) == 0, tb(|| flip(Opt::NoSearch))),

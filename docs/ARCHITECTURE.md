@@ -62,3 +62,11 @@ cargo test --locked --workspace -- --test-threads=1
 发布前分别测试单栏、共存、退出与异常终止，确认 Explorer 桌面不被覆盖。校验 `target/dist` 中安装包和便携程序的产品版本、嵌入内容与 SHA-256。
 
 菜单关闭约 1.5 秒后，shell-after-same 和 shell-after-changed 记录前台窗口与打开菜单前相比是否有变化。该信号不能证明应用是否启动，不能用于自动重试。
+
+## 桌面合成对照测试
+
+在 Windows 10 的交互式桌面设置环境变量 WINRUST_GLASS_TIMING=1 后，运行 `cargo test --locked -p topbar compositor_tracks -- --ignored --nocapture`。测试使用同一窗口和背景绘制，按启用、关闭、关闭、启用的顺序切换模糊层，记录每组预热后 90 次绘制到 DwmFlush 返回的耗时。它不测整机帧率。
+
+## 原生开始菜单检测
+
+独立编译 `tools/pure-dock/StartCheck.cs` 为控制台程序。运行时输入目标进程名，默认 notepad。90 秒内在桌面生成 WinRust-StartCheck 日志。工具不启动或切换应用，不记录窗口标题、输入内容和进程名。主窗口计数不能覆盖所有打包应用和子窗口，短暂进程可能被漏采。

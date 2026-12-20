@@ -218,7 +218,7 @@ pub(crate) unsafe fn apply_bar_backdrop(hwnd: HWND) {
     }
     GLASS_LUMA_EMA.set(-1.0);
     GLASS_DARK_AT.set(0);
-    native_glass::configure(glass() && dock());
+    native_glass::configure(glass() && dock() && !native_glass::lightweight());
     sync_live_capture_state(hwnd, true);
 }
 /// Transparent click-through margin around the visual dock pill `(left, top, right, bottom)`.
@@ -463,8 +463,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition }
-pub(crate) const OPTS: [(Opt, &str); 22] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode }
+pub(crate) const OPTS: [(Opt, &str); 23] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -487,6 +487,7 @@ pub(crate) const OPTS: [(Opt, &str); 22] = [
     (Opt::ShowStart, "topbar-show-start.txt"),
     (Opt::NoMagnify, "topbar-no-magnify.txt"),
     (Opt::SystemStartPosition, "topbar-system-start-position.txt"),
+    (Opt::GlassMode, "topbar-glass-mode.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -5210,7 +5211,7 @@ unsafe fn update_live_capture_rect(hwnd: HWND, rect: (i32, i32, i32, i32), enabl
 }
 
 unsafe fn sync_live_capture_state(hwnd: HWND, nudge: bool) {
-    if !glass() || native_glass::active() {
+    if !glass() || native_glass::active() || (dock() && !vert() && native_glass::lightweight()) {
         LIVE_CAP_PAUSED.store(true, Relaxed);
         LIVE_READY.with_borrow_mut(|r| *r = None);
         LAST_LIVE_RECT.set((0, 0, 0, 0));
@@ -5494,7 +5495,7 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
     let (rx, ry, rw, rh) = (x as f32, y as f32, w as f32, h as f32);
     pxs.fill(0);
     let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
-    let opacity = if native { 0.25 + 0.22 * opacity } else { opacity };
+    let opacity = if native { 0.25 + 0.22 * opacity } else if is_dock && glass() { 0.80 * opacity } else { opacity };
     let bg_top = if native { [255.0; 3] } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
     let bg_bot = colorref_rgb(pal().bg);
     let line_rgb = if native { [255.0; 3] } else { colorref_rgb(pal().line) };
@@ -5603,6 +5604,14 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
         return;
     }
 
+    // A single cached translucent foreground. Do not fall through to
+    // PrintWindow capture when compositor blur is deliberately disabled.
+    if glass() && is_dock && native_glass::lightweight() {
+        GLASS_DARK_BG.set(false);
+        GLASS_DARK_T.set(0.0);
+        paint_static_layer(pxs, win_w, win_h, pill_x, pill_y, pill_w, pill_h, true, false);
+        return;
+    }
     let native = native_glass::active() && glass() && is_dock;
     if native {
         let bar = BAR.load(Relaxed) as HWND;
@@ -8108,7 +8117,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SETTINGCHANGE if glass() && dock() => {
             let was_native = native_glass::active();
-            native_glass::configure(true);
+            native_glass::configure(!native_glass::lightweight());
             if was_native != native_glass::active() {
                 sync_live_capture_state(hwnd, true);
                 InvalidateRect(hwnd, null(), 0);

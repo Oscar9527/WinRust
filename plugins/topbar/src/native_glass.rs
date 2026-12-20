@@ -25,6 +25,42 @@ thread_local! {
     static LAST: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
 }
 
+fn use_lightweight(mode: u32, build: u32) -> bool {
+    match mode {
+        1 => true,
+        2 => false,
+        _ => (10240..22000).contains(&build),
+    }
+}
+
+pub(super) fn lightweight() -> bool {
+    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let build = BUILD.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::Registry::{
+            RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+        };
+        let mut buf = [0u16; 32];
+        let mut bytes = std::mem::size_of_val(&buf) as u32;
+        let ok = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").as_ptr(),
+            wide("CurrentBuildNumber").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        );
+        if ok != 0 {
+            return 0;
+        }
+        String::from_utf16_lossy(&buf)
+            .trim_end_matches('\0')
+            .parse()
+            .unwrap_or(0)
+    });
+    use_lightweight(opt(Opt::GlassMode), *build)
+}
+
 pub(super) fn active() -> bool {
     !SURFACE.get().is_null()
 }
@@ -54,7 +90,7 @@ pub(super) unsafe fn hide() {
 // Acrylic may turn into a solid fill when Windows disables transparency.
 // In that case use the existing, alpha-clipped software glass renderer.
 unsafe fn transparency_enabled() -> bool {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let mut value = 1u32;
     let mut bytes = size_of::<u32>() as u32;
     let result = RegGetValueW(
@@ -263,6 +299,16 @@ pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> 
 mod tests {
     use super::*;
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+
+    #[test]
+    fn windows_10_defaults_to_lightweight_but_explicit_choice_wins() {
+        assert!(use_lightweight(0, 19045));
+        assert!(!use_lightweight(0, 22000));
+        assert!(!use_lightweight(0, 26100));
+        assert!(!use_lightweight(0, 0));
+        assert!(!use_lightweight(2, 19045));
+        assert!(use_lightweight(1, 26100));
+    }
 
     #[test]
     fn backdrop_bounds_stay_inside_the_capsule_at_every_scale() {
@@ -486,6 +532,49 @@ mod tests {
             let green = |c: u32| ((c >> 8) & 255) as i32;
             assert!(red(a[0]) > red(a[1]) + 12 && red(a[1]) > red(a[2]) + 12);
             assert!(green(b[1]) > green(a[1]) + 50);
+        }
+        if width >= 1200 && std::env::var_os("WINRUST_GLASS_TIMING").is_some() {
+            let bg_dc = GetDC(bg);
+            for blur in [true, false, false, true] {
+                configure(blur);
+                if blur {
+                    assert!(place_behind(bar, 120, 150 + pad, width, height));
+                }
+                let mut times = Vec::new();
+                for i in 0..100 {
+                    let start = std::time::Instant::now();
+                    let brush = CreateSolidBrush(0x888888 + (i % 16) * 0x010101);
+                    FillRect(
+                        bg_dc,
+                        &RECT {
+                            left: 0,
+                            top: 0,
+                            right: width,
+                            bottom: 100,
+                        },
+                        brush,
+                    );
+                    DeleteObject(brush as _);
+                    GdiFlush();
+                    assert_eq!(DwmFlush(), 0);
+                    if i >= 10 {
+                        times.push(start.elapsed().as_micros());
+                    }
+                }
+                times.sort_unstable();
+                eprintln!(
+                    "blur={blur} surfaces={} p50={}us p95={}us >20ms={}/90",
+                    if blur {
+                        bands((120, 150 + pad, width, height)).len()
+                    } else {
+                        0
+                    },
+                    times[45],
+                    times[85],
+                    times.iter().filter(|&&t| t > 20000).count()
+                );
+            }
+            ReleaseDC(bg, bg_dc);
         }
         assert!(place_behind(bar, 125, 163, 300, 70));
         let mut actual = zeroed();
