@@ -5431,6 +5431,111 @@ fn bg_cache_key(win_w: i32, win_h: i32, pill_x: i32, pill_y: i32, pill_w: i32, p
     ))
 }
 
+// The DWM backdrop is live. Only the tint, rim and shadow have identical
+// horizontal cross-sections between the two semicircles. Keep one center
+// column so magnification can resize the pill without rebuilding its pixels.
+fn paint_static_layer(pxs: &mut [u32], width: i32, height: i32, x: i32, y: i32, w: i32, h: i32, docked: bool, native: bool) {
+    let cap = (h + 1) / 2;
+    let pad = (3.6 * (sc(4) as f32).max(2.0) + 1.0).ceil() as i32;
+    let left = x + cap;
+    let right = x + w - cap;
+    let compact = docked && left >= 0 && left < right && right <= width && width > 2 * (cap + pad) + 1;
+    let (stride, origin, span) = if compact {
+        (2 * (cap + pad) + 1, pad, 2 * cap + 1)
+    } else { (width, x, w) };
+    let key = bg_cache_key(stride, height, origin, y, span, h, 0, 0,
+        key_of(("static", native, docked, sc(2), sc(4))));
+    GLASS_BG_CACHE.with_borrow_mut(|cache| {
+        let len = stride as usize * height as usize;
+        if cache.key != key || cache.pixels.len() != len {
+            if cache.pixels.capacity() > len * 2 || cache.pixels.capacity() < len {
+                cache.pixels = vec![0; len];
+            } else {
+                cache.pixels.resize(len, 0);
+            }
+            raster_static_layer(&mut cache.pixels, stride, height, origin, y, span, h, docked, native);
+            cache.key = key;
+            cache.dark_bg = false;
+        }
+        if !compact {
+            pxs.copy_from_slice(&cache.pixels);
+            return;
+        }
+        let (l, r, mid) = (left as usize, right as usize, stride as usize / 2);
+        let nl = l.min(mid);
+        let nr = (width as usize - r).min(mid);
+        for (row, src) in pxs.chunks_exact_mut(width as usize).zip(cache.pixels.chunks_exact(stride as usize)) {
+            row[..l - nl].fill(0);
+            row[l - nl..l].copy_from_slice(&src[mid - nl..mid]);
+            row[l..r].fill(src[mid]);
+            row[r..r + nr].copy_from_slice(&src[mid + 1..mid + 1 + nr]);
+            row[r + nr..].fill(0);
+        }
+    });
+}
+
+fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, w: i32, h: i32, is_dock: bool, native: bool) {
+    let (rx, ry, rw, rh) = (x as f32, y as f32, w as f32, h as f32);
+    pxs.fill(0);
+    let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
+    let opacity = if native { 0.25 + 0.22 * opacity } else { opacity };
+    let bg_top = if native { [255.0; 3] } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
+    let bg_bot = colorref_rgb(pal().bg);
+    let line_rgb = if native { [255.0; 3] } else { colorref_rgb(pal().line) };
+    let sh_off_y = sc(2) as f32;
+    let sh_sigma = (sc(4) as f32).max(2.0);
+    let sh_r = 3.6 * sh_sigma + 1.0;
+    let (x0, x1, y0, y1) = if is_dock {
+        let x0 = ((rx - sh_r).floor() as i32).clamp(0, win_w);
+        let x1 = ((rx + rw + sh_r).ceil() as i32).clamp(x0, win_w);
+        let y0 = ((ry - sh_r).floor() as i32).clamp(0, win_h);
+        let y1 = ((ry + rh + sh_off_y + sh_r).ceil() as i32).clamp(y0, win_h);
+        (x0, x1, y0, y1)
+    } else {
+        (0, win_w, 0, win_h)
+    };
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let vt = ((py - ry) / rh).clamp(0.0, 1.0);
+        let sheent = (1.0 - vt / 0.42).clamp(0.0, 1.0);
+        let base = [
+            bg_bot[0] + (bg_top[0] - bg_bot[0]) * sheent,
+            bg_bot[1] + (bg_top[1] - bg_bot[1]) * sheent,
+            bg_bot[2] + (bg_top[2] - bg_bot[2]) * sheent,
+        ];
+        let row = (y * win_w) as usize;
+        for x in x0..x1 {
+            let px_c = x as f32 + 0.5;
+            let (d, _, _) = sdf_capsule(px_c, py, rx, ry, rw, rh);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let sh_a = if d <= -sh_off_y {
+                0.34
+            } else {
+                let (d_sh, _, _) = sdf_capsule(px_c, py - sh_off_y, rx, ry, rw, rh);
+                let sh_d = d_sh.max(0.0) / sh_sigma;
+                if sh_d < 3.6 { 0.34 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
+            };
+            if cov <= 0.0 && sh_a <= 0.002 {
+                continue;
+            }
+            let rim = (1.0 - (d + 0.5).abs() / 0.95).clamp(0.0, 1.0) * 0.72;
+            let r = base[0] + (line_rgb[0] - base[0]) * rim;
+            let g = base[1] + (line_rgb[1] - base[1]) * rim;
+            let b = base[2] + (line_rgb[2] - base[2]) * rim;
+            let fg_a = if native { (opacity + (1.0 - opacity) * rim) * cov } else { opacity * cov };
+            // A shadow under the translucent interior would darken the live view.
+            let sh_a = if native { sh_a * (1.0 - cov) } else { sh_a };
+            let out_a = fg_a + sh_a * (1.0 - fg_a);
+            pxs[row + x as usize] = if out_a <= 0.002 {
+                0
+            } else {
+                let s = fg_a / out_a;
+                pack_pargb(r * s, g * s, b * s, out_a)
+            };
+        }
+    }
+}
+
 /// Paints the anti-aliased capsule / full-bar background into the 32bpp PARGB buffer without 1-bit GDI/GDI+ clipping.
 unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pill_y: i32, pill_w: i32, pill_h: i32, wx: i32, wy: i32) {
     if bits.is_null() || win_w <= 0 || win_h <= 0 || pill_w <= 0 || pill_h <= 0 {
@@ -5494,83 +5599,7 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
     }
     let native = native && native_glass::active();
     if !glass() || native {
-        // DWM owns the moving background. Cache just the translucent foreground.
-        let key = bg_cache_key(win_w, win_h, pill_x, pill_y, pill_w, pill_h, 0, 0, native as u64);
-        let hit = GLASS_BG_CACHE.with_borrow(|c| {
-            if c.key == key && c.pixels.len() == pxs.len() {
-                pxs.copy_from_slice(&c.pixels);
-                true
-            } else {
-                false
-            }
-        });
-        if hit {
-            return;
-        }
-        pxs.fill(0);
-        let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
-        let opacity = if native { 0.25 + 0.22 * opacity } else { opacity };
-        let bg_top = if native { [255.0; 3] } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
-        let bg_bot = colorref_rgb(pal().bg);
-        let line_rgb = if native { [255.0; 3] } else { colorref_rgb(pal().line) };
-        let sh_off_y = sc(2) as f32;
-        let sh_sigma = (sc(4) as f32).max(2.0);
-        let sh_r = 3.6 * sh_sigma + 1.0;
-        let (x0, x1, y0, y1) = if is_dock {
-            let x0 = ((rx - sh_r).floor() as i32).clamp(0, win_w);
-            let x1 = ((rx + rw + sh_r).ceil() as i32).clamp(x0, win_w);
-            let y0 = ((ry - sh_r).floor() as i32).clamp(0, win_h);
-            let y1 = ((ry + rh + sh_off_y + sh_r).ceil() as i32).clamp(y0, win_h);
-            (x0, x1, y0, y1)
-        } else {
-            (0, win_w, 0, win_h)
-        };
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let vt = ((py - ry) / rh).clamp(0.0, 1.0);
-            let sheent = (1.0 - vt / 0.42).clamp(0.0, 1.0);
-            let base = [
-                bg_bot[0] + (bg_top[0] - bg_bot[0]) * sheent,
-                bg_bot[1] + (bg_top[1] - bg_bot[1]) * sheent,
-                bg_bot[2] + (bg_top[2] - bg_bot[2]) * sheent,
-            ];
-            let row = (y * win_w) as usize;
-            for x in x0..x1 {
-                let px_c = x as f32 + 0.5;
-                let (d, _, _) = sdf_capsule(px_c, py, rx, ry, rw, rh);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let sh_a = if d <= -sh_off_y {
-                    0.34
-                } else {
-                    let (d_sh, _, _) = sdf_capsule(px_c, py - sh_off_y, rx, ry, rw, rh);
-                    let sh_d = d_sh.max(0.0) / sh_sigma;
-                    if sh_d < 3.6 { 0.34 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
-                };
-                if cov <= 0.0 && sh_a <= 0.002 {
-                    continue;
-                }
-                let rim = (1.0 - (d + 0.5).abs() / 0.95).clamp(0.0, 1.0) * 0.72;
-                let r = base[0] + (line_rgb[0] - base[0]) * rim;
-                let g = base[1] + (line_rgb[1] - base[1]) * rim;
-                let b = base[2] + (line_rgb[2] - base[2]) * rim;
-                let fg_a = if native { (opacity + (1.0 - opacity) * rim) * cov } else { opacity * cov };
-                // A shadow under the translucent interior would darken the live view.
-                let sh_a = if native { sh_a * (1.0 - cov) } else { sh_a };
-                let out_a = fg_a + sh_a * (1.0 - fg_a);
-                pxs[row + x as usize] = if out_a <= 0.002 {
-                    0
-                } else {
-                    let s = fg_a / out_a;
-                    pack_pargb(r * s, g * s, b * s, out_a)
-                };
-            }
-        }
-        GLASS_BG_CACHE.with_borrow_mut(|c| {
-            c.key = key;
-            c.dark_bg = false;
-            c.pixels.clear();
-            c.pixels.extend_from_slice(pxs);
-        });
+        paint_static_layer(pxs, win_w, win_h, pill_x, pill_y, pill_w, pill_h, is_dock, native);
         return;
     }
 
@@ -8943,6 +8972,61 @@ mod icon_recovery_tests {
 
 #[cfg(test)]
 mod sdf_glass_magnify_tests {
+    #[test]
+    #[ignore = "timing comparison of the animated Dock tint"]
+    fn animated_tint_timing() {
+        use super::*;
+        let (width, height) = (1408, 122);
+        let mut frame = vec![0; width * height];
+        let mut run = |compact| {
+            let start = std::time::Instant::now();
+            for n in 0..64 {
+                let x = 64 - n;
+                if compact {
+                    paint_static_layer(&mut frame, 1408, 122, x, 52, 1408 - 2*x, 56, true, true);
+                } else {
+                    raster_static_layer(&mut frame, 1408, 122, x, 52, 1408 - 2*x, 56, true, true);
+                }
+                std::hint::black_box(&frame);
+            }
+            start.elapsed()
+        };
+        let full = run(false);
+        let compact = run(true);
+        let bytes = GLASS_BG_CACHE.with_borrow(|c| c.pixels.capacity() * 4);
+        eprintln!("64 tint frames: full {full:?}, compact {compact:?}, cache {} -> {bytes} bytes", frame.len()*4);
+        assert!(bytes < frame.len());
+    }
+
+    #[test]
+    fn compact_tint_is_pixel_identical_across_sizes_and_magnification() {
+        use super::*;
+        let old = SCALE.get();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            SCALE.set(scale);
+            for native in [false, true] {
+                for (width, x, w, y, h) in [
+                    (1408, 64, 1280, 52, 56), (1408, 1, 1406, 52, 56),
+                    (1408, -5, 1418, 13, 55), (1408, 7, 1320, 13, 55),
+                    (321, 12, 297, -3, 41), (320, 12, 40, 4, 61), (70, 0, 70, 0, 60),
+                    (2560, 0, 2560, 0, 100), (100, -90, 290, 0, 50),
+                ] {
+                    let height = 122;
+                    let mut full = vec![0; (width * height) as usize];
+                    let mut actual = vec![0xff123456; full.len()];
+                    raster_static_layer(&mut full, width, height, x, y, w, h, true, native);
+                    paint_static_layer(&mut actual, width, height, x, y, w, h, true, native);
+                    assert_eq!(actual.iter().zip(&full).position(|(a, b)| a != b), None,
+                        "scale={scale} native={native} width={width} x={x} w={w} h={h}");
+                    if width == 1408 {
+                        assert!(GLASS_BG_CACHE.with_borrow(|c| c.pixels.capacity()) < full.len() / 4);
+                    }
+                }
+            }
+        }
+        SCALE.set(old);
+    }
+
     #[test]
     fn shadow_cannot_intercept_native_taskbar_clicks() {
         assert_eq!(super::work_clip((249, 740, 1038, 107), (0, 0, 1536, 834)), (0, 0, 1038, 94));
