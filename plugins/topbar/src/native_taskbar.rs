@@ -81,6 +81,7 @@ pub(super) unsafe fn sync() {
     let visible = opt(Opt::ShowWindowsBar) != 0;
     let primary = find_other("Shell_TrayWnd");
     let mut edges = Vec::new();
+    let mut deferred = false;
     for h in explorer_trays() {
         if visible || (h != primary && !second::enabled()) {
             show(h, &key, pid);
@@ -99,10 +100,42 @@ pub(super) unsafe fn sync() {
             edges.push((r.left, r.top, r.right, r.bottom));
         }
         if shown {
-            ShowWindowAsync(h, SW_HIDE);
+            if win_reveal::defer_taskbar_hide() {
+                deferred = true;
+            } else {
+                hide_without_activation(h);
+            }
         }
     }
+    thread_local! { static DEFERRED: Cell<bool> = const { Cell::new(false) }; }
+    if DEFERRED.replace(deferred) != deferred {
+        click_status::event(if deferred {
+            "shell-taskbar-deferred"
+        } else {
+            "shell-taskbar-resumed"
+        });
+    }
     EDGES.set(edges);
+}
+
+// SW_HIDE can select another active window. Do not let a visibility
+// update compete with the application Windows is about to launch.
+unsafe fn hide_without_activation(h: HWND) {
+    SetWindowPos(
+        h,
+        null_mut(),
+        0,
+        0,
+        0,
+        0,
+        SWP_ASYNCWINDOWPOS
+            | SWP_HIDEWINDOW
+            | SWP_NOACTIVATE
+            | SWP_NOZORDER
+            | SWP_NOOWNERZORDER
+            | SWP_NOMOVE
+            | SWP_NOSIZE,
+    );
 }
 
 // Expand the Dock's own bounds only across the strip we actually hid.
@@ -132,6 +165,36 @@ fn extend((l, t, r, b): Bounds, (ml, mt, mr, mb): Bounds, (x, y, u, v): Bounds) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn hiding_a_test_taskbar_preserves_the_active_window() {
+        unsafe {
+            let mock = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                wide("Static").as_ptr(),
+                null(),
+                WS_POPUP,
+                -800,
+                -800,
+                320,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!mock.is_null());
+            ShowWindow(mock, SW_SHOWNOACTIVATE);
+            assert_ne!(IsWindowVisible(mock), 0);
+            let before = GetForegroundWindow();
+            hide_without_activation(mock);
+            let after = GetForegroundWindow();
+            let visible = IsWindowVisible(mock);
+            DestroyWindow(mock);
+            assert_eq!(visible, 0);
+            assert_eq!(before, after);
+        }
+    }
     #[test]
     fn respects_unrelated_reserved_space() {
         let m = (0, 0, 1920, 1080);

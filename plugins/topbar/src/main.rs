@@ -463,8 +463,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify }
-pub(crate) const OPTS: [(Opt, &str); 21] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition }
+pub(crate) const OPTS: [(Opt, &str); 22] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -486,6 +486,7 @@ pub(crate) const OPTS: [(Opt, &str); 21] = [
     (Opt::ShowWindowsBar, "topbar-show-windows-bar.txt"),
     (Opt::ShowStart, "topbar-show-start.txt"),
     (Opt::NoMagnify, "topbar-no-magnify.txt"),
+    (Opt::SystemStartPosition, "topbar-system-start-position.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -7778,6 +7779,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
+        WM_TIMER if wp == win_reveal::POSITION_TIMER => win_reveal::position(hwnd),
+        WM_TIMER if wp == win_reveal::RESTORE_TIMER => win_reveal::restore(hwnd, false),
         WM_TIMER if wp == win_reveal::MENU_TIMER => win_reveal::finish_menu(hwnd),
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 7 => {
@@ -8095,6 +8098,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             app_click::cancel();
+            win_reveal::restore(hwnd, true);
             overflow::finish(hwnd);
             native_taskbar::restore(std::process::id());
             native_glass::reset();

@@ -9,7 +9,7 @@
 - 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。面板有可显示图标时，接收窗口在 1.2 秒后销毁，15 秒内复用结果。面板仍空时保留接收窗口多等 1 秒，若首次获取失败，在面板打开期间按 0.3、0.85、1.8 秒的间隔最多补试三次。识别到新的 Explorer 任务栏时清除冷却时间。关闭面板后定时器不再发起新请求。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
 - `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。仅清理标准旧安装时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。
 
-win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索面板，仅调整 Dock 自身的可用高度。禁止移动开始菜单或搜索窗口，也不在其上叠加背景、阴影或自动悬停预览。Dock 上可选的 Windows 按钮调用系统开始菜单。键盘 Win 和组合键由系统直接处理。click_guard.rs 在点击后的窗口激活检查期间临时安装键鼠监听，用新输入取消待处理的重试，不读取键值。最后一次检查开始约 950 毫秒后卸载监听。
+win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索面板，居中模式在打开时最多请求一次定位，仅移动开始菜单，鼠标按下时跳过。搜索窗口由系统定位。菜单打开时、关闭后 600 毫秒内或鼠标按下时暂缓隐藏系统任务栏，随后使用 SWP_NOACTIVATE 隐藏。Dock 上可选的 Windows 按钮调用系统开始菜单。键盘 Win 和组合键由系统直接处理。click_guard.rs 在点击后的窗口激活检查期间临时安装键鼠监听，用新输入取消待处理的重试，不读取键值。最后一次检查开始约 950 毫秒后卸载监听。
 
 ### 检查应用点击
 
@@ -19,7 +19,7 @@ win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索
 
 点击后的首次检查若发现原窗口已销毁，且尚无匹配窗口，记录 `awaiting-replacement`，复用点击后约 360 毫秒的检查。仅跟随进程、线程、窗口类和显示器均匹配的唯一窗口。匹配不唯一或用户已切换至其他应用时停止。若新窗口处于最小化状态，先请求恢复，再检查前台结果。此路径不延长原有的重试期限。
 
-本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 6 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
+本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 7 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
 
 当切换失败时，只有 Dock 仍持有前台、用户没有新操作、原窗口进程未变且仍可见可用时才尝试交还焦点。日志中的 `return-requested` 和 `return-rejected` 表示 Windows 对这次交还请求的返回值。
 

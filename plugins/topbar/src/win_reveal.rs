@@ -3,11 +3,27 @@ use super::*;
 
 thread_local! {
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
+    static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
+    static POSITION: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
+    static GRACE_UNTIL: Cell<u64> = const { Cell::new(0) };
     static HEIGHT: Cell<i32> = const { Cell::new(i32::MAX) };
 }
 
 pub(super) fn height_cap() -> i32 {
     HEIGHT.get()
+}
+
+fn shell_busy(active: bool, now: u64, until: u64, mouse_down: bool) -> bool {
+    active || now < until || mouse_down
+}
+
+pub(super) unsafe fn defer_taskbar_hide() -> bool {
+    shell_busy(
+        !START.get().is_null() || panel_foreground(),
+        now_ms(),
+        GRACE_UNTIL.get(),
+        GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0,
+    )
 }
 
 fn available_height(bottom: i32, menu_bottom: i32, gap: i32, margin: i32, minimum: i32) -> i32 {
@@ -113,8 +129,128 @@ unsafe fn visible_panel(fg: HWND) -> Option<(HWND, RECT)> {
     None
 }
 
-// Start and Search own their geometry, animation and input. Never reposition
-// a shell host, including a monitor-sized host with a clipped content region.
+pub(super) const RESTORE_TIMER: usize = 43;
+struct Placement {
+    hwnd: HWND,
+    pid: u32,
+    original: (i32, i32),
+    last: (i32, i32),
+}
+
+const MOVE_FLAGS: u32 =
+    SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+
+unsafe fn move_panel(panel: HWND, origin: (i32, i32), pos: (i32, i32)) {
+    let mut pid = 0;
+    GetWindowThreadProcessId(panel, &mut pid);
+    if pid == 0 || SetWindowPos(panel, null_mut(), pos.0, pos.1, 0, 0, MOVE_FLAGS) == 0 {
+        click_status::event("shell-position-refused");
+        return;
+    }
+    click_status::event("shell-position-requested");
+    MOVED.with_borrow_mut(|panels| {
+        if let Some(p) = panels.iter_mut().find(|p| p.hwnd == panel && p.pid == pid) {
+            p.last = pos;
+        } else {
+            panels.push(Placement {
+                hwnd: panel,
+                pid,
+                original: origin,
+                last: pos,
+            });
+        }
+    });
+}
+
+// The shell can reuse a hidden CoreWindow. Put it back after its exit transition,
+// but never undo a move made by Windows or target a replacement process.
+pub(super) unsafe fn restore(bar: HWND, exiting: bool) {
+    KillTimer(bar, RESTORE_TIMER);
+    if !exiting && panel_foreground() {
+        return;
+    }
+    for p in MOVED.take() {
+        let mut r: RECT = zeroed();
+        let mut pid = 0;
+        GetWindowThreadProcessId(p.hwnd, &mut pid);
+        if pid == p.pid
+            && GetWindowRect(p.hwnd, &mut r) != 0
+            && (r.left, r.top) == p.last
+            && is_start(&exe_of(p.hwnd))
+        {
+            SetWindowPos(
+                p.hwnd,
+                null_mut(),
+                p.original.0,
+                p.original.1,
+                0,
+                0,
+                MOVE_FLAGS,
+            );
+        }
+    }
+}
+
+pub(super) const POSITION_TIMER: usize = 41;
+
+fn centered(area: RECT, w: i32, h: i32) -> Option<(i32, i32)> {
+    let dx = area.right - area.left - w;
+    let dy = area.bottom - area.top - h;
+    if w <= 0 || h <= 0 || dx < 0 || dy < 0 || (dx == 0 && dy == 0) {
+        return None;
+    }
+    Some((area.left + dx / 2, area.top + dy / 2))
+}
+
+// One placement per opening. Windows owns the transition. Never animate
+// a foreign window or move it under an in-progress pointer gesture.
+pub(super) unsafe fn position(bar: HWND) {
+    KillTimer(bar, POSITION_TIMER);
+    let Some((fg, started)) = POSITION.take() else {
+        return;
+    };
+    if GetForegroundWindow() != fg
+        || !panel_foreground()
+        || opt(Opt::SystemStartPosition) != 0
+        || now_ms().saturating_sub(started) > 240
+        || GetAsyncKeyState(VK_LBUTTON as i32) < 0
+        || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+    {
+        return;
+    }
+    let Some((panel, r)) = visible_panel(fg) else {
+        if SetTimer(bar, POSITION_TIMER, 20, None) != 0 {
+            POSITION.set(Some((fg, started)));
+        }
+        return;
+    };
+    if !exe_of(panel).ends_with(r"\startmenuexperiencehost.exe") {
+        return;
+    }
+    let mut mi = MONITORINFO::default();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let mut outer = RECT::default();
+    if GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST), &mut mi) == 0
+        || GetWindowRect(panel, &mut outer) == 0
+    {
+        return;
+    }
+    let Some((x, y)) = centered(mi.rcMonitor, r.right - r.left, r.bottom - r.top) else {
+        return;
+    };
+    if (x, y) != (r.left, r.top)
+        && GetForegroundWindow() == fg
+        && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
+        && GetAsyncKeyState(VK_RBUTTON as i32) >= 0
+    {
+        move_panel(
+            panel,
+            (outer.left, outer.top),
+            (outer.left + x - r.left, outer.top + y - r.top),
+        );
+    }
+}
+
 pub(super) unsafe fn active(bar: HWND) -> bool {
     if LEGACY_TASKBAR {
         return false;
@@ -125,12 +261,32 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
     } else {
         null_mut()
     };
-    observe_panel(bar, panel)
+    let previous = START.get();
+    let open = observe_panel(bar, panel);
+    if !bar.is_null() && previous != panel {
+        KillTimer(bar, POSITION_TIMER);
+        POSITION.set(None);
+        if open {
+            KillTimer(bar, RESTORE_TIMER);
+            if opt(Opt::SystemStartPosition) == 0 && SetTimer(bar, POSITION_TIMER, 35, None) != 0 {
+                POSITION.set(Some((panel, now_ms())));
+            }
+        } else if MOVED.with_borrow(|v| !v.is_empty()) {
+            SetTimer(bar, RESTORE_TIMER, 650, None);
+        }
+    }
+    open
 }
 
 pub(super) unsafe fn observe_panel(bar: HWND, fg: HWND) -> bool {
     let menu = !fg.is_null();
-    if START.replace(fg).is_null() && menu && !bar.is_null() {
+    let previous = START.replace(fg);
+    if !previous.is_null() && !menu {
+        GRACE_UNTIL.set(now_ms() + 600);
+        click_status::event("shell-panel-dismissed");
+    }
+    if previous.is_null() && menu && !bar.is_null() {
+        click_status::event("shell-panel-open");
         // Cancel any pending activation from before the menu opened. An old
         // hover timer must not raise a preview on top of the shell either.
         app_click::cancel();
@@ -160,6 +316,27 @@ pub(super) unsafe fn observe_panel(bar: HWND, fg: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_start_centers_with_no_offset_even_on_negative_monitors() {
+        let area = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert_eq!(centered(area, 640, 724), Some((-1280, 178)));
+        assert_eq!(centered(area, 1920, 1080), None);
+        assert_eq!(centered(area, 640, 1120), None);
+    }
+
+    #[test]
+    fn do_not_hide_taskbar_during_shell_input_or_launch() {
+        assert!(shell_busy(true, 1000, 0, false));
+        assert!(shell_busy(false, 900, 1000, false));
+        assert!(shell_busy(false, 1001, 1000, true));
+        assert!(!shell_busy(false, 1001, 1000, false));
+    }
 
     #[test]
     fn panel_clearance_limits_only_the_height_that_would_overlap() {
