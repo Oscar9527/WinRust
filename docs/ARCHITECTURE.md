@@ -6,10 +6,10 @@
 - `native_glass.rs` 将圆角区域按水平方向分层。紧贴 Dock 的中央层横跨两个圆角，上下各层按圆弧收窄。这样两端共享同一帧背景，避免部分 Windows 10 设备上窄竖条残留另一端的颜色。DWM 更新背景，不需要 Dock 持续重绘。透明效果不可用时回退到软件路径。
 - `task_window.rs` 排除桌面和任务栏窗口，保留普通文件夹。菜单回调复核窗口所属线程和进程，禁止对 Explorer、系统桌面进程和 Dock 本身执行结束进程操作。
 - `native_taskbar.rs` 只标记并隐藏 Explorer 的任务栏窗口。独立等待进程在 Dock 结束后检查标记并恢复窗口。无需注册系统服务，不写入 Windows 的自动隐藏偏好。副屏只在有 Dock 时隐藏原生栏。
-- 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。面板有可显示图标时，接收窗口在 1.2 秒后销毁，15 秒内复用结果。面板仍空时保留接收窗口多等 1 秒，若首次获取失败，在面板打开期间按 0.3、0.85、1.8 秒的间隔最多补试三次。识别到新的 Explorer 任务栏时清除冷却时间。关闭面板后定时器不再发起新请求。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
+- 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。有效缓存复用 15 秒。首次请求约 700 毫秒后检查结果，已有图标则继续接收 500 毫秒，仍空则在 120 毫秒后补试一次。整轮定时等待共享 2 秒预算，系统调度和同步转发耗时可能推迟实际刷新。首条消息设置 16 毫秒重绘定时器，后续消息不推迟该刷新。关闭面板或进入开始菜单会释放临时接收窗口。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
 - `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。仅清理标准旧安装时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。
 
-win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索面板，居中模式在打开时最多请求一次定位，仅移动开始菜单，鼠标按下时跳过。搜索窗口由系统定位。菜单打开后临时显示由 Dock 隐藏的 Explorer 任务栏，确认主任务栏可见才收起 Dock。菜单关闭至少 600 毫秒且鼠标松开后，使用 SWP_NOACTIVATE 切回用户配置。Dock 上可选的 Windows 按钮调用系统开始菜单。键盘 Win 和组合键由系统直接处理。click_guard.rs 在点击后的窗口激活检查期间临时安装键鼠监听，用新输入取消待处理的重试，不读取键值。最后一次检查开始约 950 毫秒后卸载监听。
+win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索面板，居中模式在打开时最多请求一次定位，仅移动开始菜单，鼠标按下时跳过。SearchHost 显示或解除隐藏时撤销待执行的定位。仅 Windows 10 SearchApp 的空宿主可以回查裁剪过的开始菜单。搜索窗口由系统定位。菜单打开后临时显示由 Dock 隐藏的 Explorer 任务栏，确认主任务栏可见才收起 Dock。菜单关闭至少 600 毫秒且鼠标松开后，使用 SWP_NOACTIVATE 切回用户配置。Dock 上可选的 Windows 按钮调用系统开始菜单。键盘 Win 和组合键由系统直接处理。click_guard.rs 在点击后的窗口激活检查期间临时安装键鼠监听，用新输入取消待处理的重试，不读取键值。最后一次检查开始约 950 毫秒后卸载监听。
 
 ### 检查应用点击
 
@@ -19,7 +19,7 @@ win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索
 
 点击后的首次检查若发现原窗口已销毁，且尚无匹配窗口，记录 `awaiting-replacement`，复用点击后约 360 毫秒的检查。仅跟随进程、线程、窗口类和显示器均匹配的唯一窗口。匹配不唯一或用户已切换至其他应用时停止。若新窗口处于最小化状态，先请求恢复，再检查前台结果。此路径不延长原有的重试期限。
 
-本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 8 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
+本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 9 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
 
 当切换失败时，只有 Dock 仍持有前台、用户没有新操作、原窗口进程未变且仍可见可用时才尝试交还焦点。日志中的 `return-requested` 和 `return-rejected` 表示 Windows 对这次交还请求的返回值。
 
@@ -70,3 +70,6 @@ cargo test --locked --workspace -- --test-threads=1
 ## 原生开始菜单检测
 
 独立编译 `tools/pure-dock/StartCheck.cs` 为控制台程序。运行时输入目标进程名，默认 notepad。90 秒内在桌面生成 WinRust-StartCheck 日志。工具不启动或切换应用，不记录窗口标题、输入内容和进程名。主窗口计数不能覆盖所有打包应用和子窗口，短暂进程可能被漏采。
+
+
+1.0.13 的 shell-search-show 表示观察到 Windows 11 搜索面板开始显示，shell-search-foreground 表示它成为前台窗口。两类事件可能顺序不同或只出现一个。tray-empty-timeout 表示本次托盘等待预算耗尽时仍无可见图标。

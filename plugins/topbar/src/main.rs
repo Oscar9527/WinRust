@@ -373,6 +373,7 @@ unsafe fn pop_y(h: i32) -> i32 {
 const GOOD: u32 = winrust_common::style::GOOD;
 const BAD: u32 = winrust_common::style::BAD;
 const WARN: u32 = winrust_common::style::WARN;
+const DOCK_READY: &str = concat!("WinRust.Dock.Ready.", env!("CARGO_PKG_VERSION"));
 const CALLBACK: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -685,7 +686,6 @@ unsafe fn fly_toggle() {
         return;
     }
     KillTimer(w, 2);
-    overflow::refresh();
     let (x,y,fw,fh) = fly_bounds();
     FHOT.set(-1);
     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
@@ -694,6 +694,7 @@ unsafe fn fly_toggle() {
     SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
     SetTimer(w, 1, 15, None);
+    overflow::refresh();
     SetForegroundWindow(w); // so that WM_ACTIVATE tells us when the user clicks elsewhere
 }
 
@@ -734,6 +735,10 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return 0;
     }
     match msg {
+        WM_SHOWWINDOW if wp == 0 => {
+            overflow::cancel_if_loading();
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let wdc = BeginPaint(hwnd, &mut ps);
@@ -5964,6 +5969,9 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     }
     let known = || BTNS.with_borrow(|b| b.iter().any(|b| b.wins.contains(&w)));
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
+    if !LEGACY_TASKBAR && matches!(ev, 0x8002 | 0x8018) && top() {
+        win_reveal::showing(bar, w);
+    }
     let relevant = match ev {
         0x0003 => {
             APP_FG.set(w); // the foreground hook skips this process
@@ -7883,7 +7891,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_TIMER if wp == app_click::TIMER => app_click::check(hwnd),
-        WM_TIMER if wp == overflow::REDRAW => { KillTimer(hwnd, wp); refresh_flyout(); }
+        WM_TIMER if wp == overflow::REDRAW => overflow::redraw(hwnd),
         WM_TIMER if wp == overflow::TIMER => overflow::tick(hwnd),
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
@@ -8125,6 +8133,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_DESTROY => {
+            RemovePropW(hwnd, wide(DOCK_READY).as_ptr());
             app_click::cancel();
             win_reveal::restore(hwnd, true);
             overflow::finish(hwnd);
@@ -8353,6 +8362,8 @@ fn main() {
                 }
             });
         }
+        // Visibility cannot identify a running build, especially during fullscreen or Start.
+        SetPropW(hwnd, wide(DOCK_READY).as_ptr(), std::process::id() as usize as _);
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);

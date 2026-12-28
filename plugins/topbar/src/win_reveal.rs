@@ -7,6 +7,7 @@ thread_local! {
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
     static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
     static POSITION: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
+    static SEARCH_PENDING: Cell<u64> = const { Cell::new(0) };
     static GRACE_UNTIL: Cell<u64> = const { Cell::new(0) };
     static HEIGHT: Cell<i32> = const { Cell::new(i32::MAX) };
 }
@@ -23,7 +24,7 @@ pub(super) unsafe fn defer_taskbar_hide() -> bool {
     shell_busy(
         !START.get().is_null() || panel_foreground(),
         now_ms(),
-        GRACE_UNTIL.get(),
+        GRACE_UNTIL.get().max(SEARCH_PENDING.get()),
         GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0,
     )
 }
@@ -32,11 +33,52 @@ fn available_height(bottom: i32, menu_bottom: i32, gap: i32, margin: i32, minimu
     (bottom - menu_bottom - gap - margin).max(minimum)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShellPanel {
+    Start,
+    Search,
+    LegacySearch,
+}
+
+fn kind(path: &str) -> Option<ShellPanel> {
+    match path.rsplit('\\').next()? {
+        "startmenuexperiencehost.exe" => Some(ShellPanel::Start),
+        "searchhost.exe" => Some(ShellPanel::Search),
+        "searchapp.exe" => Some(ShellPanel::LegacySearch),
+        _ => None,
+    }
+}
+
 fn is_start(path: &str) -> bool {
-    matches!(
-        path.rsplit('\\').next(),
-        Some("startmenuexperiencehost.exe" | "searchhost.exe" | "searchapp.exe")
-    )
+    kind(path).is_some()
+}
+
+// Windows 10 can focus an empty SearchApp before its clipped Start host.
+// On Windows 11 SearchHost must never trigger a lookup of the departing Start.
+fn can_center(host: Option<ShellPanel>, pending: bool) -> bool {
+    !pending && matches!(host, Some(ShellPanel::Start | ShellPanel::LegacySearch))
+}
+
+// A SearchHost show/uncloak may precede its foreground event. Cancel any
+// outstanding positioning immediately, even if Start still has focus.
+pub(super) unsafe fn showing(bar: HWND, window: HWND) {
+    let now = now_ms();
+    if START.get() == window
+        || (START.get().is_null() && now >= GRACE_UNTIL.get())
+        || now < SEARCH_PENDING.get()
+        || kind(&exe_of(window)) != Some(ShellPanel::Search)
+        || panel_bounds(window).is_none()
+    {
+        return;
+    }
+    begin_search(bar, now);
+}
+
+unsafe fn begin_search(bar: HWND, now: u64) {
+    SEARCH_PENDING.set(now + 1500);
+    POSITION.set(None);
+    KillTimer(bar, POSITION_TIMER);
+    click_status::event("shell-search-show");
 }
 
 pub(super) const MENU_TIMER: usize = 42;
@@ -115,6 +157,9 @@ unsafe fn visible_panel(fg: HWND) -> Option<(HWND, RECT)> {
     if let Some(r) = panel_bounds(fg) {
         return Some((fg, r));
     }
+    if kind(&exe_of(fg)) != Some(ShellPanel::LegacySearch) {
+        return None;
+    }
     let class = wide("Windows.UI.Core.CoreWindow");
     let mut w = null_mut();
     for _ in 0..64 {
@@ -168,7 +213,10 @@ unsafe fn move_panel(panel: HWND, origin: (i32, i32), pos: (i32, i32)) {
 // but never undo a move made by Windows or target a replacement process.
 pub(super) unsafe fn restore(bar: HWND, exiting: bool) {
     KillTimer(bar, RESTORE_TIMER);
-    if !exiting && panel_foreground() {
+    if !exiting && defer_taskbar_hide() {
+        if !panel_foreground() {
+            SetTimer(bar, RESTORE_TIMER, 250, None);
+        }
         return;
     }
     for p in MOVED.take() {
@@ -178,7 +226,7 @@ pub(super) unsafe fn restore(bar: HWND, exiting: bool) {
         if pid == p.pid
             && GetWindowRect(p.hwnd, &mut r) != 0
             && (r.left, r.top) == p.last
-            && is_start(&exe_of(p.hwnd))
+            && kind(&exe_of(p.hwnd)) == Some(ShellPanel::Start)
         {
             SetWindowPos(
                 p.hwnd,
@@ -244,7 +292,7 @@ pub(super) unsafe fn position(bar: HWND) {
         return;
     };
     if GetForegroundWindow() != fg
-        || !panel_foreground()
+        || !can_center(kind(&exe_of(fg)), now_ms() < SEARCH_PENDING.get())
         || opt(Opt::SystemStartPosition) != 0
         || now_ms().saturating_sub(started) > 240
         || GetAsyncKeyState(VK_LBUTTON as i32) < 0
@@ -258,7 +306,7 @@ pub(super) unsafe fn position(bar: HWND) {
         }
         return;
     };
-    if !exe_of(panel).ends_with(r"\startmenuexperiencehost.exe") {
+    if kind(&exe_of(panel)) != Some(ShellPanel::Start) {
         return;
     }
     let mut mi = MONITORINFO::default();
@@ -274,6 +322,7 @@ pub(super) unsafe fn position(bar: HWND) {
     };
     if (x, y) != (r.left, r.top)
         && GetForegroundWindow() == fg
+        && now_ms() >= SEARCH_PENDING.get()
         && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
         && GetAsyncKeyState(VK_RBUTTON as i32) >= 0
     {
@@ -290,11 +339,12 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
         return false;
     }
     let fg = GetForegroundWindow();
-    let panel = if !fg.is_null() && is_start(&exe_of(fg)) {
-        fg
+    let host = if fg.is_null() {
+        None
     } else {
-        null_mut()
+        kind(&exe_of(fg))
     };
+    let panel = if host.is_some() { fg } else { null_mut() };
     let previous = START.get();
     if !bar.is_null() && panel != previous {
         KillTimer(bar, SAMPLE_TIMER);
@@ -312,7 +362,16 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
         POSITION.set(None);
         if open {
             KillTimer(bar, RESTORE_TIMER);
-            if opt(Opt::SystemStartPosition) == 0 && SetTimer(bar, POSITION_TIMER, 35, None) != 0 {
+            if host == Some(ShellPanel::Search) {
+                SEARCH_PENDING.set(0);
+                click_status::event("shell-search-foreground");
+            } else if host == Some(ShellPanel::Start) {
+                click_status::event("shell-start-foreground");
+            }
+            if can_center(host, now_ms() < SEARCH_PENDING.get())
+                && opt(Opt::SystemStartPosition) == 0
+                && SetTimer(bar, POSITION_TIMER, 35, None) != 0
+            {
                 POSITION.set(Some((panel, now_ms())));
             }
         } else if MOVED.with_borrow(|v| !v.is_empty()) {
@@ -331,6 +390,7 @@ pub(super) unsafe fn observe_panel(bar: HWND, fg: HWND) -> bool {
     }
     if previous.is_null() && menu && !bar.is_null() {
         click_status::event("shell-panel-open");
+        overflow::cancel_if_loading();
         // Cancel any pending activation from before the menu opened. An old
         // hover timer must not raise a preview on top of the shell either.
         app_click::cancel();
@@ -360,6 +420,52 @@ pub(super) unsafe fn observe_panel(bar: HWND, fg: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "isolated Start/Search transition with a real Windows message queue"]
+    fn search_show_cancels_a_queued_start_move_before_foreground_changes() {
+        unsafe {
+            let bar = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                wide("Static").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!bar.is_null());
+            let now = now_ms();
+            let before = GetForegroundWindow();
+            POSITION.set(Some((bar, now)));
+            assert_ne!(SetTimer(bar, POSITION_TIMER, 10, None), 0);
+            begin_search(bar, now);
+            assert!(POSITION.get().is_none());
+            assert!(defer_taskbar_hide());
+            // KillTimer does not withdraw an already posted WM_TIMER.
+            position(bar);
+            assert_eq!(GetForegroundWindow(), before);
+            SEARCH_PENDING.set(0);
+            DestroyWindow(bar);
+        }
+    }
+
+    #[test]
+    fn search_transition_never_repositions_the_outgoing_start_window() {
+        let start = kind(r"c:\windows\startmenuexperiencehost.exe");
+        let search = kind(r"c:\windows\searchhost.exe");
+        assert!(can_center(start, false));
+        assert!(!can_center(start, true));
+        assert!(!can_center(search, true));
+        assert!(!can_center(search, false));
+        assert!(!can_center(None, false));
+        assert!(can_center(kind(r"c:\windows\searchapp.exe"), false));
+    }
 
     #[test]
     fn floating_start_centers_with_no_offset_even_on_negative_monitors() {

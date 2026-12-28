@@ -99,6 +99,10 @@ thread_local! {
     static HITS: RefCell<Vec<(RECT, Hit)>> = const { RefCell::new(Vec::new()) }; // what the last paint drew where
 }
 
+fn window_title() -> String {
+    format!("{} · WinRust Dock {}", title(), env!("CARGO_PKG_VERSION"))
+}
+
 fn title() -> &'static str {
     t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")
 }
@@ -520,7 +524,7 @@ pub(crate) unsafe fn bar_settings() {
     let a = mi.rcWork;
     let (ww, wh) = (sc(840).min(a.right - a.left), sc(600).min(a.bottom - a.top));
     (SEC.set(0), FOCUS.set(None), IN_SIDE.set(true), SCROLL.set(0), ARMED.set(false), HOVER.set(None));
-    let h = CreateWindowExW(0, class.as_ptr(), wide(title()).as_ptr(), WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX, a.left + (a.right - a.left - ww) / 2, a.top + (a.bottom - a.top - wh) / 2, ww, wh, null_mut(), null_mut(), hi, null());
+    let h = CreateWindowExW(0, class.as_ptr(), wide(&window_title()).as_ptr(), WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX, a.left + (a.right - a.left - ww) / 2, a.top + (a.bottom - a.top - wh) / 2, ww, wh, null_mut(), null_mut(), hi, null());
     if h.is_null() {
         return;
     }
@@ -567,7 +571,7 @@ unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
     if IsWindow(h) == 0 {
         return; // the action closed the window
     }
-    SetWindowTextW(h, wide(title()).as_ptr()); // the language may have changed
+    SetWindowTextW(h, wide(&window_title()).as_ptr()); // the language may have changed
     frame(h);
     InvalidateRect(h, null(), 0);
 }
@@ -919,7 +923,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         m if m == i18n::style::msg() => {
             i18n::style::reload(); // the bar's own window procedure may not have run yet
-            SetWindowTextW(h, wide(title()).as_ptr());
+            SetWindowTextW(h, wide(&window_title()).as_ptr());
             frame(h);
             InvalidateRect(h, null(), 0);
         }
@@ -966,6 +970,7 @@ mod tests {
     #[test]
     fn every_section_has_a_title_and_rows() {
         assert_eq!(title(), "Настройки панели");
+        assert!(window_title().ends_with(env!("CARGO_PKG_VERSION")));
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
