@@ -34,13 +34,14 @@ struct Row {
     hint: String,
     kind: Kind,
     swatch: Option<u32>,
+    visible: bool,
     confirm: bool, // a second click does it ("click again")
     act: Rc<dyn Fn(usize)>, // the chip's index for a Choice, 0 otherwise
 }
 
 impl Row {
     fn new(label: impl Into<String>, kind: Kind, act: impl Fn(usize) + 'static) -> Row {
-        Row { label: label.into(), hint: String::new(), kind, swatch: None, confirm: false, act: Rc::new(act) }
+        Row { label: label.into(), hint: String::new(), kind, swatch: None, visible: true, confirm: false, act: Rc::new(act) }
     }
     fn hint(mut self, h: impl Into<String>) -> Row {
         self.hint = h.into();
@@ -48,6 +49,10 @@ impl Row {
     }
     fn swatch(mut self, c: u32) -> Row {
         self.swatch = Some(c);
+        self
+    }
+    fn when(mut self, visible: bool) -> Row {
+        self.visible = visible;
         self
     }
     fn live(&self) -> bool {
@@ -157,12 +162,13 @@ pub(crate) fn size_name(n: u8) -> &'static str {
 /// Repaints the bar in the new look; `moved` = its place or size may have changed too.
 pub(crate) unsafe fn relook(moved: bool) {
     let bar = BAR.load(Relaxed) as HWND;
+    if bar.is_null() { return; }
     place(bar);
     if moved {
         fs_update(bar);
         bar_anim(bar);
     }
-    apply_bar_backdrop(bar);
+    second::invalidate();
     InvalidateRect(bar, null(), 0);
 }
 
@@ -196,7 +202,7 @@ fn ui_font_label(face: &str) -> String {
 /// The rows of section `s`, with what each one does.
 unsafe fn rows(s: usize) -> Vec<Row> {
     use i18n::style::{self as st, ALL, PALS, Side, Theme};
-    match s {
+    let mut controls = match s {
         0 => {
             let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题"))];
             for (k, &s) in ALL.iter().enumerate() {
@@ -303,6 +309,12 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 head(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置")),
                 toggle(t!("Показывать панель задач Windows", "Show Windows taskbar", ja: "Windows タスクバーを表示", pt: "Mostrar barra de tarefas do Windows", zh: "同时显示 Windows 任务栏"), crate::opt(Opt::ShowWindowsBar) != 0, || {
                     flip(Opt::ShowWindowsBar);
+                    if opt(Opt::ShowWindowsBar) != 0 { set_opt(Opt::StartTaskbar, 0); }
+                    relook(true);
+                }),
+                toggle(t!("Панель Windows при открытии «Пуск» и поиска", "Switch to Windows taskbar for Start and Search", ja: "スタートと検索時に Windows タスクバーに切り替え", pt: "Usar barra do Windows no Iniciar e na pesquisa", zh: "打开开始菜单或搜索时切换到 Windows 任务栏"), opt(Opt::StartTaskbar) != 0, || {
+                    flip(Opt::StartTaskbar);
+                    if opt(Opt::StartTaskbar) != 0 { set_opt(Opt::ShowWindowsBar, 0); }
                     relook(true);
                 }),
                 choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置"), &sides, st::side(), |s| {
@@ -312,18 +324,18 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 choice(t!("Выравнивание дока", "Dock alignment", ja: "ドックの配置", pt: "Alinhamento do dock", zh: "Dock 水平位置"), &dock_aligns, crate::opt(Opt::DockAlign), |v| {
                     crate::set_opt(Opt::DockAlign, v);
                     relook(true);
-                }),
+                }).when(dock()),
                 choice(t!("Отступ дока от края", "Dock edge distance", ja: "ドックの端からの余白", pt: "Distância da borda", zh: "Dock 边缘距离"), &dock_gaps, crate::opt(Opt::DockGap), |v| {
                     crate::set_opt(Opt::DockGap, v);
                     relook(true);
-                }),
+                }).when(dock()),
                 choice(t!("Автоматически скрывать панель", "Auto-hide taskbar", ja: "タスクバーを自動的に隠す", pt: "Ocultar barra automaticamente", zh: "自动隐藏任务栏"), &autohide_modes, st::autohide_mode(), |m| {
                     st::set_autohide_mode(m); // the reserved strip comes or goes with it
                     relook(true);
                 }),
                 choice(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "启用隐藏时，延迟"), &delays, match crate::opt(Opt::HideDelay) { 0 => 2000, v => v }, |ms| {
                     crate::set_opt(Opt::HideDelay, if ms == 2000 { 0 } else { ms })
-                }),
+                }).when(st::autohide_mode() != st::AutoHide::Off),
                 head(t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小")),
                 choice(t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏"), &sizes, st::bar_size(), |n| {
                     st::set_bar_size(n);
@@ -360,11 +372,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             };
             let align = [(false, t!("По центру, как в Windows 11", "Centered, like Windows 11", ja: "中央 (Windows 11 風)", pt: "No centro, como no Windows 11", zh: "居中，如同 Windows 11").to_string()), (true, t!("Слева, как в Windows 10", "On the left, like Windows 10", ja: "左 (Windows 10 風)", pt: "À esquerda, como no Windows 10", zh: "靠左，如同 Windows 10").to_string())];
             vec![
-                head(t!("Где стоят", "Where they sit", ja: "配置", pt: "Onde ficam", zh: "位置")),
+                head(t!("Где стоят", "Where they sit", ja: "配置", pt: "Onde ficam", zh: "位置")).when(!dock()),
                 choice(t!("Кнопки программ", "App buttons", ja: "アプリのボタン", pt: "Botões dos aplicativos", zh: "应用按钮"), &align, st::align_left(), |on| {
                     st::set_align_left(on);
                     relook(true);
-                }),
+                }).when(!dock()),
                 head(t!("Меню «Пуск» Windows", "Windows Start menu", ja: "Windows スタート メニュー", pt: "Menu Iniciar do Windows", zh: "开始菜单")),
                 toggle(t!("Показывать кнопку Windows", "Show Windows button", ja: "Windows ボタンを表示", pt: "Mostrar botão do Windows", zh: "显示 Windows 按钮"), crate::opt(Opt::ShowStart) != 0, tb(|| { flip(Opt::ShowStart); LAST_WAVE.set(None); second::invalidate(); })),
                 choice(t!("Положение меню", "Menu position", ja: "メニューの位置", pt: "Posição do menu", zh: "菜单位置"), &[(0, t!("По центру", "Screen center", ja: "画面中央", pt: "Centro da tela", zh: "屏幕居中").to_string()), (1, t!("Как в системе", "System default", ja: "システム既定", pt: "Padrão do sistema", zh: "系统默认").to_string())], crate::opt(Opt::SystemStartPosition), |v| crate::set_opt(Opt::SystemStartPosition, v)),
@@ -372,25 +384,33 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     (0, t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动").to_string()),
                     (1, t!("Лёгкий", "Lightweight", ja: "軽量", pt: "Leve", zh: "轻量半透明").to_string()),
                     (2, t!("Размытие", "Live blur", ja: "ぼかし", pt: "Desfoque", zh: "实时模糊").to_string()),
-                ], crate::opt(Opt::GlassMode), |v| { crate::set_opt(Opt::GlassMode, v); relook(false); }),
-                toggle(t!("Увеличение значков Dock", "Magnify glass Dock icons", ja: "Dock アイコンを拡大", pt: "Ampliar ícones do Dock", zh: "玻璃 Dock 图标放大"), crate::opt(Opt::NoMagnify) == 0, tb(|| { flip(Opt::NoMagnify); LAST_WAVE.set(None); second::invalidate(); })),
+                    (3, t!("Совместимый", "Compatible", ja: "互換", pt: "Compatível", zh: "兼容模糊").to_string()),
+                ], crate::opt(Opt::GlassMode), |v| { crate::set_opt(Opt::GlassMode, v); relook(false); }).when(glass() && dock()),
+                toggle(t!("Увеличение значков Dock", "Magnify glass Dock icons", ja: "Dock アイコンを拡大", pt: "Ampliar ícones do Dock", zh: "玻璃 Dock 图标放大"), crate::opt(Opt::NoMagnify) == 0, tb(|| { flip(Opt::NoMagnify); LAST_WAVE.set(None); second::invalidate(); })).when(glass() && dock()),
                 head(t!("Какие видны", "Which are shown", ja: "表示するボタン", pt: "Quais aparecem", zh: "显示哪些")),
-                toggle(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索"), crate::opt(Opt::NoSearch) == 0, tb(|| flip(Opt::NoSearch))),
-                toggle(t!("Широкое поле поиска", "Wide search field", ja: "幅の広い検索ボックス", pt: "Campo de pesquisa largo", zh: "宽搜索框"), crate::opt(Opt::SearchPill) != 0, tb(|| flip(Opt::SearchPill))),
+                toggle(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索"), crate::opt(Opt::NoSearch) == 0, tb(|| {
+                    flip(Opt::NoSearch);
+                    if opt(Opt::NoSearch) != 0 { set_opt(Opt::SearchPill, 0); }
+                })),
+                toggle(t!("Широкое поле поиска", "Wide search field", ja: "幅の広い検索ボックス", pt: "Campo de pesquisa largo", zh: "宽搜索框"), opt(Opt::SearchPill) != 0 && opt(Opt::NoSearch) == 0, tb(|| {
+                    let enable = opt(Opt::NoSearch) != 0 || opt(Opt::SearchPill) == 0;
+                    if enable { set_opt(Opt::NoSearch, 0); }
+                    set_opt(Opt::SearchPill, u32::from(enable));
+                })).when(!vert()),
                 toggle(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图"), crate::opt(Opt::NoTaskView) == 0, tb(|| flip(Opt::NoTaskView))),
                 toggle(t!("Кнопки перезагрузки и выключения", "Restart and shut down buttons", ja: "再起動とシャットダウンのボタン", pt: "Botões de reiniciar e desligar", zh: "重启和关机按钮"), crate::power_shown(), tb(|| crate::set_power_shown(!crate::power_shown()))),
                 toggle(t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘"), crate::opt(Opt::Keyboard) != 0, tb(|| flip(Opt::Keyboard))),
                 // this window stays one right click on the bar away
                 toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开")),
-                head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件")),
+                head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件")).when(!vert()),
                 toggle(t!("Загрузка процессора", "Processor load", ja: "CPU 使用率", pt: "Uso do processador", zh: "处理器占用"), crate::opt(Opt::CpuWidget) != 0, tb(|| {
                     flip(Opt::CpuWidget);
                     crate::widgets::poll();
-                })),
+                })).when(!vert()),
                 toggle(t!("Занятая память", "Memory in use", ja: "メモリ使用率", pt: "Memória em uso", zh: "内存占用"), crate::opt(Opt::MemWidget) != 0, tb(|| {
                     flip(Opt::MemWidget);
                     crate::widgets::poll();
-                })),
+                })).when(!vert()),
             ]
         }
         4 => {
@@ -415,9 +435,14 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 head(t!("Несколько мониторов", "Several monitors", ja: "複数のモニター", pt: "Vários monitores", zh: "多显示器")),
                 toggle(t!("Панель на каждом мониторе", "A bar on every monitor", ja: "すべてのモニターにバー", pt: "Uma barra em cada monitor", zh: "每个显示器都有任务栏"), second::enabled(), || {
                     second::set_enabled(!second::enabled());
+                    refresh_windows();
                     relook(true);
                 }),
-                toggle(t!("Панель каждого монитора: только его окна", "Each bar shows only its monitor's windows", ja: "各モニターのバーはそのモニターのウィンドウだけ", pt: "Cada barra mostra só as janelas do seu monitor", zh: "每个任务栏只显示本显示器的窗口"), crate::opt(Opt::OwnMonitor) != 0, || flip(Opt::OwnMonitor)),
+                toggle(t!("Панель каждого монитора: только его окна", "Each bar shows only its monitor's windows", ja: "各モニターのバーはそのモニターのウィンドウだけ", pt: "Cada barra mostra só as janelas do seu monitor", zh: "每个任务栏只显示本显示器的窗口"), crate::opt(Opt::OwnMonitor) != 0, || {
+                    flip(Opt::OwnMonitor);
+                    refresh_windows();
+                    relook(true);
+                }).when(second::enabled()),
                 toggle(t!("Клик по кнопке с несколькими окнами показывает превью", "Clicking a button with several windows shows previews", ja: "複数ウィンドウのボタンをクリックするとプレビュー", pt: "Clicar num botão com várias janelas mostra miniaturas", zh: "点击多窗口按钮时显示预览"), crate::opt(Opt::ClickPreview) != 0, || flip(Opt::ClickPreview)),
             ]);
             if LEGACY_TASKBAR {
@@ -449,12 +474,22 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 confirm: true,
                 ..Row::new(t!("Сбросить всё по умолчанию", "Reset everything to defaults", ja: "すべて初期設定に戻す", pt: "Restaurar tudo ao padrão", zh: "将所有设置恢复默认"), Kind::Danger, |_| {
                     i18n::style::reset_all();
+                    st::set_ui_font_choice("");
+                    set_power_shown(true);
+                    second::set_enabled(true);
                     crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
+                    evict_gp_font_cache();
+                    reload_icons();
+                    refresh_windows();
+                    LAST_WAVE.set(None);
+                    widgets::poll();
                     relook(true);
                 })
             },
         ],
-    }
+    };
+    controls.retain(|r| r.visible);
+    controls
 }
 
 /// One colour of the look, from the Windows colour dialog.
@@ -560,13 +595,31 @@ unsafe fn goto(h: HWND, s: usize) {
 }
 
 /// Runs row `i` (chip `opt` of a row of choices; a click beside the chips only puts the focus there) and shows the result.
+fn activation_value(kind: &Kind, selected: Option<usize>) -> Option<usize> {
+    match (kind, selected) {
+        (Kind::Choice(options, current), None) if !options.is_empty() => Some(current.map_or(0, |v| (v + 1) % options.len())),
+        (Kind::Choice(..) | Kind::Slider(..), value) => value,
+        _ => Some(0),
+    }
+}
+
+pub(super) unsafe fn report_save_failure(h: HWND) {
+    if i18n::style::take_save_error() {
+        DRAG_SLIDER.set(None);
+        if GetCapture() == h { ReleaseCapture(); }
+        let text = t!("Не удалось сохранить настройки. Проверьте права доступа к %APPDATA%.", "Could not save settings. Check write access to %APPDATA%.", ja: "設定を保存できません。%APPDATA% の権限を確認してください。", pt: "Não foi possível salvar. Verifique as permissões de %APPDATA%.", zh: "设置未能保存，请检查当前账户对 %APPDATA% 的写入权限。");
+        MessageBoxW(h, wide(text).as_ptr(), wide(&window_title()).as_ptr(), MB_OK | MB_ICONWARNING);
+    }
+}
+
 unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
     let Some(r) = rows(SEC.get()).into_iter().nth(i).filter(Row::live) else { return };
     let armed = ARMED.replace(false);
     if r.confirm && !armed {
         ARMED.set(true);
-    } else if opt.is_some() || !matches!(r.kind, Kind::Choice(..) | Kind::Slider(..)) {
-        (r.act)(opt.unwrap_or(0));
+    } else if let Some(value) = activation_value(&r.kind, opt) {
+        (r.act)(value);
+        report_save_failure(h);
     }
     if IsWindow(h) == 0 {
         return; // the action closed the window
@@ -733,7 +786,7 @@ unsafe fn paint(h: HWND) {
         if focused {
             ring(inner, rr(12));
         }
-        if hov == Some(Hit::Row(i)) && !matches!(r.kind, Kind::Choice(..) | Kind::Slider(..)) {
+        if hov == Some(Hit::Row(i)) && !matches!(r.kind, Kind::Slider(..)) {
             fill(dc, if focused { RECT { left: inner.left + sc(2), top: inner.top + sc(2), right: inner.right - sc(2), bottom: inner.bottom - sc(2) } } else { inner }, hover_c, rr(10));
         }
         let (mut lx, mut rx) = (rc.left + sc(16), rc.right - sc(16));
@@ -768,8 +821,16 @@ unsafe fn paint(h: HWND) {
             }
             Kind::Choice(opts, cur) => {
                 SelectObject(dc, f_small);
-                let ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
-                let mut x = rx - ws.iter().sum::<i32>() - sc(4) * (ws.len() as i32 - 1).max(0);
+                let mut ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
+                // Keep the full choice group in the content pane, including
+                // translated labels, extra installed fonts and small displays.
+                let gaps = sc(4) * (ws.len() as i32 - 1).max(0);
+                let budget = (rx - lx - sc(96) - gaps).max(ws.len() as i32);
+                let natural = ws.iter().sum::<i32>();
+                if natural > budget {
+                    for w in &mut ws { *w = (*w * budget / natural).max(1); }
+                }
+                let mut x = rx - ws.iter().sum::<i32>() - gaps;
                 let pill = sc(28);
                 for (k, o) in opts.iter().enumerate() {
                     let pr = RECT { left: x, top: cy - pill / 2, right: x + ws[k], bottom: cy - pill / 2 + pill };
@@ -829,7 +890,10 @@ unsafe fn paint(h: HWND) {
             return true;
         }
         r.top = r.top.max(top);
-        r.bottom > r.top
+        r.bottom = r.bottom.min(ch);
+        r.left = r.left.max(sc(SIDE_W) + 1);
+        r.right = r.right.min(cw);
+        r.bottom > r.top && r.right > r.left
     });
     HITS.set(hits);
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
@@ -974,6 +1038,159 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    unsafe fn check_compatible_glass() {
+        assert!(glass() && dock());
+        set_opt(Opt::GlassMode, 3);
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1));
+        BLUR_WALL.set(Some(BlurWall {
+            checked_ms: now_ms(), generation: 1, stamp: (None, None), sw, sh, bw: 0, bh: 0, pixels: vec![],
+        }));
+        let draw = || {
+            let mut pixels = vec![0; 240 * 96];
+            paint_pargb_bg(pixels.as_mut_ptr(), 240, 96, 20, 20, 200, 56, 0, 0);
+            assert_eq!(pixels[0], 0);
+            pixels[48 * 240 + 120]
+        };
+        let empty = draw();
+        assert!((empty >> 24) <= 205); // no solid grey placeholder or shadow
+        for (rev, bgra) in [(1, [0, 0, 240, 255]), (2, [240, 0, 0, 255])] {
+            LIVE_READY.set(Some(ReadyBackdrop {
+                cap_x: 0, cap_y: 0, cap_w: 240, cap_h: 96, bw: 4, bh: 4,
+                blur: bgra.repeat(16), rev,
+            }));
+            let mid = draw();
+            let (r, b) = (mid >> 16 & 255, mid & 255);
+            assert!(if rev == 1 { r > b + 120 } else { b > r + 120 });
+        }
+        LIVE_READY.set(None);
+        BLUR_WALL.set(None);
+        set_opt(Opt::GlassMode, 0);
+    }
+
+    // A real settings HWND, off screen and without activation. The BAR is
+    // deliberately absent, so clicking a setting never moves Explorer.
+    unsafe fn check_settings_hits() {
+        let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
+        inp.GdiplusVersion = 1;
+        assert_eq!(GdiplusStartup(&mut tok, &inp, null_mut()), 0);
+        let hi = GetModuleHandleW(null());
+        let name = wide("WinRustSettingsHitTest");
+        assert_ne!(RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, lpszClassName: name.as_ptr(), ..zeroed() }), 0);
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, name.as_ptr(), null(), WS_POPUP,
+            -20000, -20000, 840, 600, null_mut(), null_mut(), hi, null());
+        assert!(!h.is_null());
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        for factor in [1.0, 1.25, 1.5, 2.0] {
+            SCALE.set(factor);
+            SetWindowPos(h, null_mut(), 0, 0, sc(620), sc(520), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+            let draw = |section| {
+                goto(h, section);
+                InvalidateRect(h, null(), 0);
+                UpdateWindow(h);
+            };
+            let click = |target| {
+                let r = HITS.with_borrow(|hits| hits.iter().find(|e| e.1 == target).unwrap().0);
+                let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                assert_eq!(hit(x, y), Some(target));
+                SendMessageW(h, WM_LBUTTONDOWN, 1, ((y << 16) | x) as isize);
+                SendMessageW(h, WM_LBUTTONUP, 0, ((y << 16) | x) as isize);
+                UpdateWindow(h);
+            };
+            draw(2);
+            click(Hit::Row(2));
+            assert_eq!((opt(Opt::StartTaskbar), opt(Opt::ShowWindowsBar)), (1, 0));
+            click(Hit::Row(1));
+            assert_eq!((opt(Opt::StartTaskbar), opt(Opt::ShowWindowsBar)), (0, 1));
+            click(Hit::Row(1));
+            assert_eq!(opt(Opt::ShowWindowsBar), 0);
+            draw(3);
+            let index = rows(3).iter().position(|r| matches!(&r.kind, Kind::Choice(options, _) if options.len() == 4)).unwrap();
+            click(Hit::Chip(index, 3));
+            assert_eq!(opt(Opt::GlassMode), 3);
+            assert!(!native_glass::use_compositor() && !native_glass::lightweight());
+            click(Hit::Chip(index, 0));
+            assert_eq!(opt(Opt::GlassMode), 0);
+        }
+        SCALE.set(1.0);
+        DestroyWindow(h);
+        UnregisterClassW(name.as_ptr(), hi);
+        windows_sys::Win32::Graphics::GdiPlus::GdiplusShutdown(tok);
+    }
+
+    #[test]
+    fn controls_apply_and_reload_in_a_private_profile() {
+        const CHILD: &str = "WINRUST_SETTINGS_TEST_PROFILE";
+        if let Some(profile) = std::env::var_os(CHILD) {
+            assert_eq!(std::env::var_os("APPDATA").unwrap(), profile);
+            assert_eq!(BAR.load(Relaxed), 0);
+            i18n::style::prefer_glass_dock();
+            assert!(glass() && dock());
+            for (index, (option, name)) in OPTS.iter().enumerate() {
+                assert_eq!(*option as usize, index, "{name}");
+                assert_eq!(opt(*option), 0);
+            }
+            // Exercise the actual row callbacks. Rebuild rows after each
+            // action, exactly as a settings repaint does.
+            for section in [2, 3, 4] {
+                let controls = unsafe { rows(section) };
+                for control in controls {
+                    let read = || unsafe { rows(section) }.into_iter().find(|r| r.label == control.label).unwrap();
+                    match control.kind {
+                        Kind::Toggle(before) => {
+                            (control.act)(0);
+                            assert!(matches!(read().kind, Kind::Toggle(v) if v != before), "{}", control.label);
+                            (control.act)(0);
+                            assert!(matches!(read().kind, Kind::Toggle(v) if v == before), "{}", control.label);
+                        }
+                        Kind::Choice(options, Some(original)) => {
+                            for i in 0..options.len() {
+                                (control.act)(i);
+                                assert!(matches!(read().kind, Kind::Choice(_, Some(v)) if v == i), "{} / {}", control.label, options[i]);
+                            }
+                            (control.act)(original);
+                        }
+                        Kind::Slider(_, _, original) => {
+                            (control.act)(73);
+                            assert!(matches!(read().kind, Kind::Slider(_, _, 73)));
+                            (control.act)(original as usize);
+                        }
+                        _ => {}
+                    }
+                    assert!(!i18n::style::take_save_error(), "{}", control.label);
+                }
+            }
+            unsafe {
+                check_settings_hits();
+                check_compatible_glass();
+            }
+            let buttons = unsafe { rows(3) };
+            let wide_search = buttons.iter().find(|r| r.label == "Широкое поле поиска").unwrap();
+            set_opt(Opt::NoSearch, 1);
+            (wide_search.act)(0);
+            assert_eq!((opt(Opt::NoSearch), opt(Opt::SearchPill)), (0, 1));
+            assert_eq!(lead_keys().iter().filter(|&&k| k == SEARCH).count(), 4);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("winrust-settings-{}-{}", std::process::id(), unsafe { now_ms() }));
+        std::fs::create_dir(&dir).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("controls_apply_and_reload_in_a_private_profile")
+            .env(CHILD, &dir).env("APPDATA", &dir).env("ProgramData", dir.join("shared"))
+            .env_remove("WINRUST_STYLE").status().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn choice_labels_and_keyboard_advance_but_explicit_chips_win() {
+        let options = vec!["a".into(), "b".into()];
+        let choice = Kind::Choice(options.clone(), Some(0));
+        assert_eq!(activation_value(&choice, None), Some(1));
+        assert_eq!(activation_value(&choice, Some(0)), Some(0));
+        assert_eq!(activation_value(&Kind::Choice(options, Some(1)), None), Some(0));
+        assert_eq!(activation_value(&Kind::Slider(0, 100, 45), None), None);
     }
 
     #[test]

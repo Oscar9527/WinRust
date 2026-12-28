@@ -1,8 +1,10 @@
-# WinRust Dock 1.0.13
+# WinRust Dock 1.0.14 リリース候補
 
 Windows 10 / 11 · x64
 
 Windows のデスクトップとエクスプローラーをそのまま使える独立した Dock です。起動中は Windows タスクバーを隠し、終了時に戻します。「位置とサイズ」で両方を表示できます。インストーラーは旧版 Dock を削除してログイン時の起動を設定します。ポータブル版は自動起動を変更しません。
+
+Dock の空白部分を右クリックし、「Windows タスクバーに戻して終了」を選ぶと、次回サインイン時の自動起動も解除されます。スタートと検索を開くときも既定では Dock を表示します。
 
 [インストーラー](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe) · [ポータブル版](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe) · [SHA-256](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt)
 

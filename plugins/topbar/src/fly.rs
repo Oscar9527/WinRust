@@ -1253,6 +1253,7 @@ pub fn context_menu(x: i32) {
         MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件")),
         MItem::new(t!("Автоматически скрывать панель", "Auto-hide taskbar", ja: "タスクバーを自動的に隠す", pt: "Ocultar barra automaticamente", zh: "自动隐藏任务栏")).on(i18n::style::autohide()),
         MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")),
+        MItem::new(t!("Вернуть панель Windows и выйти", "Restore Windows taskbar and quit", ja: "Windows タスクバーに戻して終了", pt: "Restaurar barra do Windows e sair", zh: "恢复 Windows 任务栏并退出")).sep(),
         MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "退出 Dock")).danger().sep(),
     ];
     if pu {
@@ -1272,9 +1273,12 @@ pub fn context_menu(x: i32) {
             5 => {
                 i18n::style::set_autohide(!i18n::style::autohide());
                 crate::relook(true);
+                crate::settings::report_save_failure(crate::BAR.load(Relaxed) as HWND);
             }
             6 => crate::bar_settings(),
-            _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
+            7 => crate::native_taskbar::switch_to_windows(),
+            8 => crate::close_bar(), // this session only
+            _ => {}
         }
     });
 }

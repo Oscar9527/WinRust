@@ -167,7 +167,12 @@ fn step_glass_dark_t(target_dark: bool, now: u64) -> (f32, bool) {
 pub(crate) fn pargb_dc() -> bool {
     PARGB_OVERRIDE.get() || (PAINTING_BAR.get() && pargb_bar())
 }
+fn custom_color(index: usize) -> Option<u32> {
+    i18n::style::custom_colors().map(|colors| colors[index]).filter(|&v| v != u32::MAX)
+}
+
 pub(crate) fn bar_ink() -> u32 {
+    if let Some(color) = custom_color(5) { return color; }
     if !PAINTING_BAR.get() {
         return pal().text;
     }
@@ -180,6 +185,7 @@ pub(crate) fn bar_ink() -> u32 {
     }
 }
 pub(crate) fn bar_dim() -> u32 {
+    if let Some(color) = custom_color(6) { return color; }
     if !PAINTING_BAR.get() {
         return mix(pal().dim, pal().text, 0.35);
     }
@@ -218,7 +224,7 @@ pub(crate) unsafe fn apply_bar_backdrop(hwnd: HWND) {
     }
     GLASS_LUMA_EMA.set(-1.0);
     GLASS_DARK_AT.set(0);
-    native_glass::configure(glass() && dock() && !native_glass::lightweight());
+    native_glass::configure(glass() && dock() && native_glass::use_compositor());
     sync_live_capture_state(hwnd, true);
 }
 /// Transparent click-through margin around the visual dock pill `(left, top, right, bottom)`.
@@ -464,8 +470,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode }
-pub(crate) const OPTS: [(Opt, &str); 23] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar }
+pub(crate) const OPTS: [(Opt, &str); 24] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -489,6 +495,7 @@ pub(crate) const OPTS: [(Opt, &str); 23] = [
     (Opt::NoMagnify, "topbar-no-magnify.txt"),
     (Opt::SystemStartPosition, "topbar-system-start-position.txt"),
     (Opt::GlassMode, "topbar-glass-mode.txt"),
+    (Opt::StartTaskbar, "topbar-start-taskbar.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -500,10 +507,19 @@ pub(crate) fn opt(o: Opt) -> u32 {
     opt_vals()[o as usize].load(Relaxed)
 }
 
+fn save_option(path: PathBuf, value: u32) -> bool {
+    let result = if value == 0 {
+        std::fs::remove_file(path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    } else {
+        std::fs::write(path, value.to_string())
+    };
+    i18n::style::record_save_result(result.is_ok())
+}
+
 pub(crate) fn set_opt(o: Opt, v: u32) {
-    opt_vals()[o as usize].store(v, Relaxed);
-    let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    if save_option(appdata_file(OPTS[o as usize].1), v) {
+        opt_vals()[o as usize].store(v, Relaxed);
+    }
 }
 
 fn uses(name: &str) -> u32 {
@@ -2312,7 +2328,7 @@ pub(crate) fn power_shown() -> bool {
 }
 
 pub(crate) fn set_power_shown(on: bool) {
-    let _ = if on { std::fs::remove_file(power_off_marker()) } else { std::fs::write(power_off_marker(), "1") };
+    save_option(power_off_marker(), u32::from(!on));
     refresh_power_setting();
 }
 
@@ -5496,14 +5512,27 @@ fn paint_static_layer(pxs: &mut [u32], width: i32, height: i32, x: i32, y: i32, 
     });
 }
 
+// A small transition covers fractional pixels around both semicircles.
+// The straight span keeps its exact single-pixel top and bottom edges.
+fn glass_coverage(d: f32, nx: f32, ny: f32) -> f32 {
+    let width = (nx.abs() + ny.abs()).clamp(1.0, std::f32::consts::SQRT_2);
+    (0.5 - d / width).clamp(0.0, 1.0)
+}
+
+fn glass_edge_tint(d: f32, nx: f32, ny: f32, h: f32) -> f32 {
+    let depth = (h / 32.0).max(3.0);
+    let t = (1.0 + d / (depth * 1.6)).clamp(0.0, 1.0);
+    (nx * ny).abs() * 1.6 * t * t * (3.0 - 2.0 * t)
+}
+
 fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, w: i32, h: i32, is_dock: bool, native: bool) {
     let (rx, ry, rw, rh) = (x as f32, y as f32, w as f32, h as f32);
     pxs.fill(0);
     let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
     let opacity = if native { 0.25 + 0.22 * opacity } else if is_dock && glass() { 0.80 * opacity } else { opacity };
-    let bg_top = if native { [255.0; 3] } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
+    let bg_top = if native { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.42)) } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
     let bg_bot = colorref_rgb(pal().bg);
-    let line_rgb = if native { [255.0; 3] } else { colorref_rgb(pal().line) };
+    let line_rgb = if native { custom_color(1).map(colorref_rgb).unwrap_or([255.0; 3]) } else { colorref_rgb(pal().line) };
     let sh_off_y = sc(2) as f32;
     let sh_sigma = (sc(4) as f32).max(2.0);
     let sh_r = 3.6 * sh_sigma + 1.0;
@@ -5528,8 +5557,8 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
         let row = (y * win_w) as usize;
         for x in x0..x1 {
             let px_c = x as f32 + 0.5;
-            let (d, _, _) = sdf_capsule(px_c, py, rx, ry, rw, rh);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let (d, nx, ny) = sdf_capsule(px_c, py, rx, ry, rw, rh);
+            let cov = glass_coverage(d, nx, ny);
             let sh_a = if d <= -sh_off_y {
                 0.34
             } else {
@@ -5544,9 +5573,11 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
             let r = base[0] + (line_rgb[0] - base[0]) * rim;
             let g = base[1] + (line_rgb[1] - base[1]) * rim;
             let b = base[2] + (line_rgb[2] - base[2]) * rim;
-            let fg_a = if native { (opacity + (1.0 - opacity) * rim) * cov } else { opacity * cov };
+            let fg_a = if native {
+                (opacity + (1.0 - opacity) * rim.max(glass_edge_tint(d, nx, ny, rh))) * cov
+            } else { opacity * cov };
             // A shadow under the translucent interior would darken the live view.
-            let sh_a = if native { sh_a * (1.0 - cov) } else { sh_a };
+            let sh_a = sh_a * (1.0 - cov);
             let out_a = fg_a + sh_a * (1.0 - fg_a);
             pxs[row + x as usize] = if out_a <= 0.002 {
                 0
@@ -5643,7 +5674,7 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
     let refract_shift = sc(9) as f32;
     let sh_off_y = sc(3) as f32;
     let sh_sigma = (sc(5) as f32).max(2.5);
-    let fallback_bg = [228.0f32, 236.0, 246.0];
+    let fallback_bg = colorref_rgb(pal().bg);
 
     let _ = with_blurred_wallpaper(sw, sh, |_, _, _| ());
     let wall_gen = BLUR_WALL.with_borrow(|slot| slot.as_ref().map_or(0, |w| w.generation));
@@ -5655,6 +5686,14 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
         update_live_capture_rect(bar, want_rect, enabled, false);
     }
     let live_rev = LIVE_READY.with_borrow(|r| r.as_ref().filter(|rb| !rb.blur.is_empty()).map_or(0, |rb| rb.rev));
+    if live_rev == 0 && BLUR_WALL.with_borrow(|slot| slot.as_ref().is_none_or(|w| w.pixels.is_empty())) {
+        // Until a usable frame arrives, show the actual desktop through the
+        // capsule. An opaque fallback colour looks like a frozen grey bar.
+        GLASS_DARK_BG.set(false);
+        GLASS_DARK_T.set(0.0);
+        paint_static_layer(pxs, win_w, win_h, pill_x, pill_y, pill_w, pill_h, is_dock, false);
+        return;
+    }
     let backdrop_gen = if live_rev != 0 { key_of(("live", live_rev)) } else { wall_gen };
     let key = bg_cache_key(win_w, win_h, pill_x, pill_y, pill_w, pill_h, wx, wy, backdrop_gen);
     let hit = GLASS_BG_CACHE.with_borrow(|c| {
@@ -5718,6 +5757,8 @@ fn paint_glass_pixels(
     pxs: &mut [u32], backdrop: Option<&BackdropView<'_>>, win_w: i32, win_h: i32, is_dock: bool, rx: f32, ry: f32, rw: f32, rh: f32, wx: i32, wy: i32,
     frost_top: f32, frost_bot: f32, base_cap: f32, refract_w: f32, refract_shift: f32, sh_off_y: f32, sh_sigma: f32, fallback_bg: [f32; 3],
 ) {
+    let tint = custom_color(0).map(colorref_rgb);
+    let line = custom_color(1).map(colorref_rgb).unwrap_or([255.0; 3]);
     let is_vert = vert();
     let is_left = i18n::style::side() == i18n::style::Side::Left;
     let is_top = at_top();
@@ -5746,7 +5787,7 @@ fn paint_glass_pixels(
         // shadow along a scanline. Only the two end caps need the full SDF.
         let geometry = |px_c: f32| {
             let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, glass_rad);
-            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let cov = glass_coverage(d, nx, ny);
             let sh_a = if d <= -sh_off_y {
                 0.36
             } else {
@@ -5754,7 +5795,7 @@ fn paint_glass_pixels(
                 let sh_d = d_sh.max(0.0) / sh_sigma;
                 if sh_d < 3.6 { 0.36 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
             };
-            (d, nx, ny, cov, sh_a)
+            (d, nx, ny, cov, sh_a * (1.0 - cov))
         };
         let center = if is_dock { geometry(rx + rw * 0.5) } else { (-10.0, 0.0, 0.0, 1.0, 0.0) };
         for x in x0..x1 {
@@ -5808,6 +5849,11 @@ fn paint_glass_pixels(
             let mut g = bg[1] + (253.0 - bg[1]) * frost_w + sheen_add + edge_lift + grain;
             let mut b = bg[2] + (255.0 - bg[2]) * frost_w + sheen_add + edge_lift + grain;
 
+            if let Some([tr, tg, tb]) = tint {
+                r += (tr - r) * 0.42;
+                g += (tg - g) * 0.42;
+                b += (tb - b) * 0.42;
+            }
             let rim_spec = if is_dock {
                 let rim_band = (1.0 - (d + 0.85).abs() / 1.35).clamp(0.0, 1.0);
                 if rim_band > 0.0 {
@@ -5820,9 +5866,9 @@ fn paint_glass_pixels(
                         + ny_bot * ny_bot.sqrt() * 0.36)
                         .min(1.0);
                     let spec = rim_band * dir_w;
-                    r += (255.0 - r) * (spec * 0.90);
-                    g += (255.0 - g) * (spec * 0.90);
-                    b += (255.0 - b) * (spec * 0.90);
+                    r += (line[0] - r) * (spec * 0.90);
+                    g += (line[1] - g) * (spec * 0.90);
+                    b += (line[2] - b) * (spec * 0.90);
                     if d > -0.85 {
                         let outer_dark = (1.0 - d.abs() / 0.85).clamp(0.0, 1.0) * 0.22;
                         r += (16.0 - r) * outer_dark;
@@ -5842,9 +5888,9 @@ fn paint_glass_pixels(
                     y as f32
                 };
                 let rim = (1.0 - rim_dist / 1.4).clamp(0.0, 1.0) * 0.72;
-                r += (255.0 - r) * rim;
-                g += (255.0 - g) * rim;
-                b += (255.0 - b) * rim;
+                r += (line[0] - r) * rim;
+                g += (line[1] - g) * rim;
+                b += (line[2] - b) * rim;
                 rim
             };
 
@@ -8125,7 +8171,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SETTINGCHANGE if glass() && dock() => {
             let was_native = native_glass::active();
-            native_glass::configure(!native_glass::lightweight());
+            native_glass::configure(native_glass::use_compositor());
             if was_native != native_glass::active() {
                 sync_live_capture_state(hwnd, true);
                 InvalidateRect(hwnd, null(), 0);
@@ -9067,6 +9113,21 @@ mod sdf_glass_magnify_tests {
     fn shadow_cannot_intercept_native_taskbar_clicks() {
         assert_eq!(super::work_clip((249, 740, 1038, 107), (0, 0, 1536, 834)), (0, 0, 1038, 94));
         assert_eq!(super::work_clip((-8, 20, 600, 80), (0, 40, 1920, 1080)), (8, 20, 600, 80));
+    }
+
+    #[test]
+    fn rounded_glass_edges_are_smooth_and_the_shadow_stays_outside() {
+        use super::*;
+        let n = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(glass_coverage(0.6, n, n) > 0.0);
+        assert_eq!(glass_coverage(0.6, 0.0, 1.0), 0.0);
+        assert_eq!(glass_coverage(-0.8, n, n), 1.0);
+        assert!(glass_edge_tint(-1.0, n, n, 56.0) > glass_edge_tint(-2.0, n, n, 56.0));
+        assert_eq!(glass_edge_tint(-6.0, n, n, 56.0), 0.0);
+        let mut pxs = vec![0; 200 * 80];
+        raster_static_layer(&mut pxs, 200, 80, 10, 12, 180, 56, true, true);
+        let alpha = (pxs[40 * 200 + 100] >> 24) as f32 / 255.0;
+        assert!((alpha - (0.25 + 0.22 * i18n::style::bar_opacity() as f32 / 100.0)).abs() < 0.005);
     }
 
     #[test]

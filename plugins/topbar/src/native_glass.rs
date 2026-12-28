@@ -28,7 +28,7 @@ thread_local! {
 fn use_lightweight(mode: u32, build: u32) -> bool {
     match mode {
         1 => true,
-        2 => false,
+        2 | 3 => false,
         _ => (10240..22000).contains(&build),
     }
 }
@@ -59,6 +59,12 @@ pub(super) fn lightweight() -> bool {
             .unwrap_or(0)
     });
     use_lightweight(opt(Opt::GlassMode), *build)
+}
+
+// Compatibility mode uses the existing software renderer even if DWM
+// reports success but displays opaque material on this GPU.
+pub(super) fn use_compositor() -> bool {
+    opt(Opt::GlassMode) != 3 && !lightweight()
 }
 
 pub(super) fn active() -> bool {
@@ -180,7 +186,7 @@ unsafe fn create_surface() -> HWND {
         Accent {
             state: 4,
             flags: 2,
-            color: 0x0100_0000,
+            color: 0x01ff_ffff,
             animation: 0,
         },
         Accent {
@@ -216,8 +222,11 @@ fn bands((x, y, w, h): Rect) -> Vec<Rect> {
     // Sample at pixel centers, as the foreground coverage shader does.
     let center = ((r - (r * r - (r - 1.5).powi(2)).sqrt() - 0.5).ceil() as i32).max(1);
     for i in 1..=steps {
-        let angle = std::f64::consts::FRAC_PI_2 * i as f64 / steps as f64;
-        let bottom = ((r * (1.0 - angle.cos())).round() as i32).min(center);
+        // Equal increments of squared vertical distance spread the radial
+        // error evenly. Equal angles left large notches close to 45 degrees.
+        let t = i as f64 / steps as f64;
+        let dy2 = (r - 1.0).powi(2) * (1.0 - t) + (r - center as f64).powi(2) * t;
+        let bottom = (r - dy2.sqrt()).round() as i32;
         if bottom <= top {
             continue;
         }
@@ -308,6 +317,28 @@ mod tests {
         assert!(!use_lightweight(0, 0));
         assert!(!use_lightweight(2, 19045));
         assert!(use_lightweight(1, 26100));
+        assert!(!use_lightweight(3, 19045));
+        assert!(!use_lightweight(3, 26100));
+    }
+
+    #[test]
+    fn common_dpi_sizes_keep_unblurred_pixels_inside_the_soft_rim() {
+        for h in [40, 48, 56, 64, 72, 84, 96, 112, 160] {
+            let w = 10 * h;
+            for (x, top, _, count) in bands((0, 0, w, h)) {
+                for y in top..top + count {
+                    // The pixel immediately outside each band is the deepest
+                    // uncovered pixel on this scanline.
+                    let (d, _, _) =
+                        sdf_capsule(x as f32 - 0.5, y as f32 + 0.5, 0., 0., w as f32, h as f32);
+                    assert!(
+                        -d <= (h as f32 / 32.0).max(3.0),
+                        "h={h}, y={y}, depth={}",
+                        -d
+                    );
+                }
+            }
+        }
     }
 
     #[test]

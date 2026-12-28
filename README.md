@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · v1.0.13**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 1.0.14 候选版（下载链接指向已发布版本）**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
@@ -11,10 +11,10 @@
 ## 安装和使用
 
 1. 普通安装或从旧版升级，双击 `WinRust-Dock-Setup.exe`。确认后安装到 `%LOCALAPPDATA%\WinRust\PureDock`，启动 Dock 并设置登录启动。卸载旧版时需要管理员确认。交互安装会请求当前账户的旧版便携 Dock 退出，保留便携文件。任务栏设置窗口标题显示正在运行的版本。
-2. 默认只显示 Dock。右键 Dock 空白处，打开 **任务栏设置 → 位置与大小 → 同时显示 Windows 任务栏** 即可让两条栏共存。选择 **退出 Dock** 会恢复由 Dock 隐藏的系统任务栏。
+2. 默认只显示 Dock。右键 Dock 空白处，打开 **任务栏设置 → 位置与大小 → 同时显示 Windows 任务栏** 即可让两条栏共存。右键 Dock 空白处或设置齿轮，选择 **恢复 Windows 任务栏并退出**，会同时取消当前账户由安装器设置的 Dock 登录启动。只选 **退出 Dock** 则保留登录启动。
 3. 点击语言栏左侧的箭头，打开 Dock 自己的托盘面板。悬停查看名称，按应用习惯单击、双击或右键操作图标，按 Esc 收起。有效缓存会直接显示。图标陆续返回时分批刷新，空结果最多自动补试一次，整轮等待预算为 2 秒。仍然为空时，可直接点击面板重试。未响应重新注册的应用可能缺席，面板也可能包含 Windows 原先固定的图标。
-4. 单按 Win 打开 Windows 原生开始菜单，再按一次收起。右键 Dock 空白处进入 **任务栏设置 → 任务栏按钮**，可选择是否显示 Windows 按钮。「菜单位置」可选「屏幕居中」（默认）或「系统默认」。动画和阴影由 Windows 控制。切换到搜索时，Dock 会取消尚未执行的居中操作。打开开始菜单时暂时显示系统任务栏，关闭后恢复 Dock。Dock 不拦截 Win 键或组合快捷键。
-5. 横向玻璃 Dock 背景在 **任务栏设置 → 任务栏按钮** 中切换。自动模式在 Windows 10 使用轻量半透明背景，在 Windows 11 保留实时模糊。轻量模式保留图标放大，不创建模糊窗口，也不在后台抓取窗口画面。
+4. 单按 Win 打开 Windows 原生开始菜单，再按一次收起。右键 Dock 空白处进入 **任务栏设置 → 任务栏按钮**，可选择是否显示 Windows 按钮。「菜单位置」可选「屏幕居中」（默认）或「系统默认」。动画和阴影由 Windows 控制。切换到搜索时，Dock 会取消尚未执行的居中操作。打开开始菜单和搜索时默认保留 Dock。需要临时显示系统任务栏时，在 **位置与大小** 中开启 **打开开始菜单或搜索时切换到 Windows 任务栏**。此选项与同时显示两条栏互斥。Dock 不拦截 Win 键或组合快捷键。
+5. 横向玻璃 Dock 背景在 **任务栏设置 → 任务栏按钮** 中切换。自动模式在 Windows 10 使用轻量半透明背景，在 Windows 11 保留实时模糊。轻量模式保留图标放大，不创建模糊窗口，也不在后台抓取窗口画面。若背景发灰或圆弧有锯齿，可选 **兼容模糊**。该模式在本机采集并模糊背景，可能增加资源占用。
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
@@ -38,11 +38,11 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\WinRust\PureDock\topbar.exe"
 
 ## English
 
-WinRust Dock is a standalone Windows application launcher and window switcher. Explorer continues to manage the desktop and files. While the Dock runs, it hides the Windows taskbar by default. Enable **Bar settings → Position and size → Show Windows taskbar** to keep both visible. Exiting restores the taskbar.
+WinRust Dock is a standalone Windows application launcher and window switcher. Explorer continues to manage the desktop and files. While the Dock runs, it hides the Windows taskbar by default. Enable **Bar settings → Position and size → Show Windows taskbar** to keep both visible. Right-click an empty spot or the settings gear and choose **Restore Windows taskbar and quit** to cancel sign-in startup for the installed Dock. **Close the bar** only ends the current session.
 
-The horizontal glass Dock defaults to a lightweight translucent background on Windows 10 and live blur on Windows 11. Select either effect in Bar settings.
+The horizontal glass Dock defaults to a lightweight translucent background on Windows 10 and live blur on Windows 11. Select **Compatible** for software blur if the system effect looks grey or has jagged edges. Software blur may use more CPU.
 
-Press Win to open Windows Start. Enable the optional Windows button under **Bar settings → Buttons on the bar**. Windows handles the Win key and its shortcuts directly.
+Press Win to open Windows Start. The Dock stays visible by default. A temporary switch to the Windows taskbar for Start and Search is available under **Position and size**. Enable the optional Windows button under **Bar settings → Buttons on the bar**. Windows handles the Win key and its shortcuts directly.
 
 [Setup](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe) installs per user, enables sign-in startup and removes the standard legacy Dock installation. Approve elevation for legacy cleanup. [Portable](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe) leaves startup entries alone. Both downloads are unsigned. Check the [hashes](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt) before running.
 

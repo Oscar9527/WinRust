@@ -81,8 +81,94 @@ pub(super) fn yielded() -> bool {
     YIELDED.get()
 }
 
-fn wants_shell(open: bool, requested: bool, busy: bool) -> bool {
-    open || (requested && busy)
+fn handoff_enabled() -> bool {
+    opt(Opt::StartTaskbar) != 0 && opt(Opt::ShowWindowsBar) == 0
+}
+
+fn managed_startup(command: &str, installed: &std::path::Path) -> bool {
+    let cmd = command.trim();
+    let path = cmd
+        .strip_prefix('"')
+        .and_then(|cmd| cmd.strip_suffix('"'))
+        .unwrap_or(cmd);
+    !path.is_empty() && path.eq_ignore_ascii_case(&installed.to_string_lossy())
+}
+
+// The installer registers one quoted path, with no arguments. Never remove
+// another command that happens to share our value name or executable name.
+unsafe fn disable_login(run: &str, installed: &std::path::Path) -> Result<(), ()> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::*;
+    let mut key = null_mut();
+    match RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        wide(run).as_ptr(),
+        0,
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+        &mut key,
+    ) {
+        ERROR_FILE_NOT_FOUND => return Ok(()),
+        ERROR_SUCCESS => {}
+        _ => return Err(()),
+    }
+    let value = wide("WinRustPureDock");
+    let mut buf = vec![0u16; 32768];
+    let mut size = (buf.len() * 2) as u32;
+    let status = RegGetValueW(
+        key,
+        null(),
+        value.as_ptr(),
+        RRF_RT_REG_SZ,
+        null_mut(),
+        buf.as_mut_ptr().cast(),
+        &mut size,
+    );
+    let result = match status {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        ERROR_SUCCESS => {
+            let cmd = String::from_utf16_lossy(&buf[..size as usize / 2]);
+            if managed_startup(cmd.trim_end_matches('\0'), installed)
+                && matches!(
+                    RegDeleteValueW(key, value.as_ptr()),
+                    ERROR_SUCCESS | ERROR_FILE_NOT_FOUND
+                )
+            {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+        _ => Err(()),
+    };
+    RegCloseKey(key);
+    result
+}
+
+pub(super) unsafe fn switch_to_windows() {
+    let primary = find_other("Shell_TrayWnd");
+    let ready = !primary.is_null() && explorer_trays().any(|h| h == primary);
+    let installed = std::env::var_os("LOCALAPPDATA")
+        .map(|root| PathBuf::from(root).join(r"WinRust\PureDock\topbar.exe"));
+    if ready
+        && installed.is_some_and(|path| {
+            disable_login(r"Software\Microsoft\Windows\CurrentVersion\Run", &path).is_ok()
+        })
+    {
+        // WM_DESTROY restores only taskbars owned by this instance.
+        close_bar();
+        return;
+    }
+    let message = t!("Не удалось вернуть панель Windows. Проверьте Проводник и автозагрузку.", "Could not restore the Windows taskbar. Check Explorer and Dock startup permissions.", ja: "Windows タスクバーを復元できません。エクスプローラーと自動起動の権限を確認してください。", pt: "Não foi possível restaurar a barra. Verifique o Explorer e a inicialização.", zh: "无法恢复 Windows 任务栏。请检查资源管理器和 Dock 启动项权限。Dock 将继续运行。");
+    MessageBoxW(
+        BAR.load(Relaxed) as HWND,
+        wide(message).as_ptr(),
+        wide("WinRust Dock").as_ptr(),
+        MB_OK | MB_ICONWARNING,
+    );
+}
+
+fn wants_shell(enabled: bool, open: bool, requested: bool, busy: bool) -> bool {
+    enabled && (open || (requested && busy))
 }
 
 // While Start owns input, return Explorer's own taskbars. Keep the ownership
@@ -92,10 +178,21 @@ pub(super) unsafe fn handoff(open: bool) -> bool {
         return false;
     }
     let old = REQUESTED.get();
-    if !old && !open {
+    let enabled = handoff_enabled();
+    thread_local! { static PANEL_OPEN: Cell<bool> = const { Cell::new(false) }; }
+    let entered = !PANEL_OPEN.replace(open) && open;
+    if !old && !(enabled && open) {
+        if entered && opt(Opt::ShowWindowsBar) == 0 {
+            sync();
+        }
         return false;
     }
-    let request = wants_shell(open, old, old && !open && win_reveal::defer_taskbar_hide());
+    let request = wants_shell(
+        enabled,
+        open,
+        old,
+        enabled && old && !open && win_reveal::defer_taskbar_hide(),
+    );
     if REQUESTED.replace(request) != request {
         sync();
     }
@@ -128,7 +225,7 @@ pub(super) unsafe fn sync() {
         }
         let owned = GetPropW(h, key.as_ptr()) as usize == pid as usize;
         let shown = IsWindowVisible(h) != 0;
-        if REQUESTED.get() {
+        if REQUESTED.get() && handoff_enabled() {
             if owned && !shown {
                 visibility_without_activation(h, true);
             }
@@ -145,7 +242,7 @@ pub(super) unsafe fn sync() {
             edges.push((r.left, r.top, r.right, r.bottom));
         }
         if shown {
-            if win_reveal::defer_taskbar_hide() {
+            if handoff_enabled() && win_reveal::defer_taskbar_hide() {
                 deferred = true;
             } else {
                 visibility_without_activation(h, false);
@@ -246,12 +343,101 @@ mod tests {
         }
     }
     #[test]
+    fn login_cleanup_is_idempotent_and_does_not_touch_unrelated_values() {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::*;
+        // A private volatile test key, never the user's real Run key.
+        let run = format!(
+            r"Software\WinRustDockTest{}-{}",
+            std::process::id(),
+            unsafe { now_ms() }
+        );
+        let path = std::path::Path::new(r"C:\User Space\WinRust\PureDock\topbar.exe");
+        unsafe {
+            let mut key = null_mut();
+            let mut created = 0;
+            assert_eq!(
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    wide(&run).as_ptr(),
+                    0,
+                    null(),
+                    REG_OPTION_VOLATILE,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE,
+                    null(),
+                    &mut key,
+                    &mut created
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(created, REG_CREATED_NEW_KEY);
+            let set = |name: &str, value: &str| {
+                let data = wide(value);
+                assert_eq!(
+                    RegSetValueExW(
+                        key,
+                        wide(name).as_ptr(),
+                        0,
+                        REG_SZ,
+                        data.as_ptr().cast(),
+                        (data.len() * 2) as u32
+                    ),
+                    ERROR_SUCCESS
+                );
+            };
+            let exists = |name: &str| {
+                let mut size = 0;
+                RegGetValueW(
+                    key,
+                    null(),
+                    wide(name).as_ptr(),
+                    RRF_RT_REG_SZ,
+                    null_mut(),
+                    null_mut(),
+                    &mut size,
+                ) == ERROR_SUCCESS
+            };
+            let own = "WinRustPureDock";
+            set("OtherApp", "keep");
+            set(own, "different.exe");
+            assert!(disable_login(&run, path).is_err());
+            assert!(exists(own));
+            set(own, &format!("\"{}\"", path.display()));
+            assert!(disable_login(&run, path).is_ok());
+            assert!(!exists(own) && exists("OtherApp"));
+            assert!(disable_login(&run, path).is_ok());
+            RegCloseKey(key);
+            assert_eq!(
+                RegDeleteKeyW(HKEY_CURRENT_USER, wide(&run).as_ptr()),
+                ERROR_SUCCESS
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_installed_dock_command_is_managed() {
+        let path = std::path::Path::new(r"C:\User Space\WinRust\PureDock\topbar.exe");
+        assert!(managed_startup(
+            r#""C:\User Space\WinRust\PureDock\TOPBAR.EXE""#,
+            path
+        ));
+        assert!(!managed_startup(r"C:\Other\topbar.exe", path));
+        assert!(!managed_startup(
+            r#""C:\User Space\WinRust\PureDock\topbar.exe" --test"#,
+            path
+        ));
+    }
+
+    #[test]
     fn shell_handoff_only_extends_an_existing_menu_session() {
-        assert!(!wants_shell(false, false, true));
-        assert!(wants_shell(true, false, false));
-        assert!(wants_shell(false, true, true));
-        assert!(wants_shell(true, true, false));
-        assert!(!wants_shell(false, true, false));
+        assert!(!wants_shell(false, true, false, false));
+        assert!(!wants_shell(false, true, true, true));
+        assert!(!wants_shell(false, false, true, true));
+        assert!(!wants_shell(true, false, false, true));
+        assert!(wants_shell(true, true, false, false));
+        assert!(wants_shell(true, false, true, true));
+        assert!(wants_shell(true, true, true, false));
+        assert!(!wants_shell(true, false, true, false));
     }
     #[test]
     fn respects_unrelated_reserved_space() {
