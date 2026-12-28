@@ -81,7 +81,7 @@ pub(super) fn yielded() -> bool {
     YIELDED.get()
 }
 
-fn handoff_enabled() -> bool {
+pub(super) fn handoff_enabled() -> bool {
     opt(Opt::StartTaskbar) != 0 && opt(Opt::ShowWindowsBar) == 0
 }
 

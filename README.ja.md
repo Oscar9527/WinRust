@@ -1,4 +1,4 @@
-# WinRust Dock 1.0.14 リリース候補
+# WinRust Dock 1.0.15 リリース候補
 
 Windows 10 / 11 · x64
 

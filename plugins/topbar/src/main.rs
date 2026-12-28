@@ -601,7 +601,7 @@ fn icon_sc(v: i32) -> i32 {
 }
 fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
-    if glass_magnify() { sc(48 + d).min(win_reveal::height_cap()) } else if vert() { sc(60 + d) } else { sc(BAR_H + d) }
+    if glass_magnify() { sc(48 + d) } else if vert() { sc(60 + d) } else { sc(BAR_H + d) }
 }
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
@@ -6403,8 +6403,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     let l = layout(if is_vert { h } else { pw });
     let (mag_x, mag_s) = if is_vert { (0.0, 0.0) } else { step_magnify() };
     let leads = lead_keys();
-    let icon_limit = if win_reveal::height_cap() != i32::MAX && glass_magnify() { (ph - sc(10)).max(1) } else { i32::MAX };
-    let base_isz = icon_px().min(l.bw - sc(6)).min(icon_limit) as f32;
+    let base_isz = icon_px().min(l.bw - sc(6)) as f32;
 
     let (slot_keys, base_centers, wave) = if !is_vert {
         let count = BTNS.with_borrow(|btns| btns.len().min(PRIMARY_N.get()));
@@ -6557,7 +6556,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
             if i == 0 {
                 let lift = lift_f.round() as i32;
                 // Windows logo in four tiles, lit from the top left; participates in Style::Glass wave & bounce
-                let max_t = if glass_magnify() { icon_sc(22).min(icon_limit / 2) } else { ((l.bw - sc(6)) / 2).max(2) };
+                let max_t = if glass_magnify() { icon_sc(22) } else { ((l.bw - sc(6)) / 2).max(2) };
                 let base_t = if glass_magnify() { icon_sc(11) } else { icon_sc(8) };
                 let t = (((base_t as f32) * scale * (1.0 + 0.08 * th) * (1.0 - 0.16 * tp)).round() as i32).min(max_t);
                 let g = (sc(1) as f32 * scale.sqrt()).round().max(1.0) as i32;

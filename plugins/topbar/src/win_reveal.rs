@@ -9,11 +9,6 @@ thread_local! {
     static POSITION: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static SEARCH_PENDING: Cell<u64> = const { Cell::new(0) };
     static GRACE_UNTIL: Cell<u64> = const { Cell::new(0) };
-    static HEIGHT: Cell<i32> = const { Cell::new(i32::MAX) };
-}
-
-pub(super) fn height_cap() -> i32 {
-    HEIGHT.get()
 }
 
 fn shell_busy(active: bool, now: u64, until: u64, mouse_down: bool) -> bool {
@@ -27,10 +22,6 @@ pub(super) unsafe fn defer_taskbar_hide() -> bool {
         GRACE_UNTIL.get().max(SEARCH_PENDING.get()),
         GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0,
     )
-}
-
-fn available_height(bottom: i32, menu_bottom: i32, gap: i32, margin: i32, minimum: i32) -> i32 {
-    (bottom - menu_bottom - gap - margin).max(minimum)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -275,13 +266,21 @@ pub(super) unsafe fn sample(bar: HWND) {
 
 pub(super) const POSITION_TIMER: usize = 41;
 
-fn centered(area: RECT, w: i32, h: i32) -> Option<(i32, i32)> {
+fn centered(area: RECT, w: i32, h: i32, dock: Option<RECT>) -> Option<(i32, i32)> {
     let dx = area.right - area.left - w;
     let dy = area.bottom - area.top - h;
     if w <= 0 || h <= 0 || dx < 0 || dy < 0 || (dx == 0 && dy == 0) {
         return None;
     }
-    Some((area.left + dx / 2, area.top + dy / 2))
+    let x = area.left + dx / 2;
+    let mut y = area.top + dy / 2;
+    // Keep the geometric center whenever it fits. On short screens adjust
+    // Start once, within the monitor, without resizing either window.
+    if let Some(dock) = dock.filter(|d| x < d.right && x + w > d.left) {
+        let first_y = area.top + sc(6).min(dy / 2);
+        y = y.min((dock.top - h).max(first_y));
+    }
+    Some((x, y))
 }
 
 // One placement per opening. Windows owns the transition. Never animate
@@ -312,12 +311,34 @@ pub(super) unsafe fn position(bar: HWND) {
     let mut mi = MONITORINFO::default();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     let mut outer = RECT::default();
-    if GetMonitorInfoW(MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST), &mut mi) == 0
-        || GetWindowRect(panel, &mut outer) == 0
-    {
+    let monitor = MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST);
+    if GetMonitorInfoW(monitor, &mut mi) == 0 || GetWindowRect(panel, &mut outer) == 0 {
         return;
     }
-    let Some((x, y)) = centered(mi.rcMonitor, r.right - r.left, r.bottom - r.top) else {
+    // Use the resting position, independent of the current slide/hover frame.
+    // System positioning, Search, and the optional shell handoff bypass this.
+    let dock = if glass_magnify()
+        && !at_top()
+        && !native_taskbar::handoff_enabled()
+        && monitor == MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST)
+    {
+        let (left, width) = bar_x_w();
+        let top = bar_top();
+        let overhang = if opt(Opt::NoMagnify) == 0 {
+            dock_pad().1
+        } else {
+            sc(8)
+        };
+        Some(RECT {
+            left,
+            right: left + width,
+            top: top - overhang,
+            bottom: top + bar_h(),
+        })
+    } else {
+        None
+    };
+    let Some((x, y)) = centered(mi.rcMonitor, r.right - r.left, r.bottom - r.top, dock) else {
         return;
     };
     if (x, y) != (r.left, r.top)
@@ -397,23 +418,8 @@ pub(super) unsafe fn observe_panel(bar: HWND, fg: HWND) -> bool {
         hide_tip(bar);
         thumbs::hide_preview();
     }
-    let cap = if menu && glass_magnify() && !at_top() && !vert() {
-        let (left, _, right, bottom) = usable_screen();
-        let r = visible_panel(fg)
-            .map(|(_, r)| r)
-            .unwrap_or_else(|| frame(fg));
-        if r.right > left && r.left < right {
-            available_height(bottom, r.bottom, dock_gap(), sc(2), sc(32))
-        } else {
-            i32::MAX
-        }
-    } else {
-        i32::MAX
-    };
-    let changed = HEIGHT.replace(cap) != cap;
-    if changed && !bar.is_null() {
-        sync_dock_size(bar);
-    }
+    // During its opening transition the shell host can span the full
+    // monitor. It is never a source of Dock or icon dimensions.
     menu
 }
 
@@ -475,9 +481,9 @@ mod tests {
             right: 0,
             bottom: 1080,
         };
-        assert_eq!(centered(area, 640, 724), Some((-1280, 178)));
-        assert_eq!(centered(area, 1920, 1080), None);
-        assert_eq!(centered(area, 640, 1120), None);
+        assert_eq!(centered(area, 640, 724, None), Some((-1280, 178)));
+        assert_eq!(centered(area, 1920, 1080, None), None);
+        assert_eq!(centered(area, 640, 1120, None), None);
     }
 
     #[test]
@@ -489,11 +495,71 @@ mod tests {
     }
 
     #[test]
-    fn panel_clearance_limits_only_the_height_that_would_overlap() {
-        assert_eq!(48.min(available_height(1080, 1042, 2, 2, 32)), 34);
-        assert_eq!(48.min(available_height(945, 885, 2, 2, 32)), 48);
-        assert_eq!(available_height(1080, 1080, 2, 2, 32), 32);
-        assert_eq!(available_height(1620, 1563, 3, 3, 48), 51);
+    fn opening_and_closing_panels_keeps_the_configured_dock_rect() {
+        // The host can initially span the entire screen before Windows finishes
+        // the opening transition. Isolate the style cache and all file writes.
+        const CHILD: &str = "WINRUST_REVEAL_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!(
+                "winrust-reveal-{}-{}",
+                std::process::id(),
+                unsafe { now_ms() }
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("opening_and_closing_panels_keeps_the_configured_dock_rect")
+                .env(CHILD, &root)
+                .env("APPDATA", &root)
+                .env("ProgramData", root.join("shared"))
+                .env("WINRUST_STYLE", "glass")
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(std::env::var_os("APPDATA"), std::env::var_os(CHILD));
+        assert!(glass_magnify() && !at_top());
+        unsafe {
+            let panel = GetDesktopWindow();
+            assert!(!panel.is_null());
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                SCALE.set(scale);
+                for (size, height) in [(1, 48), (0, 42), (2, 56)] {
+                    i18n::style::set_bar_size(size);
+                    let before = bar_win_rect();
+                    for window in [panel, panel, null_mut(), panel, null_mut()] {
+                        assert_eq!(observe_panel(null_mut(), window), !window.is_null());
+                        assert_eq!(bar_h(), sc(height), "size={size}, scale={scale}");
+                        assert_eq!(bar_win_rect(), before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_centered_start_moves_for_clearance_on_short_screens() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1440,
+            bottom: 900,
+        };
+        let dock = RECT {
+            left: 120,
+            top: 798,
+            right: 1320,
+            bottom: 898,
+        };
+        assert_eq!(centered(screen, 640, 724, None), Some((400, 88)));
+        assert_eq!(centered(screen, 640, 724, Some(dock)), Some((400, 74)));
+        assert_eq!(centered(screen, 640, 620, Some(dock)), Some((400, 140)));
+        let away = RECT { left: 1060, ..dock };
+        assert_eq!(centered(screen, 640, 724, Some(away)), Some((400, 88)));
+        // Do not move tall menus beyond the top of their own monitor.
+        assert_eq!(centered(screen, 640, 860, Some(dock)), Some((400, 6)));
+        assert_eq!(centered(screen, 640, 900, Some(dock)), Some((400, 0)));
     }
 
     #[test]
