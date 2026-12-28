@@ -2,9 +2,9 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · v1.0.9**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · v1.0.13**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
-一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。玻璃样式使用 Windows 实时模糊，覆盖中间和圆弧两端。桌面和文件管理器继续由 Windows 管理。
+一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
 [**下载安装版**](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe)　·　[便携版](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe)　·　[SHA-256](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt)　·　[发布说明](CHANGELOG.md)
 
@@ -39,6 +39,8 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\WinRust\PureDock\topbar.exe"
 ## English
 
 WinRust Dock is a standalone Windows application launcher and window switcher. Explorer continues to manage the desktop and files. While the Dock runs, it hides the Windows taskbar by default. Enable **Bar settings → Position and size → Show Windows taskbar** to keep both visible. Exiting restores the taskbar.
+
+The horizontal glass Dock defaults to a lightweight translucent background on Windows 10 and live blur on Windows 11. Select either effect in Bar settings.
 
 Press Win to open Windows Start. Enable the optional Windows button under **Bar settings → Buttons on the bar**. Windows handles the Win key and its shortcuts directly.
 
