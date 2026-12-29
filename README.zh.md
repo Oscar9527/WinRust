@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · 1.0.18 候选版（下载链接指向已发布版本）**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · v1.0.18**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
@@ -29,7 +29,7 @@
 
 安装器仅在旧版安装记录和当前拦截设置匹配时提供恢复选项。允许管理员请求后，选择 **是** 可解除拦截，按旧记录恢复被禁用的 Windows Search 服务，并请求本次登录中的旧搜索启动器退出。保留旧索引和原有登录启动配置。便携版及无人值守安装不执行此修复。
 
-若未出现恢复提示或问题依旧，可运行可选的 WinRust-SearchCheck.exe，在 40 秒内重复上述点击。工具只读取本机状态，在桌面生成简短报告，不收集搜索词，不上传。也可参阅 [微软的 Windows 搜索故障排除指南](https://learn.microsoft.com/zh-cn/troubleshoot/windows-client/shell-experience/fix-problems-in-windows-search)。
+若未出现恢复提示或问题依旧，可运行[只读搜索检测工具](https://github.com/Oscar9527/WinRust/releases/download/v1.0.18/WinRust-SearchCheck.exe)，在 40 秒内重复上述点击。工具只读取本机状态，在桌面生成简短报告，不收集搜索词，不上传。也可参阅 [微软的 Windows 搜索故障排除指南](https://learn.microsoft.com/zh-cn/troubleshoot/windows-client/shell-experience/fix-problems-in-windows-search)。
 
 ## 窗口切换排查
 
