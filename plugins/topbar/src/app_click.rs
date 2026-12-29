@@ -863,14 +863,19 @@ mod tests {
             // When a real shell panel already owns the foreground, exercise the
             // native observer directly without asking Windows to move focus.
             let native = win_reveal::panel_foreground();
-            let panel = if native {
-                GetForegroundWindow()
-            } else {
-                make(80)
-            };
+            let fg = GetForegroundWindow();
+            // After dismissal Windows 10 may leave a cloaked SearchApp
+            // foreground. Do not force it to yield or destroy a shell HWND.
+            // First check the real observer, then replay opening this host.
+            let cached = !native && !fg.is_null() && win_reveal::is_start(&exe_of(fg));
+            let panel = if native || cached { fg } else { make(80) };
             assert!(!bar.is_null() && !panel.is_null());
             let old = BAR.swap(bar as isize, Relaxed);
-            if !native {
+            if cached {
+                assert!(!win_reveal::active(bar));
+                assert_eq!(GetForegroundWindow(), fg);
+            }
+            if !native && !cached {
                 ShowWindow(panel, SW_SHOWNOACTIVATE);
                 force_fg(panel);
             }
@@ -882,7 +887,7 @@ mod tests {
                     win_reveal::observe_panel(bar, panel)
                 }
             };
-            eprintln!("native shell foreground={native}");
+            eprintln!("visible shell={native}, cached foreground={cached}");
             let rect = || {
                 let mut r = RECT::default();
                 assert_ne!(GetWindowRect(panel, &mut r), 0);
@@ -920,7 +925,7 @@ mod tests {
             assert!(!win_reveal::observe_panel(bar, null_mut()));
             assert_eq!(rect(), before);
             BAR.store(old, Relaxed);
-            if !native {
+            if !native && !cached {
                 DestroyWindow(panel);
             }
             DestroyWindow(bar);

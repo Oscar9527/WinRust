@@ -6012,8 +6012,11 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     }
     // A SearchHost CoreWindow can start monitor-sized and would otherwise
     // be discarded by the task-switcher filter before Search gets focus.
-    if !LEGACY_TASKBAR && matches!(ev, 0x8002 | 0x8018) && GetAncestor(w, GA_PARENT) == GetDesktopWindow() {
-        win_reveal::showing(bar, w);
+    if !LEGACY_TASKBAR && matches!(ev, 0x8002 | 0x8003 | 0x8017 | 0x8018)
+        && GetAncestor(w, GA_PARENT) == GetDesktopWindow() {
+        if matches!(ev, 0x8002 | 0x8018) { win_reveal::showing(bar, w); }
+        // Uncloaking can follow the only foreground event for a reused HWND.
+        if win_reveal::shell_visibility_changed(w) { fs_update(bar); }
     }
     if !matches!(ev, 0x0003 | 0x8001) && is_task_view_or_switcher_window(w) {
         return;

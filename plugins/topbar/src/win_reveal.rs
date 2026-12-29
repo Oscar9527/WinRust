@@ -6,7 +6,7 @@ thread_local! {
     static SAMPLE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
     static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
-    static POSITION: Cell<Option<(HWND, u64, u32)>> = const { Cell::new(None) };
+    static POSITION: Cell<Option<(HWND, u64, click_guard::Guard)>> = const { Cell::new(None) };
     static SEARCH_PENDING: Cell<u64> = const { Cell::new(0) };
     static SEARCH_FOCUS: Cell<Option<u64>> = const { Cell::new(None) };
     static GRACE_UNTIL: Cell<u64> = const { Cell::new(0) };
@@ -46,7 +46,7 @@ pub(super) unsafe fn defer_taskbar_hide() -> bool {
 pub(super) unsafe fn search_busy() -> bool {
     shell_busy(
         SEARCH_FOCUS.get().is_some()
-            || kind(&exe_of(GetForegroundWindow())) == Some(ShellPanel::Search),
+            || foreground_host(GetForegroundWindow()) == Some(ShellPanel::Search),
         now_ms(),
         protected_until(),
         pointer_down(),
@@ -69,7 +69,8 @@ fn kind(path: &str) -> Option<ShellPanel> {
     }
 }
 
-fn is_start(path: &str) -> bool {
+#[cfg(test)]
+pub(super) fn is_start(path: &str) -> bool {
     kind(path).is_some()
 }
 
@@ -167,16 +168,49 @@ pub(super) unsafe fn finish_menu(bar: HWND) {
     }
 }
 
-pub(super) unsafe fn panel_foreground() -> bool {
+pub(super) unsafe fn shell_visibility_changed(w: HWND) -> bool {
     let fg = GetForegroundWindow();
-    !fg.is_null() && is_start(&exe_of(fg))
+    if fg.is_null() {
+        return false;
+    }
+    match kind(&exe_of(fg)) {
+        Some(ShellPanel::LegacySearch) => w == fg || kind(&exe_of(w)) == Some(ShellPanel::Start),
+        Some(_) => w == fg,
+        None => false,
+    }
+}
+
+pub(super) unsafe fn panel_foreground() -> bool {
+    foreground_host(GetForegroundWindow()).is_some()
+}
+
+// A shell process may keep foreground ownership after its surface has been
+// cloaked. On Windows 10 an empty SearchApp can instead own a *visible*
+// Start region. Don't mistake a cached, dismissed host for a second opening.
+unsafe fn foreground_host(fg: HWND) -> Option<ShellPanel> {
+    if fg.is_null() {
+        return None;
+    }
+    let host = kind(&exe_of(fg))?;
+    if host == ShellPanel::LegacySearch {
+        visible_panel(fg).map(|_| host)
+    } else {
+        displayed(fg).then_some(host)
+    }
+}
+
+unsafe fn displayed(hw: HWND) -> bool {
+    let mut cloaked = 0u32;
+    IsWindowVisible(hw) != 0
+        && (DwmGetWindowAttribute(hw, 14, (&mut cloaked as *mut u32).cast(), 4) != 0
+            || cloaked == 0)
 }
 
 // Windows 10 can focus an empty SearchApp window while Start is a clipped
 // region of a monitor-sized CoreWindow. Use the region in window coordinates.
 unsafe fn panel_bounds(hw: HWND) -> Option<RECT> {
     let mut r: RECT = zeroed();
-    if IsWindowVisible(hw) == 0 || GetWindowRect(hw, &mut r) == 0 {
+    if !displayed(hw) || GetWindowRect(hw, &mut r) == 0 {
         return None;
     }
     let mut clip: RECT = zeroed();
@@ -303,7 +337,7 @@ pub(super) unsafe fn sample(bar: HWND) {
         "shell-after-none"
     } else if pid == std::process::id() {
         "shell-after-dock"
-    } else if is_start(&exe_of(fg)) {
+    } else if foreground_host(fg).is_some() {
         "shell-after-panel"
     } else if before.is_null() {
         "shell-after-unknown"
@@ -333,32 +367,39 @@ fn centered(area: RECT, w: i32, h: i32, dock: Option<RECT>) -> Option<(i32, i32)
     Some((x, y))
 }
 
-fn positioning_current(started: u64, now: u64, input: u32, latest: Option<u32>) -> bool {
-    now.saturating_sub(started) <= 240 && latest == Some(input)
+fn positioning_current(started: u64, now: u64, untouched: bool) -> bool {
+    untouched && now.saturating_sub(started) <= click_guard::PLACE_MS as u64
+}
+
+unsafe fn retry_position(bar: HWND, fg: HWND, started: u64, guard: click_guard::Guard) {
+    if positioning_current(started, now_ms(), guard.unchanged())
+        && SetTimer(bar, POSITION_TIMER, 20, None) != 0
+    {
+        POSITION.set(Some((fg, started, guard)));
+    }
 }
 
 // One placement per opening. Windows owns the transition. Never animate
 // a foreign window or move it under an in-progress pointer gesture.
 pub(super) unsafe fn position(bar: HWND) {
     KillTimer(bar, POSITION_TIMER);
-    let Some((fg, started, input)) = POSITION.take() else {
+    let Some((fg, started, guard)) = POSITION.take() else {
         return;
     };
     if GetForegroundWindow() != fg
         || !can_center(kind(&exe_of(fg)), now_ms() < SEARCH_PENDING.get())
         || opt(Opt::SystemStartPosition) != 0
-        || !positioning_current(started, now_ms(), input, click_guard::input_time())
+        || !positioning_current(started, now_ms(), guard.unchanged())
         || pointer_down()
     {
         return;
     }
     let Some((panel, r)) = visible_panel(fg) else {
-        if SetTimer(bar, POSITION_TIMER, 20, None) != 0 {
-            POSITION.set(Some((fg, started, input)));
-        }
+        retry_position(bar, fg, started, guard);
         return;
     };
     if kind(&exe_of(panel)) != Some(ShellPanel::Start) {
+        retry_position(bar, fg, started, guard);
         return;
     }
     let mut mi = MONITORINFO::default();
@@ -392,12 +433,15 @@ pub(super) unsafe fn position(bar: HWND) {
         None
     };
     let Some((x, y)) = centered(mi.rcMonitor, r.right - r.left, r.bottom - r.top, dock) else {
+        // Windows can initially expose the full monitor before applying
+        // Start's region. Keep observing briefly, never move that surface.
+        retry_position(bar, fg, started, guard);
         return;
     };
     if (x, y) != (r.left, r.top)
         && GetForegroundWindow() == fg
         && now_ms() >= SEARCH_PENDING.get()
-        && positioning_current(started, now_ms(), input, click_guard::input_time())
+        && positioning_current(started, now_ms(), guard.unchanged())
         && !pointer_down()
     {
         move_panel(
@@ -413,11 +457,7 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
         return false;
     }
     let fg = GetForegroundWindow();
-    let host = if fg.is_null() {
-        None
-    } else {
-        kind(&exe_of(fg))
-    };
+    let host = foreground_host(fg);
     let panel = if host.is_some() { fg } else { null_mut() };
     let previous = START.get();
     if !bar.is_null() && panel != previous {
@@ -443,11 +483,11 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
             if can_center(host, now_ms() < SEARCH_PENDING.get())
                 && opt(Opt::SystemStartPosition) == 0
             {
-                // A full click can land between timer ticks. Do not move
-                // Start after the user has already interacted with it.
-                if let Some(input) = click_guard::input_time() {
+                // Cursor motion and the opening Win key release are normal.
+                // Cancel placement on a new press, wheel action or typing.
+                if let Some(guard) = click_guard::Guard::for_position() {
                     if SetTimer(bar, POSITION_TIMER, 35, None) != 0 {
-                        POSITION.set(Some((panel, now_ms(), input)));
+                        POSITION.set(Some((panel, now_ms(), guard)));
                     }
                 }
             }
@@ -482,6 +522,113 @@ pub(super) unsafe fn observe_panel(bar: HWND, fg: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "opens and dismisses Windows Start on an unlocked desktop"]
+    fn native_start_stays_centered_during_pointer_motion() {
+        unsafe {
+            assert!(
+                !panel_foreground(),
+                "close the existing Start or Search panel before this check"
+            );
+            assert_eq!(opt(Opt::SystemStartPosition), 0, "requires centered Start");
+            assert!(
+                FindWindowW(wide("topbar").as_ptr(), null()).is_null(),
+                "quit Dock first"
+            );
+            SetProcessDPIAware();
+            let bar = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                wide("Static").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!bar.is_null());
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt);
+            let dx = if pt.x > 1 { -1 } else { 1 };
+            click_guard::ready();
+            let started = now_ms();
+            let mut seen = false;
+            let mut moved = false;
+            let mut final_pos = None;
+            keys(&[VK_LWIN]);
+            while now_ms() - started < 1500 {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.hwnd.is_null() && click_guard::dispatch(&msg) {
+                        continue;
+                    }
+                    if msg.hwnd == bar && msg.message == WM_TIMER && msg.wParam == POSITION_TIMER {
+                        position(bar);
+                    } else {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if active(bar) {
+                    seen = true;
+                    if !moved && POSITION.get().is_some() {
+                        let mut cursor = POINT::default();
+                        GetCursorPos(&mut cursor);
+                        if (cursor.x, cursor.y) == (pt.x, pt.y) {
+                            moved = SetCursorPos(pt.x + dx, pt.y) != 0;
+                        }
+                    }
+                    if let Some((panel, r)) = visible_panel(GetForegroundWindow()) {
+                        if kind(&exe_of(panel)) == Some(ShellPanel::Start) {
+                            let mut mi = MONITORINFO::default();
+                            mi.cbSize = size_of::<MONITORINFO>() as u32;
+                            if GetMonitorInfoW(
+                                MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST),
+                                &mut mi,
+                            ) != 0
+                            {
+                                let m = mi.rcMonitor;
+                                final_pos = Some((
+                                    (r.left, r.top, r.right, r.bottom),
+                                    (m.left, m.top, m.right, m.bottom),
+                                ));
+                            }
+                        }
+                    }
+                } else if seen {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let open = panel_foreground();
+            if open {
+                keys(&[VK_ESCAPE]);
+            }
+            thread::sleep(std::time::Duration::from_millis(450));
+            if !panel_foreground() {
+                MOVED.with_borrow(|v| {
+                    for p in v {
+                        eprintln!("Start origin {:?}, requested {:?}", p.original, p.last);
+                    }
+                });
+                restore(bar, true);
+            }
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor);
+            if moved && (cursor.x, cursor.y) == (pt.x + dx, pt.y) {
+                SetCursorPos(pt.x, pt.y);
+            }
+            DestroyWindow(bar);
+            eprintln!("Start bounds {final_pos:?}, moved pointer {moved}, still open {open}");
+            assert!(seen && open && moved && !panel_foreground());
+            let ((l, t, r, b), (ml, mt, mr, mb)) = final_pos.unwrap();
+            assert!((l + r - ml - mr).abs() <= 2 && (t + b - mt - mb).abs() <= 2);
+        }
+    }
 
     #[test]
     #[ignore = "isolated Start/Search transition with a real Windows message queue"]
@@ -551,7 +698,11 @@ mod tests {
                     assert!(is_task_view_or_switcher_window(search));
                 }
                 assert!(panel_bounds(search).is_none());
-                POSITION.set(Some((bar, now_ms(), 0)));
+                POSITION.set(Some((
+                    bar,
+                    now_ms(),
+                    click_guard::Guard::for_position().unwrap(),
+                )));
                 assert_ne!(SetTimer(bar, POSITION_TIMER, 10, None), 0);
                 assert_ne!(SetTimer(bar, 2, 500, None), 0);
                 win_event(null_mut(), ev, search, 0, 0, 0, 0);
@@ -577,10 +728,9 @@ mod tests {
 
     #[test]
     fn a_completed_click_or_typing_between_ticks_cancels_placement() {
-        assert!(positioning_current(1000, 1035, 81, Some(81)));
-        assert!(!positioning_current(1000, 1035, 81, Some(96)));
-        assert!(!positioning_current(1000, 1035, 81, None));
-        assert!(!positioning_current(1000, 1241, 81, Some(81)));
+        assert!(positioning_current(1000, 1035, true));
+        assert!(!positioning_current(1000, 1035, false));
+        assert!(!positioning_current(1000, 1361, true));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · 1.0.17 候选版（下载链接指向已发布版本）**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 1.0.18 候选版（下载链接指向已发布版本）**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
@@ -13,7 +13,7 @@
 1. 普通安装或从旧版升级，双击 `WinRust-Dock-Setup.exe`。确认后安装到 `%LOCALAPPDATA%\WinRust\PureDock`，启动 Dock 并设置登录启动。桌面和开始菜单的应用列表都会添加 **WinRust Dock** 快捷方式。退出后可双击桌面图标，或按 **Win + R** 输入 `%LOCALAPPDATA%\WinRust\PureDock\topbar.exe` 重新打开。卸载旧版时需要管理员确认。交互安装会请求当前账户的旧版便携 Dock 退出，保留便携文件。任务栏设置窗口标题显示正在运行的版本。
 2. 默认只显示 Dock。右键 Dock 空白处，打开 **任务栏设置 → 位置与大小 → 同时显示 Windows 任务栏** 即可让两条栏共存。右键 Dock 空白处或设置齿轮，选择 **恢复 Windows 任务栏并退出**，会同时取消当前账户由安装器设置的 Dock 登录启动。只选 **退出 Dock** 则保留登录启动。
 3. 点击语言栏左侧的箭头，打开 Dock 自己的托盘面板。浅色背景上的白色图标和深色背景上的暗色图标会自动加上圆角衬底。悬停查看名称，按应用习惯单击、双击或右键操作图标，按 Esc 收起。有效缓存会直接显示。图标陆续返回时分批刷新，空结果最多自动补试一次，整轮等待预算为 2 秒。仍然为空时，可直接点击面板重试。未响应重新注册的应用可能缺席，面板也可能包含 Windows 原先固定的图标。
-4. 单按 Win 打开 Windows 原生开始菜单，再按一次收起。右键 Dock 空白处进入 **任务栏设置 → 任务栏按钮**，可选择是否显示 Windows 按钮。「菜单位置」可选「屏幕居中」（默认）或「系统默认」。打开或关闭菜单时 Dock 高度和图标大小不变。居中模式下，屏幕空间不足时菜单会适当上移。动画和阴影由 Windows 控制。切换到搜索时，Dock 会取消待执行的居中和悬停预览，暂缓更改工作区。打开开始菜单和搜索时默认保留 Dock。需要临时显示系统任务栏时，在 **位置与大小** 中开启 **打开开始菜单或搜索时切换到 Windows 任务栏**。此选项与同时显示两条栏互斥。Dock 不拦截 Win 键或组合快捷键。
+4. 单按 Win 打开 Windows 原生开始菜单，再按一次收起。右键 Dock 空白处进入 **任务栏设置 → 任务栏按钮**，可选择是否显示 Windows 按钮。「菜单位置」可选「屏幕居中」（默认）或「系统默认」。打开或关闭菜单时 Dock 高度和图标大小不变。居中模式下，移动鼠标不再取消居中。屏幕空间不足时菜单会适当上移。动画和阴影由 Windows 控制。切换到搜索时，Dock 会取消待执行的居中和悬停预览，暂缓更改工作区。打开开始菜单和搜索时默认保留 Dock。需要临时显示系统任务栏时，在 **位置与大小** 中开启 **打开开始菜单或搜索时切换到 Windows 任务栏**。此选项与同时显示两条栏互斥。Dock 不拦截 Win 键或组合快捷键。
 5. 横向玻璃 Dock 背景在 **任务栏设置 → 任务栏按钮** 中切换。自动模式在 Windows 10 使用轻量半透明背景，在 Windows 11 保留实时模糊。轻量模式保留图标放大，不创建模糊窗口，也不在后台抓取窗口画面。若背景发灰或圆弧有锯齿，可选 **兼容模糊**。该模式在本机采集并模糊背景，可能增加资源占用。
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
@@ -25,7 +25,11 @@
 
 ## Windows 11 搜索
 
-如果单击开始菜单顶部的搜索框后面板消失，按 **Win + S** 直接打开搜索。若可正常输入，可在 **任务栏设置 → 任务栏按钮 → 菜单位置** 选择 **系统默认**，对比两种位置。若退出 Dock 后按 **Win + S** 也无法输入，请参阅 [微软的 Windows 搜索故障排除指南](https://learn.microsoft.com/zh-cn/troubleshoot/windows-client/shell-experience/fix-problems-in-windows-search)。
+如果按 Win 后点顶部的「搜索应用、设置和文档」立刻关闭，请使用 **1.0.18 或更高版本的安装包**。部分旧版 WinRust 安装过独立的 rust-search，它会拦截 Windows 搜索，退出 Dock 后仍可能生效。
+
+安装器仅在旧版安装记录和当前拦截设置匹配时提供恢复选项。允许管理员请求后，选择 **是** 可解除拦截，按旧记录恢复被禁用的 Windows Search 服务，并请求本次登录中的旧搜索启动器退出。保留旧索引和原有登录启动配置。便携版及无人值守安装不执行此修复。
+
+若未出现恢复提示或问题依旧，可运行可选的 WinRust-SearchCheck.exe，在 40 秒内重复上述点击。工具只读取本机状态，在桌面生成简短报告，不收集搜索词，不上传。也可参阅 [微软的 Windows 搜索故障排除指南](https://learn.microsoft.com/zh-cn/troubleshoot/windows-client/shell-experience/fix-problems-in-windows-search)。
 
 ## 窗口切换排查
 
@@ -52,9 +56,9 @@ With the Windows taskbar hidden, either auto-hide mode lets maximized apps use t
 
 The horizontal glass Dock defaults to a lightweight translucent background on Windows 10 and live blur on Windows 11. Select **Compatible** for software blur if the system effect looks grey or has jagged edges. Software blur may use more CPU.
 
-Press Win to open Windows Start. A new click or keystroke cancels pending Start positioning. During the switch to Search, the Dock defers work-area changes and suppresses previews. The Dock stays visible at its configured size by default. On short screens, centered Start can move up to leave room for the Dock. A temporary switch to the Windows taskbar for Start and Search is available under **Position and size**. Enable the optional Windows button under **Bar settings → Buttons on the bar**. Windows handles the Win key and its shortcuts directly.
+Press Win to open Windows Start. Moving the pointer keeps Start centered. A click or keystroke cancels pending positioning. During the switch to Search, the Dock defers work-area changes and suppresses previews. The Dock stays visible at its configured size by default. On short screens, centered Start can move up to leave room for the Dock. A temporary switch to the Windows taskbar for Start and Search is available under **Position and size**. Enable the optional Windows button under **Bar settings → Buttons on the bar**. Windows handles the Win key and its shortcuts directly.
 
-[Setup](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe) installs per user, adds WinRust Dock shortcuts on the desktop and in Start, enables sign-in startup and removes the standard legacy Dock installation. Approve elevation for legacy cleanup. [Portable](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe) leaves startup entries alone. Both downloads are unsigned. Check the [hashes](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt) before running.
+[Setup](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe) installs per user, adds WinRust Dock shortcuts on the desktop and in Start, enables sign-in startup and removes the standard legacy Dock installation. Approve elevation for legacy cleanup. If an older WinRust search plugin is still blocking Windows Search, interactive setup offers to undo the verified block and restore the recorded service mode. [Portable](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe) leaves startup entries alone. Both downloads are unsigned. Check the [hashes](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt) before running.
 
 ## 开发 / Development
 
