@@ -1,6 +1,8 @@
-# WinRust Dock v1.0.18
+# WinRust Dock · versão estável v1.0.18 · candidata v1.0.19
 
 Windows 10 / 11 · x64
+
+**Desempenho (candidato 1.0.19)**. O Dock principal exibe o uso de CPU, GPU e memória e as temperaturas disponíveis a cada 2 segundos. Clique nos valores para ver o último minuto e na GPU para trocar de placa. Desative pelo botão direito e reative nas opções de botões da barra. Um traço indica dados indisponíveis. Para a temperatura da CPU, mantenha o Core Temp, Libre Hardware Monitor ou Open Hardware Monitor em execução.
 
 Dock independente para abrir aplicativos e alternar janelas. O Explorer continua gerenciando a área de trabalho. Ao sair do Dock, a barra de tarefas volta a aparecer. Para mostrar as duas barras, use “Posição e tamanho”. O instalador remove a instalação anterior do Dock e ativa o início automático. A versão portátil preserva a configuração de inicialização.
 

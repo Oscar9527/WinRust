@@ -163,6 +163,7 @@ pub(crate) fn size_name(n: u8) -> &'static str {
 pub(crate) unsafe fn relook(moved: bool) {
     let bar = BAR.load(Relaxed) as HWND;
     if bar.is_null() { return; }
+    monitor::sync(bar);
     place(bar);
     if moved {
         fs_update(bar);
@@ -399,6 +400,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 })).when(!vert()),
                 toggle(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图"), crate::opt(Opt::NoTaskView) == 0, tb(|| flip(Opt::NoTaskView))),
                 toggle(t!("Кнопки перезагрузки и выключения", "Restart and shut down buttons", ja: "再起動とシャットダウンのボタン", pt: "Botões de reiniciar e desligar", zh: "重启和关机按钮"), crate::power_shown(), tb(|| crate::set_power_shown(!crate::power_shown()))),
+                toggle(performance::title(), opt(Opt::NoPerformance) == 0, tb(|| flip(Opt::NoPerformance))).hint(t!("CPU, GPU и память", "CPU, GPU and memory on the bar", ja: "CPU・GPU・メモリをバーに表示", pt: "CPU, GPU e memória na barra", zh: "在栏内显示 CPU、GPU 和内存，点击展开详情")),
                 toggle(t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘"), crate::opt(Opt::Keyboard) != 0, tb(|| flip(Opt::Keyboard))),
                 // this window stays one right click on the bar away
                 toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开")),
@@ -1098,6 +1100,28 @@ mod tests {
                 SendMessageW(h, WM_LBUTTONUP, 0, ((y << 16) | x) as isize);
                 UpdateWindow(h);
             };
+            // Monitor and tray hitboxes must touch without overlapping, both
+            // with ordinary layout and with the hover wave shifted right.
+            let l = bar_layout(h);
+            let (pl, pt, _, _) = dock_pad();
+            let y = pt + bar_h() / 2;
+            assert!(l.perf.1 - l.perf.0 <= monitor::width());
+            assert!(l.perf.0 >= l.gear_x + sc(GEAR_X.1));
+            let wide = layout(sc(1320));
+            assert_eq!(wide.perf.1 - wide.perf.0, monitor::width());
+            assert!(l.perf.1 > l.perf.0);
+            assert_eq!(crate::hit(h, pl + l.perf.0, y), PERFORMANCE);
+            assert_eq!(crate::hit(h, pl + l.perf.1 - 1, y), PERFORMANCE);
+            assert_eq!(crate::hit(h, pl + l.perf.1, y), LANG);
+            LAST_WAVE.set(Some((0.0, 9.0, Vec::new())));
+            assert_eq!(crate::hit(h, pl + l.perf.1 + 8, y), PERFORMANCE);
+            assert_eq!(crate::hit(h, pl + l.perf.1 + 9, y), LANG);
+            LAST_WAVE.set(None);
+            set_opt(Opt::NoPerformance, 1);
+            assert_eq!(monitor::width(), 0);
+            let hidden = bar_layout(h);
+            assert_eq!(hidden.perf.0, hidden.sys.0);
+            set_opt(Opt::NoPerformance, 0);
             draw(2);
             click(Hit::Row(2));
             assert_eq!((opt(Opt::StartTaskbar), opt(Opt::ShowWindowsBar)), (1, 0));

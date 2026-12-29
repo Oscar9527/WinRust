@@ -1,12 +1,14 @@
 // Dock flyouts for Wi-Fi, volume, battery, brightness and calendar.
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 use super::*;
+pub(crate) mod performance_panel;
 use std::{
     sync::atomic::{AtomicI32, Ordering::Relaxed},
 };
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
+    Performance,
     Quick,
     Audio,
     Wifi,
@@ -16,6 +18,7 @@ pub enum Kind {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
+    Monitor(performance_panel::Action),
     VolSlide,
     BrightSlide,
     Mute,
@@ -836,6 +839,7 @@ fn audio_rows_h() -> i32 {
 
 fn size(k: Kind) -> (i32, i32) {
     match k {
+        Kind::Performance => performance_panel::SIZE,
         Kind::Quick => (QUICK_W, SL_TOP + 20 + SL_ROW * sliders() + MEDIA_H + 16),
         Kind::Audio => (QUICK_W, audio_rows_h()),
         Kind::Cal => (330, CAL_H + NOTES_H),
@@ -1067,6 +1071,7 @@ fn more(tile: u8) -> Option<Act> {
 fn rects(k: Kind) -> Vec<(RECT, Act)> {
     let (w, h) = size(k);
     match k {
+        Kind::Performance => performance_panel::controls(),
         Kind::Quick => {
             let mut v = vec![];
             for i in 0..TILES {
@@ -1197,6 +1202,10 @@ const MHEAD_H: i32 = 58;
 /// Menu flyout above the bar, centered on screen x `cx`. `pick` gets the index of the chosen item (not called on cancel).
 /// A right click while a menu is open replaces it.
 pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items: Vec<MItem>, pick: impl FnOnce(usize) + 'static) {
+    menu_with_backdrop(cx, head, items, true, pick);
+}
+
+fn menu_with_backdrop(cx: i32, head: Option<(HICON, &'static str, String, String)>, items: Vec<MItem>, capture: bool, pick: impl FnOnce(usize) + 'static) {
     if is_open(Kind::Menu) {
         close_now();
     }
@@ -1205,7 +1214,7 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     MPICK.set(Some(Box::new(pick)));
     MKEYS.set((String::new(), &[]));
     MENU_X.set(if vert() { cx } else { cx - sc(MW) / 2 }); // along a side bar it holds the anchor y
-    toggle(Kind::Menu);
+    toggle_with_backdrop(Kind::Menu, capture);
 }
 
 /// Letters that pick an item of the menu just opened, by its index ("" = none, two letters = typed one after the other).
@@ -1286,7 +1295,7 @@ pub fn context_menu(x: i32) {
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
     let h = FH.replace(null_mut());
-    FLY.set(None);
+    if FLY.replace(None) == Some(Kind::Performance) { unsafe { performance_panel::stop(h); } }
     if h.is_null() {
         return;
     }
@@ -1417,6 +1426,10 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
 }
 
 pub fn toggle(k: Kind) {
+    toggle_with_backdrop(k, k != Kind::Performance);
+}
+
+fn toggle_with_backdrop(k: Kind, capture: bool) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
@@ -1480,7 +1493,15 @@ pub fn toggle(k: Kind) {
         T0.set(now_ms());
         let glass_mode = fly_glass();
         if glass_mode {
-            capture_fly_backdrop(win_x, win_y, win_w, win_h);
+            if !capture {
+                // A pinned panel outlives the windows underneath it. Use the
+                // translucent shell without PrintWindow or a wallpaper cache.
+                FLY_BG.set(None);
+                FLY_DARK_BG.set(false);
+                FLY_BG_REV.set(FLY_BG_REV.get().wrapping_add(1).max(1));
+            } else {
+                capture_fly_backdrop(win_x, win_y, win_w, win_h);
+            }
             FLY_ALPHA.set(if PREVIEW.load(Relaxed) { 255 } else { 16 });
         }
         let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, win_x, win_y + lift, win_w, win_h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
@@ -1493,6 +1514,7 @@ pub fn toggle(k: Kind) {
         }
         FH.set(hw);
         FLY.set(Some(k));
+        if k == Kind::Performance { performance_panel::start(hw); }
         if glass_mode {
             paint_hwnd_dib(hw, k);
             FLY_DIB.with_borrow(|fd| {
@@ -1502,7 +1524,7 @@ pub fn toggle(k: Kind) {
         T0.set(now_ms());
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
-        SetTimer(hw, 1, 1000, None);
+        if k != Kind::Performance { SetTimer(hw, 1, 1000, None); }
         if SetTimer(hw, 3, 15, None) == 0 { T0.set(now_ms().saturating_sub(220)); anim_step(hw); }
     }
 }
@@ -1533,6 +1555,7 @@ unsafe fn wifi_radio_wlan(on: bool) {
 
 unsafe fn run_act(a: Act, rect: RECT, x: i32) {
     match a {
+        Act::Monitor(action) => performance_panel::activate(action),
         Act::VolSlide | Act::BrightSlide => {
             DRAG.set(if a == Act::VolSlide { 1 } else { 2 });
             SetCapture(FH.get());
@@ -1843,6 +1866,7 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
     let (vol, muted) = VOL.get();
 
     match k {
+        Kind::Performance => performance_panel::draw(dc, pad),
         Kind::Quick => {
             let rs = rects(k);
             // Compact header: title + optional battery pill + circular Settings button
@@ -2511,13 +2535,18 @@ pub(crate) unsafe fn dump_fly_bmp(kind_name: &str, dark: bool, out_path: &str) -
     }
     let _fg = ForceGuard(FORCE_GLASS.replace(true));
     let k = match kind_name {
+        "performance" => Kind::Performance,
         "audio" => Kind::Audio,
         _ => Kind::Quick,
     };
-    read_brightness();
-    read_nets();
-    crate::quick::refresh();
-    AUDIO_OUTS.set(list_audio_outputs());
+    if k == Kind::Performance {
+        performance_panel::prepare_dump();
+    } else {
+        read_brightness();
+        read_nets();
+        crate::quick::refresh();
+        AUDIO_OUTS.set(list_audio_outputs());
+    }
     let (win_w, win_h) = win_dims(k);
     FIN.set((100, 100));
     FLY_ALPHA.set(255);
@@ -2632,7 +2661,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             place_ime(hw);
             return DefWindowProcW(hw, msg, wp, lp);
         }
-        WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
+        WM_DESTROY if k == Kind::Performance => {
+            // Alt+F4 can bypass close() entirely.
+            performance_panel::stop(hw);
+            FH.set(null_mut());
+            FLY.set(None);
+        }
+        performance::UPDATED if k == Kind::Performance => performance_panel::updated(hw),
+        WM_TIMER if k == Kind::Performance && wp != 2 => performance_panel::timer(hw, wp),
+        WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) && !(k == Kind::Performance && performance_panel::pinned()) => {
             DEACT.set((Some(k), now_ms()));
             close();
         }

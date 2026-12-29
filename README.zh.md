@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · v1.0.18**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 正式版 v1.0.18 · 候选版 v1.0.19**　[项目首页](README.md) · [English](README.md#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
@@ -18,6 +18,14 @@
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
+
+## 性能监视器（1.0.19 候选版）
+
+默认在主屏 Dock 的托盘和语言栏之间显示 CPU、GPU 的占用率和温度，以及内存占用率。每 2 秒刷新，空间不足时精简列数。**单击读数**查看最近一分钟的趋势、设备名称和内存用量。点击 GPU 区域可在多张显卡间切换，底栏同步显示所选显卡。选择「固定」可在切换应用时保留详情。
+
+- 再次单击读数、按 Esc 或点击 × 可收起详情，底栏继续更新。右键读数，选择 **关闭性能监视器** 可移除读数并停止监视器采样。在 **任务栏设置 → 任务栏按钮 → 性能监视器** 中可重新开启。原有的 CPU 和内存小组件仍各自独立。
+- 「—」表示正在取得初始样本或数据不可用。CPU 占用率和温度独立采集。温度可从正在运行的 Core Temp 共享内存或 Libre Hardware Monitor、Open Hardware Monitor 的 WMI 接口读取。Dock 不安装传感器驱动。GPU 占用率取该显卡最繁忙的引擎，温度取自显卡驱动，部分机型不提供。
+- 底栏与详情共用一组采样。两者都隐藏时暂停采样。关闭功能不会影响其他小组件。
 
 ## 自动隐藏与最大化
 

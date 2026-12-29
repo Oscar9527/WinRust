@@ -28,10 +28,12 @@ mod dock_blur;
 mod native_glass;
 mod native_taskbar;
 mod overflow;
+mod performance;
 mod win_reveal;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
+use fly::performance_panel as monitor;
 mod quick;
 mod tray;
 mod tray_contrast;
@@ -358,6 +360,7 @@ unsafe fn bar_x_w() -> (i32, i32) {
             + sc(32) * power_keys().len() as i32
             + sc(4)
             + sys_w()
+            + monitor::width()
             + widgets::width()
             + sc(24) * tray_count() as i32
             + sc(8);
@@ -400,6 +403,7 @@ const GEAR: i32 = -12; // the gear at the left end: the bar's settings window
 const GEAR_X: (i32, i32) = (6, 36); // its left edge and width, before scaling (sc() is applied where used)
 const POW_R: i32 = -15; // Restart button next to the clock (#173)
 const POW_S: i32 = -16; // Shut down button
+const PERFORMANCE: i32 = -18;
 const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
@@ -472,8 +476,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar }
-pub(crate) const OPTS: [(Opt, &str); 24] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar, NoPerformance }
+pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -498,6 +502,7 @@ pub(crate) const OPTS: [(Opt, &str); 24] = [
     (Opt::SystemStartPosition, "topbar-system-start-position.txt"),
     (Opt::GlassMode, "topbar-glass-mode.txt"),
     (Opt::StartTaskbar, "topbar-start-taskbar.txt"),
+    (Opt::NoPerformance, "topbar-no-performance.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -909,6 +914,7 @@ unsafe fn tip_text(h: i32) -> String {
         TASKVIEW => t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas").into(),
         POW_R => t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启").into(),
         POW_S => t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机").into(),
+        PERFORMANCE => performance::title().into(),
         KEYB => t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘").into(),
         0 => "Start".into(),
         TAPP => t!("Скрытые значки", "Hidden icons", ja: "隠れているインジケーター", pt: "Ícones ocultos", zh: "显示隐藏的图标").into(),
@@ -2459,6 +2465,7 @@ struct Layout {
     apps: (i32, i32),
     sys: (i32, i32),
     lead: i32, // how many slots the row gives to search and Task View
+    perf: (i32, i32),
     wid: (i32, i32), // the mods' widgets, between the tray icons and the system group
     clock: (i32, i32),
 }
@@ -2597,14 +2604,19 @@ fn layout(w: i32) -> Layout {
     let clock = (w - sc(6) - end_pad - clock_w(), w - sc(6) - end_pad);
     let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
-    let wid = (sys.0 - widgets::width(), sys.0);
-    let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
-    let right_edge = apps.0 - sc(8); // keep the button group clear of the tray on the right
+    let widget_width = widgets::width();
+    let tray_width = sc(24) * tray_count() as i32;
     let gear_w = if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
     let left_start = sc(GEAR_X.0) + end_pad;
     let btns_len = primary_n().saturating_sub(first_button()) as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
+    let min_buttons = (total_n * (sc(16) + gap) - gap).max(0);
+    let room = sys.0 - widget_width - tray_width - sc(8) - left_start - gear_w - min_buttons;
+    let perf = (sys.0 - monitor::fitted_width(room), sys.0);
+    let wid = (perf.0 - widget_width, perf.0);
+    let apps = (wid.0 - tray_width, wid.0);
+    let right_edge = apps.0 - sc(8); // keep the button group clear of the tray on the right
     let bw = button_width(
         right_edge - left_start - gear_w,
         total_n,
@@ -2623,7 +2635,7 @@ fn layout(w: i32) -> Layout {
         (w - group_w) / 2
     };
     let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
-    Layout { lead, gear_x, x0, bw, gap, power, apps, sys, wid, clock }
+    Layout { lead, gear_x, x0, bw, gap, power, apps, sys, perf, wid, clock }
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -2664,6 +2676,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
                     let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
                     return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
                 }
+                if rx >= l.perf.0 { return PERFORMANCE; }
                 if rx >= l.wid.0 { return NONE; }
                 if rx >= l.apps.0 { return TAPP + (rx - l.apps.0) / sc(24); }
                 let kx = lx + ldx;
@@ -2696,6 +2709,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
         return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
     }
+    if x >= l.perf.0 { return PERFORMANCE; }
     if x >= l.wid.0 {
         return NONE; // a widget is text only
     }
@@ -3053,6 +3067,7 @@ unsafe fn bar_step(hwnd: HWND) {
     BAR_P.set(p);
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
+        monitor::sync(hwnd);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if glass() {
             sync_live_capture_state(hwnd, true);
@@ -3146,7 +3161,7 @@ fn is_non_fullscreen_class(cls: &str) -> bool {
 
 /// The monitor the foreground window covers whole, if it covers one.
 unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
-    if fly::any_open() {
+    if fly::any_open() && !monitor::pinned() {
         return None;
     }
     let fg = GetForegroundWindow();
@@ -3292,7 +3307,7 @@ fn pointer_over_bar(pt_x: i32, pt_y: i32, sw: i32, sh: i32, is_vert: bool, is_le
 }
 
 unsafe fn bar_covered(hwnd: HWND) -> bool {
-    if fly::any_open() {
+    if fly::any_open() && !monitor::pinned() {
         return false;
     }
     let fg = GetForegroundWindow();
@@ -3402,7 +3417,7 @@ unsafe fn fs_update(hwnd: HWND) {
         i18n::style::AutoHide::Always => true,
         i18n::style::AutoHide::Smart => covered,
     };
-    if reveal || fs || !want_auto || fly::any_open() || pointer_over_dock() || tray_in_use() {
+    if reveal || fs || !want_auto || (fly::any_open() && !monitor::pinned()) || pointer_over_dock() || tray_in_use() {
         DESK_T.set(now);
     }
     let delay = match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
@@ -6195,6 +6210,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         }
     });
 
+    monitor::paint_bar(dc, cell(l.perf.0, l.perf.1 - l.perf.0), hot);
     paint_power(dc, &l, hot, f_glyph, cell);
     glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = cell(l.sys.0 + sc(SYS_LANG + 2), l.sys.1 - l.sys.0 - sc(SYS_LANG + 2));
@@ -6656,6 +6672,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     });
 
     widgets::paint(dc, ox + l.wid.0 + right_dx, top, bot);
+    monitor::paint_bar(dc, rcell(l.perf.0, l.perf.1 - l.perf.0), hot);
     // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
     paint_power(dc, &l, hot, f_glyph, rcell);
     let sys_x = l.sys.0;
@@ -7648,6 +7665,8 @@ unsafe fn click_from(h: i32, left: bool, mid: bool, pressed_foreground: HWND) {
         SHOWDESK if LEGACY_TASKBAR && left => winrust_common::desktop::toggle(),
         POW_R | POW_S if left => power_click(h),
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
+        PERFORMANCE if left => fly::toggle_click(fly::Kind::Performance),
+        PERFORMANCE if !mid => monitor::menu_at(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), PERFORMANCE)),
         KEYB if left => fly::touch_keyboard(),
         GEAR => bar_settings(),
         TAPP..=-900 => {
@@ -7743,6 +7762,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
+        PERFORMANCE => (l.perf.0 + l.perf.1) / 2,
         POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         LANG => l.sys.0 + sc(21),
         WIFI_I => l.sys.0 + sc(58),
@@ -7945,6 +7965,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }
+        performance::UPDATED => monitor::updated(hwnd),
+        WM_TIMER if monitor::is_timer(wp) => monitor::timer(hwnd, wp),
         WM_TIMER if wp == app_click::TIMER => app_click::check(hwnd),
         WM_TIMER if wp == overflow::REDRAW => overflow::redraw(hwnd),
         WM_TIMER if wp == overflow::TIMER => overflow::tick(hwnd),
@@ -7963,6 +7985,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             hide_taskbar_if_shown();
             if work_area_drifted() && (!LEGACY_TASKBAR || may_fix_drift()) { place(hwnd); }
             refresh_status();
+            monitor::sync(hwnd);
             if widgets::poll() {
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window
                 let bar = BAR.load(Relaxed) as HWND;
@@ -8188,6 +8211,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_DESTROY => {
+            monitor::shutdown(hwnd);
             RemovePropW(hwnd, wide(DOCK_READY).as_ptr());
             app_click::cancel();
             win_reveal::restore(hwnd, true);
@@ -8279,6 +8303,7 @@ fn main() {
             fly::PREVIEW.store(true, Relaxed);
             let kind = match p.as_str() {
                 "wifi" => fly::Kind::Wifi,
+                "performance" => fly::Kind::Performance,
                 _ => fly::Kind::Quick,
             };
             fly::toggle(kind);
@@ -8379,6 +8404,7 @@ fn main() {
         BAR.store(hwnd as isize, Relaxed);
         sync_dock_size(hwnd);
         if LEGACY_TASKBAR { announce(); }
+        monitor::sync(hwnd);
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         if LEGACY_TASKBAR { hist::init(hwnd); }
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
