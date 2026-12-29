@@ -74,7 +74,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                         if (n == "explorer.exe" && own_icon(&guid)) || n == "topbar.exe" || (LEGACY_TASKBAR && n == "onedrive.exe" && hide_onedrive()) {
                             return; // the system's own icons are drawn by the bar itself
                         }
-                        t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), cb: 0, ver: 0, hidden: false, tip: String::new(), key: n.to_string() });
+                        t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), tone: Cell::new(None), cb: 0, ver: 0, hidden: false, tip: String::new(), key: n.to_string() });
                         t.len() - 1
                     }
                 };
@@ -96,6 +96,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) {
                             DestroyIcon(x.icon);
                         }
                         x.icon = ic;
+                        x.tone.set(None);
                     }
                 }
                 if flags & 4 != 0 {
@@ -292,6 +293,12 @@ mod tests {
             send(&packet);
             assert_eq!(over_idx(), [0]);
             assert_eq!(tray_count(), 1);
+            TAPPS.with_borrow(|items| items[0].tone.set(Some(tray_contrast::Tone::Light)));
+            packet[1] = 1;
+            packet[5] = 2;
+            packet[7] = LoadIconW(null_mut(), IDI_WARNING) as usize as u32;
+            send(&packet);
+            assert!(TAPPS.with_borrow(|items| items[0].tone.get().is_none()));
             packet[1] = 4;
             packet[202] = 4;
             send(&packet);

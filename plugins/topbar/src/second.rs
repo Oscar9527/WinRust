@@ -342,7 +342,7 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, pal().hover, sc(8));
             }
             let s = sc(16);
-            DrawIconEx(dc, r.left + (sc(TRAY_W) - s) / 2, mid - s / 2, t[i].icon, s, s, 0, null_mut(), DI_NORMAL);
+            tray_contrast::draw(dc, &t[i], r.left + (sc(TRAY_W) - s) / 2, mid - s / 2, s, if hot == TAPP + k as i32 { pal().hover } else { pal().bg }, sc(2));
         }
     });
 

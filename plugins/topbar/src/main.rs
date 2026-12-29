@@ -34,6 +34,7 @@ mod hist;
 mod fly;
 mod quick;
 mod tray;
+mod tray_contrast;
 mod status;
 mod run;
 mod shot;
@@ -449,6 +450,7 @@ struct TIcon {
     uid: u32,
     guid: [u8; 16], // zero unless the app identifies the icon by GUID
     icon: HICON,    // our own copy
+    tone: Cell<Option<tray_contrast::Tone>>,
     cb: u32,        // uCallbackMessage
     ver: u32,       // NIM_SETVERSION value; >= 4 means the NOTIFYICON_VERSION_4 message format
     hidden: bool,
@@ -781,7 +783,8 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                     if !ti.icon.is_null() {
                         // 16 logical px, the small-icon size apps make theirs for: any other size gets resampled and blurs
-                        DrawIconEx(dc, x + sc(19) - sc(16) / 2, y + sc(18) - sc(16) / 2, ti.icon, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
+                        let bg = if FHOT.get() == n as i32 { pal().hover } else { pal().bg };
+                        tray_contrast::draw(dc, ti, x + sc(19) - sc(16) / 2, y + sc(18) - sc(16) / 2, sc(16), bg, sc(4));
                     }
                 }
             });
@@ -3246,8 +3249,10 @@ unsafe fn fs_settled(now_fs: bool) -> bool {
 /// window" mode that keeps its caption style while sized to the monitor (SDL, GLFW, Dota 2 and others) is. Such a window
 /// can sit a pixel past the monitor edge (Minecraft: 1921 wide on a 1920 monitor), so it has to "cover", not "equal".
 fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
-    if caption && zoomed {
-        return false; // a framed maximized window: not a game (#88)
+    if zoomed {
+        // A maximized app with a custom title bar can now occupy the full
+        // monitor too. Keep edge reveal available for those windows.
+        return false;
     }
     if caption && (r.left < m.left - 1 || r.top < m.top - 1) {
         return false; // its border overhangs: a framed window sized like a maximized one (Firefox after restore, #237)
@@ -6180,7 +6185,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(y, sc(24)), pal().bg, pal().hover, sc(8));
             if !ti.icon.is_null() {
                 let size = icon_sc(16);
-                draw_icon(dc, cx - size / 2, y + (sc(24) - size) / 2, ti.icon, size);
+                tray_contrast::draw(dc, ti, cx - size / 2, y + (sc(24) - size) / 2, size, tray_contrast::bar_bg(), sc(2));
             }
         }
     });
@@ -6640,7 +6645,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
             glow(dc, TAPP + i as i32, hot == TAPP + i as i32, rcell(x, sc(24)), pal().bg, pal().hover, sc(8));
             if !ti.icon.is_null() {
                 let size = icon_sc(16);
-                draw_icon(dc, ox + x + right_dx + (sc(24) - size) / 2, mid - size / 2, ti.icon, size);
+                tray_contrast::draw(dc, ti, ox + x + right_dx + (sc(24) - size) / 2, mid - size / 2, size, tray_contrast::bar_bg(), sc(2));
             }
         }
     });
@@ -8222,7 +8227,7 @@ fn main() {
     unsafe {
         if native_taskbar::guard_mode() { return; }
         if std::env::args().any(|a| a == "--restore") {
-            if !LEGACY_TASKBAR { native_taskbar::restore(0); return; }
+            if !LEGACY_TASKBAR { SetProcessDPIAware(); native_taskbar::restore(0); return; }
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // a killed bar's reserved strip
@@ -8694,6 +8699,7 @@ mod tests {
         assert!(covers_monitor(RECT { left: 0, top: 0, right: 1921, bottom: 1080 }, m, true, false));
         assert!(!covers_monitor(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, m, true, true)); // framed maximized window (#88)
         assert!(!covers_monitor(m, m, true, true)); // a maximized window is never a game
+        assert!(!covers_monitor(m, m, false, true)); // maximized with a custom title bar
         assert!(!covers_monitor(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, m, true, false)); // same, IsZoomed false (#237)
         assert!(!covers_monitor(RECT { left: 0, top: 0, right: 1920, bottom: 1032 }, m, false, false)); // leaves the bar's strip
     }

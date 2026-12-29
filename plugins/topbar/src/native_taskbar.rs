@@ -1,6 +1,8 @@
 //! Manage Explorer taskbar visibility. Never modify the
-//! user's autohide setting, register an appbar or move application windows.
+//! user's autohide setting or register an appbar. See work_area for the
+//! temporary reservation change while the Dock auto-hides.
 use super::*;
+mod work_area;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 const MARK: &str = "WinRust.Dock.HiddenBy";
@@ -35,6 +37,7 @@ pub(super) unsafe fn guard_mode() -> bool {
             WaitForSingleObject(process, u32::MAX);
             CloseHandle(process);
         }
+        SetProcessDPIAware();
         restore(pid);
     }
     true
@@ -64,6 +67,7 @@ fn guard_ready() -> bool {
 unsafe fn show(h: HWND, mark: &[u16], pid: u32) {
     let owner = GetPropW(h, mark.as_ptr()) as usize as u32;
     if owner != 0 && (pid == 0 || owner == pid) {
+        work_area::sync(h, false);
         RemovePropW(h, mark.as_ptr());
         ShowWindowAsync(h, SW_SHOWNA);
     }
@@ -215,6 +219,7 @@ pub(super) unsafe fn sync() {
     let key = wide(MARK);
     let pid = std::process::id();
     let visible = opt(Opt::ShowWindowsBar) != 0;
+    let overlay = !visible && i18n::style::autohide();
     let primary = find_other("Shell_TrayWnd");
     let mut edges = Vec::new();
     let mut deferred = false;
@@ -225,6 +230,11 @@ pub(super) unsafe fn sync() {
         }
         let owned = GetPropW(h, key.as_ptr()) as usize == pid as usize;
         let shown = IsWindowVisible(h) != 0;
+        // Only the configured mode matters. Hover, Start and the slide
+        // animation must never resize maximized windows on every reveal.
+        if owned && !overlay {
+            work_area::sync(h, false);
+        }
         if REQUESTED.get() && handoff_enabled() {
             if owned && !shown {
                 visibility_without_activation(h, true);
@@ -240,6 +250,11 @@ pub(super) unsafe fn sync() {
         let mut r = RECT::default();
         if GetWindowRect(h, &mut r) != 0 {
             edges.push((r.left, r.top, r.right, r.bottom));
+        }
+        if overlay && !shown {
+            // The asynchronous hide has completed, and the watchdog can
+            // restore both the taskbar and the edge if this process dies.
+            work_area::sync(h, true);
         }
         if shown {
             if handoff_enabled() && win_reveal::defer_taskbar_hide() {
