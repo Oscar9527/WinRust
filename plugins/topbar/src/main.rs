@@ -3483,7 +3483,7 @@ unsafe fn is_bar_buried(hwnd: HWND) -> bool {
 
 /// A bar that should be on screen but is hidden, buried, off its edge or missing an ULW surface is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if native_taskbar::yielded() { return; }
+    if native_taskbar::yielded() || win_reveal::protect_shell() { return; }
     if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) {
         return;
     }
@@ -6010,6 +6010,11 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     if ev == 0x8001 {
         EXE_CACHE.with_borrow_mut(|m| m.remove(&(w as usize)));
     }
+    // A SearchHost CoreWindow can start monitor-sized and would otherwise
+    // be discarded by the task-switcher filter before Search gets focus.
+    if !LEGACY_TASKBAR && matches!(ev, 0x8002 | 0x8018) && GetAncestor(w, GA_PARENT) == GetDesktopWindow() {
+        win_reveal::showing(bar, w);
+    }
     if !matches!(ev, 0x0003 | 0x8001) && is_task_view_or_switcher_window(w) {
         return;
     }
@@ -6020,9 +6025,6 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     }
     let known = || BTNS.with_borrow(|b| b.iter().any(|b| b.wins.contains(&w)));
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
-    if !LEGACY_TASKBAR && matches!(ev, 0x8002 | 0x8018) && top() {
-        win_reveal::showing(bar, w);
-    }
     let relevant = match ev {
         0x0003 => {
             APP_FG.set(w); // the foreground hook skips this process
@@ -7854,7 +7856,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
             let h = HOT.get();
-            if h != NONE && !fly::any_open() && !win_reveal::panel_foreground() {
+            if h != NONE && !fly::any_open() && !win_reveal::protect_shell() {
                 let cx = tip_cx(&bar_layout(hwnd), h);
                 // an app button with windows shows their live previews (#92), anything else its tip
                 if !thumbs::show_preview(h, cx) {

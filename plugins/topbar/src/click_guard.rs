@@ -109,7 +109,7 @@ pub(super) unsafe fn dispatch(m: &MSG) -> bool {
     true
 }
 
-fn input_time() -> Option<u32> {
+pub(super) fn input_time() -> Option<u32> {
     let mut info = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,

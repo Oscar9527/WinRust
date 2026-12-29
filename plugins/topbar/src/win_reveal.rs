@@ -6,8 +6,9 @@ thread_local! {
     static SAMPLE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
     static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
-    static POSITION: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
+    static POSITION: Cell<Option<(HWND, u64, u32)>> = const { Cell::new(None) };
     static SEARCH_PENDING: Cell<u64> = const { Cell::new(0) };
+    static SEARCH_FOCUS: Cell<Option<u64>> = const { Cell::new(None) };
     static GRACE_UNTIL: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -15,12 +16,40 @@ fn shell_busy(active: bool, now: u64, until: u64, mouse_down: bool) -> bool {
     active || now < until || mouse_down
 }
 
+// The foreground can briefly be the desktop between the two shell hosts.
+// Do not disturb the work area, recover Z-order or open a hover preview in
+// this gap. This guard does not make either taskbar visible.
+fn protected_until() -> u64 {
+    GRACE_UNTIL.get().max(SEARCH_PENDING.get())
+}
+
+unsafe fn pointer_down() -> bool {
+    GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+}
+
+pub(super) unsafe fn protect_shell() -> bool {
+    !START.get().is_null() || now_ms() < protected_until() || panel_foreground()
+}
+
 pub(super) unsafe fn defer_taskbar_hide() -> bool {
     shell_busy(
         !START.get().is_null() || panel_foreground(),
         now_ms(),
-        GRACE_UNTIL.get().max(SEARCH_PENDING.get()),
-        GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0,
+        protected_until(),
+        pointer_down(),
+    )
+}
+
+// In Dock-only mode keep the native bar hidden on Win, as before. Hold
+// visibility changes during a click, a focus gap or Search itself even
+// when the optional switch to the Windows taskbar is disabled.
+pub(super) unsafe fn search_busy() -> bool {
+    shell_busy(
+        SEARCH_FOCUS.get().is_some()
+            || kind(&exe_of(GetForegroundWindow())) == Some(ShellPanel::Search),
+        now_ms(),
+        protected_until(),
+        pointer_down(),
     )
 }
 
@@ -50,15 +79,14 @@ fn can_center(host: Option<ShellPanel>, pending: bool) -> bool {
     !pending && matches!(host, Some(ShellPanel::Start | ShellPanel::LegacySearch))
 }
 
-// A SearchHost show/uncloak may precede its foreground event. Cancel any
-// outstanding positioning immediately, even if Start still has focus.
+// Early SHOW/UNCLOAKED can be empty, monitor-sized or still clipped.
+// Neither visibility nor final bounds are prerequisites for cancellation.
 pub(super) unsafe fn showing(bar: HWND, window: HWND) {
     let now = now_ms();
     if START.get() == window
         || (START.get().is_null() && now >= GRACE_UNTIL.get())
         || now < SEARCH_PENDING.get()
         || kind(&exe_of(window)) != Some(ShellPanel::Search)
-        || panel_bounds(window).is_none()
     {
         return;
     }
@@ -69,7 +97,29 @@ unsafe fn begin_search(bar: HWND, now: u64) {
     SEARCH_PENDING.set(now + 1500);
     POSITION.set(None);
     KillTimer(bar, POSITION_TIMER);
+    // A pending click, flyout receiver or timer from the old foreground
+    // must not outlive the switch to the search input.
+    app_click::cancel();
+    overflow::cancel_if_loading();
+    hide_tip(bar);
+    thumbs::hide_preview();
     click_status::event("shell-search-show");
+}
+
+fn track_search(host: Option<ShellPanel>, now: u64) {
+    if host == Some(ShellPanel::Search) {
+        SEARCH_PENDING.set(0);
+        if SEARCH_FOCUS.get().is_none() {
+            SEARCH_FOCUS.set(Some(now));
+            click_status::event("shell-search-foreground");
+        }
+    } else if let Some(first) = SEARCH_FOCUS.take() {
+        // A momentary return to Start must not schedule another move.
+        SEARCH_PENDING.set(now + 600);
+        if now.saturating_sub(first) < 1000 {
+            click_status::event("shell-search-focus-lost-early");
+        }
+    }
 }
 
 pub(super) const MENU_TIMER: usize = 42;
@@ -283,25 +333,28 @@ fn centered(area: RECT, w: i32, h: i32, dock: Option<RECT>) -> Option<(i32, i32)
     Some((x, y))
 }
 
+fn positioning_current(started: u64, now: u64, input: u32, latest: Option<u32>) -> bool {
+    now.saturating_sub(started) <= 240 && latest == Some(input)
+}
+
 // One placement per opening. Windows owns the transition. Never animate
 // a foreign window or move it under an in-progress pointer gesture.
 pub(super) unsafe fn position(bar: HWND) {
     KillTimer(bar, POSITION_TIMER);
-    let Some((fg, started)) = POSITION.take() else {
+    let Some((fg, started, input)) = POSITION.take() else {
         return;
     };
     if GetForegroundWindow() != fg
         || !can_center(kind(&exe_of(fg)), now_ms() < SEARCH_PENDING.get())
         || opt(Opt::SystemStartPosition) != 0
-        || now_ms().saturating_sub(started) > 240
-        || GetAsyncKeyState(VK_LBUTTON as i32) < 0
-        || GetAsyncKeyState(VK_RBUTTON as i32) < 0
+        || !positioning_current(started, now_ms(), input, click_guard::input_time())
+        || pointer_down()
     {
         return;
     }
     let Some((panel, r)) = visible_panel(fg) else {
         if SetTimer(bar, POSITION_TIMER, 20, None) != 0 {
-            POSITION.set(Some((fg, started)));
+            POSITION.set(Some((fg, started, input)));
         }
         return;
     };
@@ -344,8 +397,8 @@ pub(super) unsafe fn position(bar: HWND) {
     if (x, y) != (r.left, r.top)
         && GetForegroundWindow() == fg
         && now_ms() >= SEARCH_PENDING.get()
-        && GetAsyncKeyState(VK_LBUTTON as i32) >= 0
-        && GetAsyncKeyState(VK_RBUTTON as i32) >= 0
+        && positioning_current(started, now_ms(), input, click_guard::input_time())
+        && !pointer_down()
     {
         move_panel(
             panel,
@@ -381,19 +434,22 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
     if !bar.is_null() && previous != panel {
         KillTimer(bar, POSITION_TIMER);
         POSITION.set(None);
+        track_search(host, now_ms());
         if open {
             KillTimer(bar, RESTORE_TIMER);
-            if host == Some(ShellPanel::Search) {
-                SEARCH_PENDING.set(0);
-                click_status::event("shell-search-foreground");
-            } else if host == Some(ShellPanel::Start) {
+            if host == Some(ShellPanel::Start) {
                 click_status::event("shell-start-foreground");
             }
             if can_center(host, now_ms() < SEARCH_PENDING.get())
                 && opt(Opt::SystemStartPosition) == 0
-                && SetTimer(bar, POSITION_TIMER, 35, None) != 0
             {
-                POSITION.set(Some((panel, now_ms())));
+                // A full click can land between timer ticks. Do not move
+                // Start after the user has already interacted with it.
+                if let Some(input) = click_guard::input_time() {
+                    if SetTimer(bar, POSITION_TIMER, 35, None) != 0 {
+                        POSITION.set(Some((panel, now_ms(), input)));
+                    }
+                }
             }
         } else if MOVED.with_borrow(|v| !v.is_empty()) {
             SetTimer(bar, RESTORE_TIMER, 650, None);
@@ -446,19 +502,106 @@ mod tests {
                 null(),
             );
             assert!(!bar.is_null());
-            let now = now_ms();
+            // Exercise the actual event filter without touching either shell
+            // process. Register the window class only in the test process.
+            let class = wide("Windows.UI.Core.CoreWindow");
+            let module = GetModuleHandleW(null());
+            let atom = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: module,
+                lpszClassName: class.as_ptr(),
+                ..zeroed()
+            });
+            assert_ne!(atom, 0);
+            let search = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            );
+            assert!(!search.is_null());
             let before = GetForegroundWindow();
-            POSITION.set(Some((bar, now)));
-            assert_ne!(SetTimer(bar, POSITION_TIMER, 10, None), 0);
-            begin_search(bar, now);
-            assert!(POSITION.get().is_none());
-            assert!(defer_taskbar_hide());
-            // KillTimer does not withdraw an already posted WM_TIMER.
-            position(bar);
-            assert_eq!(GetForegroundWindow(), before);
-            SEARCH_PENDING.set(0);
+            let old = BAR.swap(bar as isize, Relaxed);
+            START.set(bar);
+            EXE_CACHE.with_borrow_mut(|map| {
+                map.insert(
+                    search as usize,
+                    (std::process::id(), r"c:\windows\searchhost.exe".into()),
+                );
+            });
+            for ev in [0x8002, 0x8018] {
+                if ev == 0x8018 {
+                    SetWindowPos(
+                        search,
+                        null_mut(),
+                        0,
+                        0,
+                        GetSystemMetrics(SM_CXSCREEN),
+                        GetSystemMetrics(SM_CYSCREEN),
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    assert!(is_task_view_or_switcher_window(search));
+                }
+                assert!(panel_bounds(search).is_none());
+                POSITION.set(Some((bar, now_ms(), 0)));
+                assert_ne!(SetTimer(bar, POSITION_TIMER, 10, None), 0);
+                assert_ne!(SetTimer(bar, 2, 500, None), 0);
+                win_event(null_mut(), ev, search, 0, 0, 0, 0);
+                assert!(POSITION.get().is_none());
+                assert_eq!(KillTimer(bar, POSITION_TIMER), 0);
+                assert_eq!(KillTimer(bar, 2), 0);
+                // KillTimer does not withdraw an already posted WM_TIMER.
+                position(bar);
+                START.set(null_mut());
+                assert!(protect_shell() && defer_taskbar_hide() && search_busy());
+                assert_eq!(GetForegroundWindow(), before);
+                SEARCH_PENDING.set(0);
+                START.set(bar);
+            }
+            START.set(null_mut());
+            EXE_CACHE.with_borrow_mut(|map| map.remove(&(search as usize)));
+            BAR.store(old, Relaxed);
+            DestroyWindow(search);
+            UnregisterClassW(class.as_ptr(), module);
             DestroyWindow(bar);
         }
+    }
+
+    #[test]
+    fn a_completed_click_or_typing_between_ticks_cancels_placement() {
+        assert!(positioning_current(1000, 1035, 81, Some(81)));
+        assert!(!positioning_current(1000, 1035, 81, Some(96)));
+        assert!(!positioning_current(1000, 1035, 81, None));
+        assert!(!positioning_current(1000, 1241, 81, Some(81)));
+    }
+
+    #[test]
+    fn bouncing_back_to_start_after_search_does_not_recenter_it() {
+        SEARCH_PENDING.set(2500);
+        track_search(Some(ShellPanel::Search), 1050);
+        assert_eq!(SEARCH_PENDING.get(), 0);
+        track_search(Some(ShellPanel::Search), 1100);
+        assert_eq!(SEARCH_FOCUS.get(), Some(1050));
+        track_search(Some(ShellPanel::Start), 1130);
+        assert!(SEARCH_FOCUS.get().is_none());
+        assert!(!can_center(
+            Some(ShellPanel::Start),
+            1150 < SEARCH_PENDING.get()
+        ));
+        track_search(None, 1600);
+        assert!(can_center(
+            Some(ShellPanel::Start),
+            1800 < SEARCH_PENDING.get()
+        ));
+        SEARCH_PENDING.set(0);
     }
 
     #[test]

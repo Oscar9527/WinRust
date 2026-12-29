@@ -7,9 +7,9 @@
 - `task_window.rs` 排除桌面和任务栏窗口，保留普通文件夹。菜单回调复核窗口所属线程和进程，禁止对 Explorer、系统桌面进程和 Dock 本身执行结束进程操作。
 - `native_taskbar.rs` 标记并隐藏 Explorer 的任务栏窗口。独立等待进程在 Dock 结束后检查标记并恢复窗口。无需注册系统服务，不写入 Windows 的自动隐藏偏好。副屏只在有 Dock 时隐藏原生栏。
 - 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。有效缓存复用 15 秒。首次请求约 700 毫秒后检查结果，已有图标则继续接收 500 毫秒，仍空则在 120 毫秒后补试一次。整轮定时等待共享 2 秒预算，系统调度和同步转发耗时可能推迟实际刷新。首条消息设置 16 毫秒重绘定时器，后续消息不推迟该刷新。关闭面板或进入开始菜单会释放临时接收窗口。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
-- `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。仅清理标准旧安装时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。
+- `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。仅清理标准旧安装时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。安装和升级从当前用户的 DesktopDirectory 和 Programs 获取真实目录，创建指向 PureDock 中 topbar.exe 的快捷方式。只更新同一目标且无参数的快捷方式。构建后在 Windows PowerShell 中运行 `.\scripts\test-dock-shortcuts.ps1` 可使用临时目录验证安装包中的快捷方式代码。
 
-win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索面板，居中模式在打开时最多请求一次定位，仅移动开始菜单，鼠标按下时跳过。开始菜单与搜索宿主的过渡尺寸不会参与 Dock 高度和图标大小计算。居中菜单与同一显示器底部的玻璃 Dock 相交时，按 Dock 静止位置和图标放大所需空间向上调整菜单，在显示器上沿内保留边距。SearchHost 显示或解除隐藏时撤销待执行的定位。仅 Windows 10 SearchApp 的空宿主可以回查裁剪过的开始菜单。搜索窗口由系统定位。默认在菜单打开时继续隐藏原生任务栏。仅当用户启用临时切换且未启用双栏时，菜单打开后才显示由 Dock 隐藏的 Explorer 任务栏，确认主任务栏可见才收起 Dock。菜单关闭至少 600 毫秒且鼠标松开后，使用 SWP_NOACTIVATE 切回用户配置。Dock 上可选的 Windows 按钮调用系统开始菜单。键盘 Win 和组合键由系统直接处理。click_guard.rs 在点击后的窗口激活检查期间临时安装键鼠监听，用新输入取消待处理的重试，不读取键值。最后一次检查开始约 950 毫秒后卸载监听。
+win_reveal.rs 通过前台窗口事件识别 Windows 原生开始菜单和搜索面板，居中模式在打开时最多请求一次定位，仅移动开始菜单，鼠标按下时跳过。开始菜单与搜索宿主的过渡尺寸不会参与 Dock 高度和图标大小计算。居中菜单与同一显示器底部的玻璃 Dock 相交时，按 Dock 静止位置和图标放大所需空间向上调整菜单，在显示器上沿内保留边距。SearchHost 的显示和解除隐藏事件先于任务切换窗口过滤处理，无需等待窗口达到可见尺寸。切换搜索时取消排队定位和未完成的应用激活，暂停悬停预览、层级修复及工作区变更。开始菜单定位前和实际移动前均检查最后输入时间。早期搜索事件等待前台最多 1500 毫秒，搜索失去前台后保留 600 毫秒，避免短暂返回开始菜单时重复定位。仅 Windows 10 SearchApp 的空宿主可以回查裁剪过的开始菜单。搜索窗口由系统定位。默认在菜单打开时继续隐藏原生任务栏。仅当用户启用临时切换且未启用双栏时，菜单打开后才显示由 Dock 隐藏的 Explorer 任务栏，确认主任务栏可见才收起 Dock。菜单关闭至少 600 毫秒且鼠标松开后，使用 SWP_NOACTIVATE 切回用户配置。Dock 上可选的 Windows 按钮调用系统开始菜单。键盘 Win 和组合键由系统直接处理。click_guard.rs 在点击后的窗口激活检查期间临时安装键鼠监听，用新输入取消待处理的重试，不读取键值。最后一次检查开始约 950 毫秒后卸载监听。
 
 ### 自动隐藏与托盘图标
 
@@ -84,4 +84,4 @@ cargo test --locked --workspace -- --test-threads=1
 独立编译 `tools/pure-dock/StartCheck.cs` 为控制台程序。运行时输入目标进程名，默认 notepad。90 秒内在桌面生成 WinRust-StartCheck 日志。工具不启动或切换应用，不记录窗口标题、输入内容和进程名。主窗口计数不能覆盖所有打包应用和子窗口，短暂进程可能被漏采。
 
 
-1.0.13 的 shell-search-show 表示观察到 Windows 11 搜索面板开始显示，shell-search-foreground 表示它成为前台窗口。两类事件可能顺序不同或只出现一个。tray-empty-timeout 表示本次托盘等待预算耗尽时仍无可见图标。
+shell-search-show 表示观察到 Windows 11 搜索面板开始显示，shell-search-foreground 表示它成为前台窗口。两类事件可能顺序不同或只出现一个。shell-search-focus-lost-early 表示搜索不到一秒就失去了前台，不能仅凭这个事件判断搜索进程崩溃。tray-empty-timeout 表示本次托盘等待预算耗尽时仍无可见图标。

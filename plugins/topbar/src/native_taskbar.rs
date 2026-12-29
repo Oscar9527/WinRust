@@ -223,6 +223,10 @@ pub(super) unsafe fn sync() {
     let primary = find_other("Shell_TrayWnd");
     let mut edges = Vec::new();
     let mut deferred = false;
+    // Every caller (including the 60 ms window-event refresh and drift
+    // recovery) must honour a Start -> Search transition. Never force a
+    // hidden tray to show unless the user actually chose the handoff.
+    let pause = win_reveal::protect_shell();
     for h in explorer_trays() {
         if visible || (h != primary && !second::enabled()) {
             show(h, &key, pid);
@@ -232,7 +236,7 @@ pub(super) unsafe fn sync() {
         let shown = IsWindowVisible(h) != 0;
         // Only the configured mode matters. Hover, Start and the slide
         // animation must never resize maximized windows on every reveal.
-        if owned && !overlay {
+        if owned && !overlay && !pause {
             work_area::sync(h, false);
         }
         if REQUESTED.get() && handoff_enabled() {
@@ -251,13 +255,15 @@ pub(super) unsafe fn sync() {
         if GetWindowRect(h, &mut r) != 0 {
             edges.push((r.left, r.top, r.right, r.bottom));
         }
-        if overlay && !shown {
+        if overlay && !shown && !pause {
             // The asynchronous hide has completed, and the watchdog can
             // restore both the taskbar and the edge if this process dies.
             work_area::sync(h, true);
         }
         if shown {
-            if handoff_enabled() && win_reveal::defer_taskbar_hide() {
+            if (pause && win_reveal::search_busy())
+                || (handoff_enabled() && win_reveal::defer_taskbar_hide())
+            {
                 deferred = true;
             } else {
                 visibility_without_activation(h, false);

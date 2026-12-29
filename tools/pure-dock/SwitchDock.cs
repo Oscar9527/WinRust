@@ -12,19 +12,76 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyProduct("WinRust Dock")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.16")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.17")]
 [assembly: System.Reflection.AssemblyTitle("WinRust Dock Setup")]
-[assembly: System.Reflection.AssemblyVersion("1.0.16.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.16.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.17.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.17.0")]
 
 static class SwitchDock {
-    const string Title = "WinRust Dock 1.0.16";
+    const string Title = "WinRust Dock 1.0.17";
     const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static readonly string Legacy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "topbar");
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"WinRust\PureDock");
     static readonly string Dock = Path.Combine(Home, "topbar.exe");
     static readonly int Session = Process.GetCurrentProcess().SessionId;
     static readonly SecurityIdentifier User = WindowsIdentity.GetCurrent().User;
+    static readonly List<string> ShortcutWarnings = new List<string>();
+
+    // Use the user's actual shell folders, including redirected
+    // Desktop and Start Menu locations. Keep unrelated links with the same name.
+    static bool IsDockShortcut(object shell, string path, string dock) {
+        object link=null;
+        try {
+            dynamic shortcut=((dynamic)shell).CreateShortcut(path);
+            link=shortcut;
+            string target=(string)shortcut.TargetPath;
+            return target!=null && Same(target,dock) && String.IsNullOrWhiteSpace((string)shortcut.Arguments);
+        } catch(Exception) { return false; }
+        finally { if(link!=null && Marshal.IsComObject(link)) Marshal.FinalReleaseComObject(link); }
+    }
+    static void WriteDockShortcut(string folder, string dock) {
+        if(String.IsNullOrWhiteSpace(folder) || !Path.IsPathRooted(folder))
+            throw new IOException("无法获取用户文件夹。");
+        Directory.CreateDirectory(folder);
+        object shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell",true));
+        string temp=null;
+        try {
+            string free=null, existing=null;
+            for(int i=1;i<=20;i++) {
+                string path=Path.Combine(folder,i==1 ? "WinRust Dock.lnk" : "WinRust Dock ("+i+").lnk");
+                if(!File.Exists(path) && !Directory.Exists(path)) { if(free==null) free=path; continue; }
+                if(File.Exists(path) && IsDockShortcut(shell,path,dock)) { existing=path; break; }
+            }
+            string destination=existing ?? free;
+            if(destination==null) throw new IOException("快捷方式名称已被占用。");
+            temp=Path.Combine(folder,Guid.NewGuid().ToString("N")+".lnk");
+            object link=null;
+            try {
+                dynamic shortcut=((dynamic)shell).CreateShortcut(temp);
+                link=shortcut;
+                shortcut.TargetPath=dock;
+                shortcut.Arguments="";
+                shortcut.WorkingDirectory=Path.GetDirectoryName(dock);
+                shortcut.IconLocation=dock+",0";
+                shortcut.Description="WinRust Dock";
+                shortcut.Save();
+            } finally { if(link!=null && Marshal.IsComObject(link)) Marshal.FinalReleaseComObject(link); }
+            if(existing!=null) {
+                // Recheck immediately before replacing a managed link.
+                if(!IsDockShortcut(shell,existing,dock)) throw new IOException("快捷方式已被修改，已保留。");
+                File.Replace(temp,existing,null);
+            } else File.Move(temp,destination);
+        } finally {
+            if(temp!=null && File.Exists(temp)) File.Delete(temp);
+            if(shell!=null && Marshal.IsComObject(shell)) Marshal.FinalReleaseComObject(shell);
+        }
+    }
+    static void InstallShortcuts() {
+        foreach(var folder in new[]{Environment.SpecialFolder.DesktopDirectory,Environment.SpecialFolder.Programs}) {
+            try { WriteDockShortcut(Environment.GetFolderPath(folder),Dock); }
+            catch(Exception e) { ShortcutWarnings.Add((folder==Environment.SpecialFolder.DesktopDirectory ? "桌面" : "开始菜单")+"："+e.Message); }
+        }
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls,string title);
     const int SwitchAtSignIn = 10;
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out int pid);
@@ -263,6 +320,7 @@ static class SwitchDock {
                 }
                 run.SetValue("WinRustPureDock","\""+Dock+"\"");
             }
+            InstallShortcuts();
             try { CleanProfiles(); }
             catch(Exception e) { MessageBox.Show("旧版 PowerShell 配置未完全清理："+e.Message,Title); }
             if(!startNow) {
@@ -294,8 +352,15 @@ static class SwitchDock {
                 if(User.Value!=args[1]) throw new Exception("请使用当前登录账户授权，未修改其他账户。");
                 return RetireLegacy();
             }
-            if(!unattended && MessageBox.Show("安装纯 Dock 并开启登录启动。会请求退出当前账户正在运行的旧版 WinRust 便携 Dock，保留其文件。运行时默认隐藏 Windows 任务栏，退出后恢复。同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
+            if(!unattended && MessageBox.Show("安装纯 Dock，在桌面和开始菜单创建 WinRust Dock 快捷方式，并开启登录启动。会请求退出当前账户正在运行的旧版 WinRust 便携 Dock，保留其文件。运行时默认隐藏 Windows 任务栏，退出后恢复。同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
             bool started=Install(!unattended);
+            if(ShortcutWarnings.Count>0) {
+                string warning="部分 WinRust Dock 快捷方式未能创建：\n"+String.Join("\n",ShortcutWarnings.ToArray())+"\n仍可按 Win + R 运行 "+Dock;
+                if(unattended) {
+                    try { File.WriteAllText(Path.Combine(Path.GetTempPath(),"WinRust-Dock-shortcut-warning.txt"),warning); }
+                    catch(IOException) {} catch(UnauthorizedAccessException) {}
+                } else MessageBox.Show(warning,Title,MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            }
             if(!unattended && NeedsRestart)
                 MessageBox.Show("旧版文件仍在使用。请保存工作后重启电脑，完成更新。",Title);
             else if(!unattended && !started)
