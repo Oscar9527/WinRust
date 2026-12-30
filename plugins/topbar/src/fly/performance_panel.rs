@@ -252,26 +252,14 @@ pub(crate) unsafe fn paint_bar(dc: HDC, rc: RECT, hot: i32) {
     if rc.left >= rc.right || rc.top >= rc.bottom {
         return;
     }
-    if glass() || clear() {
-        let tint = if clear() {
-            rgb(18, 22, 30)
-        } else {
-            mix(rgb(255, 255, 255), rgb(18, 22, 30), GLASS_DARK_T.get())
-        };
-        fill_a(dc, inset(rc, sc(1)), tint, if clear() { 95 } else { 76 }, sc(14));
-    }
-    glow(
-        dc,
-        PERFORMANCE,
-        hot == PERFORMANCE || is_open(Kind::Performance),
-        rc,
-        pal().bg,
-        pal().hover,
-        sc(9),
-    );
+    // Keep the Dock surface continuous, including while the flyout is open.
+    // Animate only the labels, leaving the numeric values at full contrast.
+    let hover = hv(PERFORMANCE, hot == PERFORMANCE || is_open(Kind::Performance));
+    let press = press_t(PERFORMANCE);
+    let ink = bar_ink();
+    let dim = mix(bar_dim(), pal().accent, 0.55 * hover + 0.25 * press);
     let [_, small, _, _] = bar_fonts();
     let old = SelectObject(dc, small);
-    let (ink, dim) = (bar_ink(), bar_dim());
     let label = |s: &str, r: RECT, c, flags| text(dc, if s.is_empty() { "—" } else { s }, r, c, flags);
     READOUT.with_borrow(|data| {
         if vert() {
@@ -318,21 +306,9 @@ pub(crate) unsafe fn paint_bar(dc: HDC, rc: RECT, hot: i32) {
             if available < font_len(122) {
                 return;
             }
-            let split = if full { 121 } else { 77 };
-            fill_a(
-                dc,
-                RECT {
-                    left: x(split),
-                    right: x(split) + 1,
-                    top: mid - h + sc(4),
-                    bottom: mid + h - sc(4),
-                },
-                dim,
-                78,
-                0,
-            );
-            label("RAM", at(0, split + 2, split + 44), dim, DT_CENTER);
-            label(&data.loads[2], at(1, split + 2, split + 44), ink, DT_CENTER);
+            let ram = if full { 123 } else { 79 };
+            label("RAM", at(0, ram, ram + 42), dim, DT_CENTER);
+            label(&data.loads[2], at(1, ram, ram + 42), ink, DT_CENTER);
         }
     });
     SelectObject(dc, old);

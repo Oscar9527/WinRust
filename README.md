@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · 正式版 v1.0.18 · 候选版 v1.0.21**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 正式版 v1.0.18 · 候选版 v1.0.22**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
@@ -19,7 +19,7 @@
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
 
-## 性能监视器（1.0.21 候选版）
+## 性能监视器（1.0.22 候选版）
 
 默认在主屏 Dock 的托盘和语言栏之间显示 CPU、GPU 的占用率和温度，以及内存占用率。每 2 秒刷新，空间不足时精简列数。**单击读数**查看最近一分钟的趋势、设备名称和内存用量。点击 GPU 区域可在多张显卡间切换，底栏同步显示所选显卡。选择「固定」可在切换应用时保留详情。
 
@@ -60,7 +60,7 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\WinRust\PureDock\topbar.exe"
 
 ## English
 
-**Performance monitor (1.0.21 candidate).** The primary Dock shows CPU and GPU load, available temperatures and RAM usage every two seconds. Click the readings for one minute of history. Click the GPU row to switch adapters. Right-click the readings to turn monitoring off. Re-enable it in **Bar settings → Buttons on the bar → Performance**. A dash means the reading is pending or unavailable. CPU temperature starts automatically with the monitor. When an existing provider has no reading, the bundled Intel/AMD reader requests elevation to load the signed HAWK driver. The reader itself is unsigned. No additional app or certificate is required. Use **Sensor info** to check errors, retry or turn off automatic readings. The standalone CPU and RAM widgets have been removed. Some CPUs and driver policies may prevent readings. GPU temperature depends on the driver.
+**Performance monitor (1.0.22 candidate).** The primary Dock shows CPU and GPU load, available temperatures and RAM usage every two seconds. Click the readings for one minute of history. Click the GPU row to switch adapters. Right-click the readings to turn monitoring off. Re-enable it in **Bar settings → Buttons on the bar → Performance**. A dash means the reading is pending or unavailable. CPU temperature starts automatically with the monitor. When an existing provider has no reading, the bundled Intel/AMD reader requests elevation to load the signed HAWK driver. The reader itself is unsigned. No additional app or certificate is required. Use **Sensor info** to check errors, retry or turn off automatic readings. The standalone CPU and RAM widgets have been removed. Some CPUs and driver policies may prevent readings. GPU temperature depends on the driver.
 
 WinRust Dock is a standalone Windows application launcher and window switcher. Explorer continues to manage the desktop and files. While the Dock runs, it hides the Windows taskbar by default. Enable **Bar settings → Position and size → Show Windows taskbar** to keep both visible. Right-click an empty spot or the settings gear and choose **Restore Windows taskbar and quit** to cancel sign-in startup for the installed Dock. **Close the bar** only ends the current session.
 
