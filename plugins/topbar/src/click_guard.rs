@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 const START: u32 = WM_APP + 92;
 const PLACE: u32 = WM_APP + 93;
-pub(super) const PLACE_MS: u32 = 360;
+pub(super) const PLACE_MS: u32 = 480;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 static WATCHING: AtomicBool = AtomicBool::new(false);

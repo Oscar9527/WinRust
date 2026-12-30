@@ -39,7 +39,7 @@ pub(super) fn event(kind: &'static str) {
     }
 }
 
-const HEADER: &[u8] = b"-- Dock 1.0.23 focus-check 12 --\n";
+const HEADER: &[u8] = b"-- Dock 1.0.24 focus-check 13 --\n";
 const MAX_BYTES: u64 = 16 * 1024;
 
 fn append_batch(

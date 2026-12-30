@@ -6,7 +6,7 @@ thread_local! {
     static SAMPLE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
     static START: Cell<HWND> = const { Cell::new(null_mut()) };
     static MOVED: RefCell<Vec<Placement>> = const { RefCell::new(Vec::new()) };
-    static POSITION: Cell<Option<(HWND, u64, click_guard::Guard)>> = const { Cell::new(None) };
+    static POSITION: Cell<Option<PositionRequest>> = const { Cell::new(None) };
     static SEARCH_PENDING: Cell<u64> = const { Cell::new(0) };
     static SEARCH_FOCUS: Cell<Option<u64>> = const { Cell::new(None) };
     static GRACE_UNTIL: Cell<u64> = const { Cell::new(0) };
@@ -262,10 +262,13 @@ struct Placement {
 const MOVE_FLAGS: u32 =
     SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 
-unsafe fn move_panel(panel: HWND, origin: (i32, i32), pos: (i32, i32)) {
-    let mut pid = 0;
-    GetWindowThreadProcessId(panel, &mut pid);
-    if pid == 0 || SetWindowPos(panel, null_mut(), pos.0, pos.1, 0, 0, MOVE_FLAGS) == 0 {
+unsafe fn move_panel(target: PanelId, origin: (i32, i32), pos: (i32, i32)) {
+    let PanelId {
+        hwnd: panel, pid, ..
+    } = target;
+    let mut current_pid = 0;
+    GetWindowThreadProcessId(panel, &mut current_pid);
+    if current_pid != pid || SetWindowPos(panel, null_mut(), pos.0, pos.1, 0, 0, MOVE_FLAGS) == 0 {
         click_status::event("shell-position-refused");
         return;
     }
@@ -358,8 +361,8 @@ fn centered(area: RECT, w: i32, h: i32, dock: Option<RECT>) -> Option<(i32, i32)
     }
     let x = area.left + dx / 2;
     let mut y = area.top + dy / 2;
-    // Keep the geometric center whenever it fits. On short screens adjust
-    // Start once, within the monitor, without resizing either window.
+    // Keep the geometric center whenever it fits. On short screens lift
+    // Start within the monitor, without resizing either window.
     if let Some(dock) = dock.filter(|d| x < d.right && x + w > d.left) {
         let first_y = area.top + sc(6).min(dy / 2);
         y = y.min((dock.top - h).max(first_y));
@@ -371,42 +374,124 @@ fn positioning_current(started: u64, now: u64, untouched: bool) -> bool {
     untouched && now.saturating_sub(started) <= click_guard::PLACE_MS as u64
 }
 
-unsafe fn retry_position(bar: HWND, fg: HWND, started: u64, guard: click_guard::Guard) {
-    if positioning_current(started, now_ms(), guard.unchanged())
-        && SetTimer(bar, POSITION_TIMER, 20, None) != 0
-    {
-        POSITION.set(Some((fg, started, guard)));
+// Start can reuse its previous rectangle, then return to the taskbar when
+// the shell finishes laying out the menu. An async move is not an ACK.
+const SETTLE_MS: u64 = 320;
+const ACK_MS: u64 = 80;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PanelId {
+    hwnd: HWND,
+    pid: u32,
+    monitor: HMONITOR,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pass {
+    Initial,
+    Verify(PanelId),
+    Confirm(PanelId),
+}
+
+impl Pass {
+    fn accepts(self, panel: PanelId) -> bool {
+        match self {
+            Self::Initial => true,
+            Self::Verify(expected) | Self::Confirm(expected) => expected == panel,
+        }
+    }
+
+    fn next(self, panel: PanelId, aligned: bool, elapsed: u64) -> Option<(Self, u64)> {
+        match self {
+            // Recheck even if the first bounds were already centered.
+            Self::Initial => Some((
+                Self::Verify(panel),
+                SETTLE_MS.saturating_sub(elapsed).max(ACK_MS),
+            )),
+            Self::Verify(_) if !aligned => Some((Self::Confirm(panel), ACK_MS)),
+            _ => None,
+        }
     }
 }
 
-// One placement per opening. Windows owns the transition. Never animate
-// a foreign window or move it under an in-progress pointer gesture.
+#[derive(Clone, Copy)]
+struct PositionRequest {
+    fg: HWND,
+    started: u64,
+    due: u64,
+    guard: click_guard::Guard,
+    pass: Pass,
+}
+
+impl PositionRequest {
+    unsafe fn schedule(mut self, bar: HWND, delay: u64) {
+        let now = now_ms();
+        self.due = now + delay;
+        if self.due <= self.started + click_guard::PLACE_MS as u64
+            && SetTimer(bar, POSITION_TIMER, delay as u32, None) != 0
+        {
+            POSITION.set(Some(self));
+        } else {
+            click_status::event("shell-position-timeout");
+        }
+    }
+
+    unsafe fn current(self, foreground: HWND) -> bool {
+        let now = now_ms();
+        foreground == self.fg
+            && opt(Opt::SystemStartPosition) == 0
+            && can_center(kind(&exe_of(self.fg)), now < SEARCH_PENDING.get())
+            && positioning_current(self.started, now, self.guard.unchanged())
+            && !pointer_down()
+    }
+}
+
+// At most one correction, never a recurring position lock. Keep the original
+// input guard through every pass so a completed click also cancels a retry.
 pub(super) unsafe fn position(bar: HWND) {
+    position_for(bar, || GetForegroundWindow());
+}
+
+unsafe fn position_for(bar: HWND, foreground: impl Fn() -> HWND) {
     KillTimer(bar, POSITION_TIMER);
-    let Some((fg, started, guard)) = POSITION.take() else {
+    let Some(request) = POSITION.take() else {
         return;
     };
-    if GetForegroundWindow() != fg
-        || !can_center(kind(&exe_of(fg)), now_ms() < SEARCH_PENDING.get())
-        || opt(Opt::SystemStartPosition) != 0
-        || !positioning_current(started, now_ms(), guard.unchanged())
-        || pointer_down()
-    {
+    let fg = request.fg;
+    if !request.current(foreground()) {
+        click_status::event("shell-position-cancelled");
+        return;
+    }
+    // KillTimer cannot remove a WM_TIMER that is already queued.
+    let now = now_ms();
+    if now < request.due {
+        request.schedule(bar, request.due - now);
         return;
     }
     let Some((panel, r)) = visible_panel(fg) else {
-        retry_position(bar, fg, started, guard);
+        request.schedule(bar, 20);
         return;
     };
     if kind(&exe_of(panel)) != Some(ShellPanel::Start) {
-        retry_position(bar, fg, started, guard);
+        request.schedule(bar, 20);
         return;
     }
     let mut mi = MONITORINFO::default();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     let mut outer = RECT::default();
     let monitor = MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST);
-    if GetMonitorInfoW(monitor, &mut mi) == 0 || GetWindowRect(panel, &mut outer) == 0 {
+    let mut pid = 0;
+    GetWindowThreadProcessId(panel, &mut pid);
+    let target = PanelId {
+        hwnd: panel,
+        pid,
+        monitor,
+    };
+    if pid == 0
+        || !request.pass.accepts(target)
+        || GetMonitorInfoW(monitor, &mut mi) == 0
+        || GetWindowRect(panel, &mut outer) == 0
+    {
         return;
     }
     // Use the resting position, independent of the current slide/hover frame.
@@ -418,37 +503,54 @@ pub(super) unsafe fn position(bar: HWND) {
     {
         let (left, width) = bar_x_w();
         let top = bar_top();
-        let overhang = if opt(Opt::NoMagnify) == 0 {
-            dock_pad().1
-        } else {
-            sc(8)
-        };
-        Some(RECT {
-            left,
-            right: left + width,
-            top: top - overhang,
-            bottom: top + bar_h(),
-        })
+        Some(dock_exclusion(left, top, width))
     } else {
         None
     };
     let Some((x, y)) = centered(mi.rcMonitor, r.right - r.left, r.bottom - r.top, dock) else {
         // Windows can initially expose the full monitor before applying
         // Start's region. Keep observing briefly, never move that surface.
-        retry_position(bar, fg, started, guard);
+        request.schedule(bar, 20);
         return;
     };
-    if (x, y) != (r.left, r.top)
-        && GetForegroundWindow() == fg
-        && now_ms() >= SEARCH_PENDING.get()
-        && positioning_current(started, now_ms(), guard.unchanged())
-        && !pointer_down()
-    {
+    if !request.current(foreground()) {
+        return;
+    }
+    let aligned = (x - r.left).abs() <= 1 && (y - r.top).abs() <= 1;
+    if aligned {
+        if request.pass != Pass::Initial {
+            click_status::event("shell-position-verified");
+        }
+    } else if matches!(request.pass, Pass::Confirm(_)) {
+        click_status::event("shell-position-not-applied");
+    } else {
+        if matches!(request.pass, Pass::Verify(_)) {
+            click_status::event("shell-position-drift");
+        }
         move_panel(
-            panel,
+            target,
             (outer.left, outer.top),
             (outer.left + x - r.left, outer.top + y - r.top),
         );
+    }
+    if let Some((pass, delay)) = request
+        .pass
+        .next(target, aligned, now_ms() - request.started)
+    {
+        PositionRequest { pass, ..request }.schedule(bar, delay);
+    }
+}
+
+// Include the entire drawing margin for the hover wave and bounce, not
+// just the current icon size. Leave some air below the native shadow.
+fn dock_exclusion(left: i32, top: i32, width: i32) -> RECT {
+    let (l, up, r, _) = dock_pad();
+    let overhang = if opt(Opt::NoMagnify) == 0 { up } else { sc(8) };
+    RECT {
+        left: left - l,
+        right: left + width + r,
+        top: top - overhang - sc(8),
+        bottom: top + bar_h(),
     }
 }
 
@@ -486,9 +588,14 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
                 // Cursor motion and the opening Win key release are normal.
                 // Cancel placement on a new press, wheel action or typing.
                 if let Some(guard) = click_guard::Guard::for_position() {
-                    if SetTimer(bar, POSITION_TIMER, 35, None) != 0 {
-                        POSITION.set(Some((panel, now_ms(), guard)));
+                    PositionRequest {
+                        fg: panel,
+                        started: now_ms(),
+                        due: 0,
+                        guard,
+                        pass: Pass::Initial,
                     }
+                    .schedule(bar, 35);
                 }
             }
         } else if MOVED.with_borrow(|v| !v.is_empty()) {
@@ -631,6 +738,174 @@ mod tests {
     }
 
     #[test]
+    fn placement_verifies_even_a_reused_centered_menu_and_only_corrects_once() {
+        let panel = PanelId {
+            hwnd: 1 as HWND,
+            pid: 7,
+            monitor: 2 as HMONITOR,
+        };
+        for aligned in [true, false] {
+            let (verify, delay) = Pass::Initial.next(panel, aligned, 35).unwrap();
+            assert_eq!(delay + 35, SETTLE_MS);
+            assert!(verify.accepts(panel));
+            assert!(!verify.accepts(PanelId { pid: 8, ..panel }));
+            assert!(!verify.accepts(PanelId {
+                hwnd: 3 as HWND,
+                ..panel
+            }));
+            assert!(!verify.accepts(PanelId {
+                monitor: null_mut(),
+                ..panel
+            }));
+            assert_eq!(verify.next(panel, true, SETTLE_MS), None);
+            let (confirm, ack) = verify.next(panel, false, SETTLE_MS).unwrap();
+            assert!(SETTLE_MS + ack < click_guard::PLACE_MS as u64);
+            assert!(matches!(confirm, Pass::Confirm(_)));
+            for aligned in [true, false] {
+                assert_eq!(confirm.next(panel, aligned, SETTLE_MS + ack), None);
+            }
+        }
+        assert_eq!(Pass::Initial.next(panel, false, 300).unwrap().1, ACK_MS);
+    }
+
+    #[test]
+    #[ignore = "uses temporary non-activating Win32 windows on an interactive desktop"]
+    fn shell_relayout_after_first_placement_is_corrected_without_a_position_lock() {
+        unsafe {
+            SetProcessDPIAware();
+            assert!(!pointer_down());
+            let before = GetForegroundWindow();
+            let module = GetModuleHandleW(null());
+            let class = wide("Static");
+            let bar = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            );
+            // Exercise Win32 position, visibility and timer handling on a test
+            // window only. No changes to the real shell or its process.
+            let menu = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                10,
+                10,
+                640,
+                600,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            );
+            assert!(!bar.is_null() && !menu.is_null());
+            SetLayeredWindowAttributes(menu, 0, 0, LWA_ALPHA);
+            ShowWindow(menu, SW_SHOWNOACTIVATE);
+            assert_eq!(GetForegroundWindow(), before);
+            EXE_CACHE.with_borrow_mut(|cache| {
+                cache.insert(
+                    menu as usize,
+                    (
+                        std::process::id(),
+                        r"c:\windows\startmenuexperiencehost.exe".into(),
+                    ),
+                );
+            });
+            let width = GetSystemMetrics(SM_CXSCREEN);
+            let height = GetSystemMetrics(SM_CYSCREEN);
+            let x = (width - 640) / 2;
+            let y = (height - 600) / 2;
+            assert!(y > 140, "test requires a display at least 882 pixels high");
+            let bottom = height - 600 - 61;
+            let put = |top| {
+                assert_ne!(SetWindowPos(menu, null_mut(), x, top, 0, 0, MOVE_FLAGS), 0);
+            };
+            let coords = || {
+                let r = panel_bounds(menu).unwrap();
+                (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            };
+            let tick = || {
+                let limit = now_ms() + 550;
+                loop {
+                    let mut msg = MSG::default();
+                    if PeekMessageW(&mut msg, bar, WM_TIMER, WM_TIMER, PM_REMOVE) != 0
+                        && msg.wParam == POSITION_TIMER
+                    {
+                        let request = POSITION.get().unwrap();
+                        // WM_TIMER can also arrive a few ms before its deadline.
+                        position_for(bar, || menu);
+                        if POSITION.get().is_none_or(|next| next.pass != request.pass) {
+                            return;
+                        }
+                    }
+                    assert!(now_ms() < limit, "missing placement timer");
+                    thread::sleep(std::time::Duration::from_millis(3));
+                }
+            };
+            for original in [bottom, y] {
+                put(original);
+                PositionRequest {
+                    fg: menu,
+                    started: now_ms(),
+                    due: 0,
+                    guard: click_guard::Guard::for_position().unwrap(),
+                    pass: Pass::Initial,
+                }
+                .schedule(bar, 35);
+                tick();
+                assert_eq!(coords(), (x, y, 640, 600));
+                put(bottom);
+                position_for(bar, || menu); // an old WM_TIMER must not consume the verification
+                assert_eq!(coords().1, bottom);
+                tick();
+                assert_eq!(coords(), (x, y, 640, 600));
+                if original == y {
+                    put(bottom); // even persistent resets must not start a loop
+                }
+                tick();
+                assert!(POSITION.get().is_none());
+                assert_eq!(KillTimer(bar, POSITION_TIMER), 0);
+                assert_eq!(coords().1, if original == y { bottom } else { y });
+                assert_eq!(GetForegroundWindow(), before);
+                eprintln!(
+                    "initial y={original}, reset y={bottom}, corrected y={y}, no pending timer"
+                );
+                restore(bar, true);
+                assert_eq!(coords().1, bottom);
+            }
+            // Foreground changed after the first pass. A pending verification
+            // must leave the menu in the position chosen by Windows.
+            put(y);
+            PositionRequest {
+                fg: menu,
+                started: now_ms(),
+                due: 0,
+                guard: click_guard::Guard::for_position().unwrap(),
+                pass: Pass::Initial,
+            }
+            .schedule(bar, 35);
+            tick();
+            put(bottom);
+            assert!(POSITION.get().is_some());
+            position_for(bar, || bar);
+            assert!(POSITION.get().is_none());
+            assert_eq!(coords().1, bottom);
+            EXE_CACHE.with_borrow_mut(|cache| cache.remove(&(menu as usize)));
+            DestroyWindow(menu);
+            DestroyWindow(bar);
+        }
+    }
+
+    #[test]
     #[ignore = "isolated Start/Search transition with a real Windows message queue"]
     fn search_show_cancels_a_queued_start_move_before_foreground_changes() {
         unsafe {
@@ -698,11 +973,17 @@ mod tests {
                     assert!(is_task_view_or_switcher_window(search));
                 }
                 assert!(panel_bounds(search).is_none());
-                POSITION.set(Some((
-                    bar,
-                    now_ms(),
-                    click_guard::Guard::for_position().unwrap(),
-                )));
+                POSITION.set(Some(PositionRequest {
+                    fg: bar,
+                    started: now_ms(),
+                    due: 0,
+                    guard: click_guard::Guard::for_position().unwrap(),
+                    pass: Pass::Verify(PanelId {
+                        hwnd: bar,
+                        pid: std::process::id(),
+                        monitor: null_mut(),
+                    }),
+                }));
                 assert_ne!(SetTimer(bar, POSITION_TIMER, 10, None), 0);
                 assert_ne!(SetTimer(bar, 2, 500, None), 0);
                 win_event(null_mut(), ev, search, 0, 0, 0, 0);
@@ -730,7 +1011,11 @@ mod tests {
     fn a_completed_click_or_typing_between_ticks_cancels_placement() {
         assert!(positioning_current(1000, 1035, true));
         assert!(!positioning_current(1000, 1035, false));
-        assert!(!positioning_current(1000, 1361, true));
+        assert!(!positioning_current(
+            1000,
+            1001 + click_guard::PLACE_MS as u64,
+            true
+        ));
     }
 
     #[test]
@@ -821,6 +1106,25 @@ mod tests {
                 for (size, height) in [(1, 48), (0, 42), (2, 56)] {
                     i18n::style::set_bar_size(size);
                     let before = bar_win_rect();
+                    // A 724px-high menu on a 900px desktop would clip the
+                    // magnified icons if it only avoided the visible pill.
+                    for h in [900, 1080] {
+                        let area = RECT {
+                            left: 0,
+                            top: 0,
+                            right: sc(2184),
+                            bottom: sc(h),
+                        };
+                        let pill = area.bottom - bar_h();
+                        let keep_clear = dock_exclusion(sc(271), pill, sc(1642));
+                        let (x, y) = centered(area, sc(640), sc(724), Some(keep_clear)).unwrap();
+                        assert_eq!(x, (area.right - sc(640)) / 2);
+                        assert!(y >= area.top && y + sc(724) <= pill - sc(52) - sc(8));
+                        assert_eq!(
+                            y,
+                            ((area.bottom - sc(724)) / 2).min(keep_clear.top - sc(724))
+                        );
+                    }
                     for window in [panel, panel, null_mut(), panel, null_mut()] {
                         assert_eq!(observe_panel(null_mut(), window), !window.is_null());
                         assert_eq!(bar_h(), sc(height), "size={size}, scale={scale}");

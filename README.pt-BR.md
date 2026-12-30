@@ -1,6 +1,6 @@
-# WinRust Dock · versão estável v1.0.22 · candidata v1.0.23
+# WinRust Dock · versão estável v1.0.22 · candidata v1.0.24
 
-**Win+D (candidata 1.0.23)**. Se nenhuma janela mudar, o Dock tenta mostrar a área de trabalho mais uma vez. A detecção de Win+D em segundo plano vem ativada no Windows 11 e pode ser ativada nas configurações do Windows 10. O Dock não registra o texto digitado.
+**Win+D (candidata 1.0.24)**. Se nenhuma janela mudar, o Dock tenta mostrar a área de trabalho mais uma vez. A detecção de Win+D em segundo plano vem ativada no Windows 11 e pode ser ativada nas configurações do Windows 10. O Dock não registra o texto digitado.
 
 Windows 10 / 11 · x64
 
