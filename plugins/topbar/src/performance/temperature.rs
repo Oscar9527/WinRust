@@ -119,11 +119,17 @@ fn sensor_rank(identifier: &str, name: &str) -> Option<u8> {
     match name.as_str() {
         "cpu package" | "core (tdie)" | "cpu (tdie)" | "core (tctl/tdie)" | "cpu (tctl/tdie)" => Some(3),
         "core (tctl)" | "cpu (tctl)" => Some(2),
-        "core max" | "core average" => Some(1),
+        "cpu cores" | "cpu core" | "core max" | "core average" | "ccds max (tdie)" => Some(1),
+        _ if name.starts_with("ccd") => {
+            let index = name.strip_prefix("ccd")?.strip_suffix(" (tdie)")?;
+            index.parse::<u32>().ok().filter(|i| *i > 0).map(|_| 1)
+        }
         _ => {
             let number = name
                 .strip_prefix("cpu core #")
                 .or_else(|| name.strip_prefix("core #"))
+                .or_else(|| name.strip_prefix("p-core #"))
+                .or_else(|| name.strip_prefix("e-core #"))
                 .or_else(|| name.strip_prefix("cpu core "))
                 .or_else(|| name.strip_prefix("core "))?;
             number.parse::<u32>().ok().map(|_| 0)
@@ -356,6 +362,20 @@ mod tests {
         data.cores = 2;
         data.fahrenheit = 2;
         assert_eq!(core_temp_value(&data), None);
+    }
+
+    #[test]
+    fn cpu_sensor_names_cover_older_amd_chiplets_and_hybrid_intel() {
+        let amd = "/amdcpu/0/temperature/0";
+        for name in ["CPU Cores", "CCD1 (Tdie)", "CCD16 (Tdie)", "CCDs Max (Tdie)"] {
+            assert!(sensor_rank(amd, name).is_some_and(|rank| rank < 3));
+        }
+        for name in ["CCD0 (Tdie)", "CCD1 (Tdie) Offset", "CCDs Average (Tdie)", "CPU Socket"] {
+            assert_eq!(sensor_rank(amd, name), None);
+        }
+        for name in ["CPU Core", "P-Core #1", "E-Core #3"] {
+            assert!(sensor_rank("/intelcpu/0/temperature/1", name).is_some());
+        }
     }
 
     #[test]

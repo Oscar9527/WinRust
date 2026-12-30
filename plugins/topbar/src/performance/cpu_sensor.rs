@@ -1,5 +1,6 @@
-//! Optional built-in CPU thermometer. Only an explicit click can start the
-//! reader. The Dock never changes its own token or installs a startup task.
+//! The CPU reader starts on the visible primary Dock after the first
+//! fallback probe. Only the reader requests elevation. A failed or declined
+//! request requires an explicit retry, including after hide/show cycles.
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
@@ -43,6 +44,7 @@ pub(crate) enum Status {
     Active,
     Cancelled,
     NoSensor,
+    DriverFailed(u16),
     Failed,
 }
 
@@ -147,6 +149,19 @@ thread_local! {
 }
 
 impl State {
+    fn begin(&mut self, automatic: bool, launch: impl FnOnce() -> io::Result<Reader>) {
+        if self.reader.is_some() || (automatic && self.status != Status::Off) {
+            return;
+        }
+        match launch() {
+            Ok(reader) => {
+                self.reader = Some(reader);
+                self.status = Status::Starting;
+            }
+            Err(_) => self.status = Status::Failed,
+        }
+    }
+
     fn update(&mut self) -> Option<f32> {
         let reader = self.reader.as_ref()?;
         match reader.finished.try_recv() {
@@ -207,21 +222,19 @@ pub(crate) fn on_exit() {
     }
 }
 
-pub(crate) fn toggle() {
-    if running() {
-        stop();
-    } else if bundled() {
-        let state = match start() {
-            Ok(reader) => State {
-                reader: Some(reader),
-                status: Status::Starting,
-            },
-            Err(_) => State {
-                reader: None,
-                status: Status::Failed,
-            },
-        };
-        STATE.set(state);
+pub(crate) fn request_start(automatic: bool) {
+    // Never display a UAC prompt from a test binary, including UI tests.
+    if bundled() && !cfg!(test) {
+        STATE.with_borrow_mut(|state| state.begin(automatic, start));
+    }
+}
+
+fn exit_status(code: u32) -> Status {
+    match code {
+        2 => Status::Cancelled,
+        3 => Status::NoSensor,
+        value if value >> 16 == 0x4350 => Status::DriverFailed(value as u16),
+        _ => Status::Failed,
     }
 }
 
@@ -280,11 +293,7 @@ fn launch(id: &str) -> io::Result<Status> {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(match code {
-            2 => Status::Cancelled,
-            3 => Status::NoSensor,
-            _ => Status::Failed,
-        })
+        Ok(exit_status(code))
     })();
     let _ = fs::remove_file(&path);
     let _ = fs::remove_dir(&dir);
@@ -368,8 +377,43 @@ mod tests {
     }
 
     #[test]
+    fn one_start_until_manual_retry_even_across_hiding() {
+        let mut state = State::default();
+        let (tx, finished) = mpsc::channel();
+        let channel = Channel::new(&session_id().unwrap()).unwrap();
+        state.begin(true, || {
+            Ok(Reader {
+                channel,
+                finished,
+                started: Instant::now(),
+            })
+        });
+        assert_eq!(state.status, Status::Starting);
+        state.begin(true, || panic!("duplicate startup"));
+        tx.send(Status::Cancelled).unwrap();
+        state.update();
+        assert_eq!(state.status, Status::Cancelled);
+        for _ in 0..4 {
+            state.begin(true, || panic!("UAC repeated"));
+            state.update();
+        }
+        state.begin(false, || Err(io::ErrorKind::NotFound.into()));
+        assert_eq!(state.status, Status::Failed);
+        state.begin(true, || panic!("failed startup repeated"));
+    }
+
+    #[test]
+    fn separates_no_sensor_from_driver_open_and_launch_failures() {
+        assert_eq!(exit_status(3), Status::NoSensor);
+        assert_eq!(exit_status(4), Status::Failed);
+        assert_eq!(exit_status(0x43500000 | 577), Status::DriverFailed(577));
+        assert_eq!(exit_status(0x43500000), Status::DriverFailed(0));
+        assert_eq!(exit_status(0xC0000005), Status::Failed);
+    }
+
+    #[test]
     fn failure_and_cancel_do_not_restart_the_reader() {
-        for reason in [Status::Cancelled, Status::Failed, Status::NoSensor] {
+        for reason in [Status::Cancelled, Status::Failed, Status::NoSensor, Status::DriverFailed(577)] {
             let (tx, finished) = mpsc::channel();
             let channel = Channel::new(&session_id().unwrap()).unwrap();
             STATE.set(State {

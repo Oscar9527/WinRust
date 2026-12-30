@@ -401,18 +401,12 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 toggle(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图"), crate::opt(Opt::NoTaskView) == 0, tb(|| flip(Opt::NoTaskView))),
                 toggle(t!("Кнопки перезагрузки и выключения", "Restart and shut down buttons", ja: "再起動とシャットダウンのボタン", pt: "Botões de reiniciar e desligar", zh: "重启和关机按钮"), crate::power_shown(), tb(|| crate::set_power_shown(!crate::power_shown()))),
                 toggle(performance::title(), opt(Opt::NoPerformance) == 0, tb(|| flip(Opt::NoPerformance))).hint(t!("CPU, GPU и память", "CPU, GPU and memory on the bar", ja: "CPU・GPU・メモリをバーに表示", pt: "CPU, GPU e memória na barra", zh: "在栏内显示 CPU、GPU 和内存，点击展开详情")),
+                toggle(t!("Автозапуск датчика CPU", "Start CPU temperature automatically", ja: "CPU 温度の自動測定", pt: "Iniciar temperatura da CPU", zh: "自动监测 CPU 温度"), opt(Opt::NoCpuSensor) == 0, tb(|| flip(Opt::NoCpuSensor)))
+                    .hint(t!("Может потребоваться разрешение", "May request administrator approval", ja: "管理者の許可が必要な場合があります", pt: "Pode pedir autorização", zh: "随性能监视器启动，可能需要管理员授权"))
+                    .when(performance::cpu_sensor::bundled() && opt(Opt::NoPerformance) == 0),
                 toggle(t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘"), crate::opt(Opt::Keyboard) != 0, tb(|| flip(Opt::Keyboard))),
                 // this window stays one right click on the bar away
                 toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开")),
-                head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件")).when(!vert()),
-                toggle(t!("Загрузка процессора", "Processor load", ja: "CPU 使用率", pt: "Uso do processador", zh: "处理器占用"), crate::opt(Opt::CpuWidget) != 0, tb(|| {
-                    flip(Opt::CpuWidget);
-                    crate::widgets::poll();
-                })).when(!vert()),
-                toggle(t!("Занятая память", "Memory in use", ja: "メモリ使用率", pt: "Memória em uso", zh: "内存占用"), crate::opt(Opt::MemWidget) != 0, tb(|| {
-                    flip(Opt::MemWidget);
-                    crate::widgets::poll();
-                })).when(!vert()),
             ]
         }
         4 => {
@@ -484,7 +478,6 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     reload_icons();
                     refresh_windows();
                     LAST_WAVE.set(None);
-                    widgets::poll();
                     relook(true);
                 })
             },
@@ -1190,6 +1183,9 @@ mod tests {
                 check_compatible_glass();
             }
             let buttons = unsafe { rows(3) };
+            assert!(!buttons.iter().any(|r| matches!(r.label.as_str(), "Виджеты" | "Загрузка процессора" | "Занятая память")));
+            assert_eq!(buttons.iter().any(|r| r.label == "Автозапуск датчика CPU"), performance::cpu_sensor::bundled());
+            assert_eq!(opt(Opt::NoCpuSensor), 0);
             let wide_search = buttons.iter().find(|r| r.label == "Широкое поле поиска").unwrap();
             set_opt(Opt::NoSearch, 1);
             (wide_search.act)(0);

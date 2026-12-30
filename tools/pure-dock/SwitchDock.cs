@@ -12,13 +12,13 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyProduct("WinRust Dock")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.20")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.0.21")]
 [assembly: System.Reflection.AssemblyTitle("WinRust Dock Setup")]
-[assembly: System.Reflection.AssemblyVersion("1.0.20.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.20.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.21.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.21.0")]
 
 static partial class SwitchDock {
-    const string Title = "WinRust Dock 1.0.20";
+    const string Title = "WinRust Dock 1.0.21";
     const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static readonly string Legacy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "topbar");
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"WinRust\PureDock");
@@ -356,7 +356,7 @@ static partial class SwitchDock {
                 if(User.Value!=args[1]) throw new Exception("请使用当前登录账户授权，未修改其他账户。");
                 return RetireLegacy();
             }
-            if(!unattended && MessageBox.Show("安装纯 Dock，在桌面和开始菜单创建 WinRust Dock 快捷方式，并开启登录启动。会请求退出当前账户正在运行的旧版 WinRust 便携 Dock，保留其文件。运行时默认隐藏 Windows 任务栏，退出后恢复。同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。若检测到旧版搜索拦截，将另行询问是否恢复。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
+            if(!unattended && MessageBox.Show("安装纯 Dock，在桌面和开始菜单创建 WinRust Dock 快捷方式，并开启登录启动。会请求退出当前账户正在运行的旧版 WinRust 便携 Dock，保留其文件。运行时默认隐藏 Windows 任务栏，退出后恢复。性能监视器默认自动测温，可能请求管理员授权临时加载 HAWK 驱动。取消授权不影响 Dock 其他功能。同时卸载标准安装的旧版 topbar 和 reshell，删除对应任务、程序和旧版 PowerShell 配置块。若检测到旧版搜索拦截，将另行询问是否恢复。保留个人设置及其他组件。若文件被占用，重启后完成清理。继续吗？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return 2;
             bool started=Install(!unattended);
             if(!unattended) OfferSearchRepair();
             if(ShortcutWarnings.Count>0) {

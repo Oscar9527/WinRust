@@ -45,9 +45,9 @@ SearchRepair.cs 仅在交互安装后检测旧版 rust-search。必须同时匹�
 
 使用 `scripts/build-pure-dock.ps1` 生成完整安装包和便携版。开发机使用 .NET SDK 10 和 .NET Framework 的 C# 编译器。构建脚本按 `tools/cpu-sensor/packages.lock.json` 还原依赖，验证 BlackSharp.Driver 程序集、HAWK 驱动的哈希与微软硬件签名，执行无需管理员权限的自检。分发包包含 [LibreHardwareMonitorLib 和 BlackSharp 的许可及源码位置](../tools/cpu-sensor/NOTICE.txt) 与 [上游第三方声明](../tools/cpu-sensor/THIRD-PARTY-NOTICES.txt)。运行时仅需 Windows x64 及 .NET Framework 4.7.2 或更高版本。
 
-只有点击「启用 CPU 测温」才会解出内置读取器并申请管理员授权。主程序保留原权限。读取器使用 LibreHardwareMonitorLib 的 CPU 类别，按需加载 HAWK，按处理器分别优先选择封装温度或 Tdie，并取多路处理器中最高的读数。缺失、超出范围或超过 6 秒的数据不参与显示。连续三次无法取得温度会退出。若已有外部传感器数据，用户可直接使用。
+主屏 Dock 可见且启用性能监视器时，在首次常规采样时检查已有温度。没有有效读数且未关闭自动测温时，解出内置读取器并申请管理员授权。自动模式用 %APPDATA%\topbar-no-cpu-sensor.txt 保存停用选择。预览、离线渲染和测试进程不会自动提权。主程序保留原权限。读取器使用 LibreHardwareMonitorLib 的 CPU 类别，按需加载 HAWK，按处理器分别优先选择封装温度或 Tdie，也识别老款 AMD 的 CPU Cores、单个 CCD 的 Tdie 和混合架构核心传感器。多路处理器取各路有效读数中的最高值。缺失、超出范围或超过 6 秒的数据不参与显示。连续三次无法取得温度会退出。若已有外部传感器数据，用户可直接使用。
 
-读取器只接收 Dock 的进程号和随机会话标识。它等待采样事件与 Dock 进程的退出信号，使用 16 字节会话内共享内存传递开关和带时间戳的温度。底栏和详情共用 2 秒的节拍，均隐藏时不请求新样本。关闭内置测温、关闭监视器或退出 Dock 时释放读取器。系统阻止驱动或用户拒绝授权时不会自动重试。
+读取器只接收 Dock 的进程号和随机会话标识。它等待采样事件与 Dock 进程的退出信号，使用 16 字节会话内共享内存传递开关和带时间戳的温度。底栏和详情共用 2 秒的节拍，均隐藏时不请求新样本。关闭内置测温、关闭监视器或退出 Dock 时释放读取器。驱动打开失败、测温失败或用户拒绝授权时，同一会话内不重复申请。读取器通过退出码返回可用的 Windows 驱动错误号。
 
 运行 `cargo test --locked -p topbar managed_transport -- --ignored` 可用单独编译的无驱动测试进程检查跨进程读数、等待与退出。实际硬件兼容性需在允许加载驱动的目标机上另行验证。
 

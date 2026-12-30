@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -11,8 +12,8 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("WinRust Dock CPU Sensor")]
 [assembly: AssemblyProduct("WinRust Dock")]
-[assembly: AssemblyVersion("1.0.20.0")]
-[assembly: AssemblyFileVersion("1.0.20.0")]
+[assembly: AssemblyVersion("1.0.21.0")]
+[assembly: AssemblyFileVersion("1.0.21.0")]
 
 internal static class CpuSensor
 {
@@ -24,8 +25,16 @@ internal static class CpuSensor
     [DllImport("kernel32.dll")]
     private static extern SafeWaitHandle OpenProcess(uint access, bool inherit, int pid);
 
+    // Assembly.Load(byte[]) does not populate the normal load context.
+    // Share one driver assembly (and thus one diagnostic store) with LHM.
+    private static readonly Dictionary<string, Assembly> Loaded = new Dictionary<string, Assembly>();
     private static Assembly Embedded(string name)
     {
+        Assembly assembly;
+        lock (Loaded)
+        {
+            if (Loaded.TryGetValue(name, out assembly)) return assembly;
+        }
         using (Stream resource = typeof(CpuSensor).Assembly.GetManifestResourceStream(name + ".dll.gz"))
         {
             if (resource == null) return null;
@@ -33,7 +42,12 @@ internal static class CpuSensor
             using (var dll = new MemoryStream())
             {
                 compressed.CopyTo(dll);
-                return Assembly.Load(dll.ToArray());
+                var candidate = Assembly.Load(dll.ToArray());
+                lock (Loaded)
+                {
+                    if (Loaded.TryGetValue(name, out assembly)) return assembly;
+                    return Loaded[name] = candidate;
+                }
             }
         }
     }

@@ -476,8 +476,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar, NoPerformance }
-pub(crate) const OPTS: [(Opt, &str); 25] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar, NoPerformance, NoCpuSensor }
+pub(crate) const OPTS: [(Opt, &str); 24] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -487,8 +487,6 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::SearchPill, "topbar-search-pill.txt"),
     (Opt::FontPct, "topbar-font-percent.txt"),
     (Opt::NoToasts, "topbar-no-toasts.txt"),
-    (Opt::CpuWidget, "topbar-widget-cpu.txt"),
-    (Opt::MemWidget, "topbar-widget-memory.txt"),
     (Opt::NoAltHover, "topbar-no-alttab-hover.txt"),
     (Opt::ClickPreview, "topbar-click-preview.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
@@ -503,6 +501,7 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::GlassMode, "topbar-glass-mode.txt"),
     (Opt::StartTaskbar, "topbar-start-taskbar.txt"),
     (Opt::NoPerformance, "topbar-no-performance.txt"),
+    (Opt::NoCpuSensor, "topbar-no-cpu-sensor.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 

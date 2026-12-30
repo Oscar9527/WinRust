@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using BlackSharp.Driver.Devices;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.KernelDriver;
 
@@ -22,9 +23,17 @@ public static class CpuEngine
             case "CPU (Tctl/Tdie)": return 4;
             case "Core (Tctl)":
             case "CPU (Tctl)": return 3;
+            case "CPU Cores": // Family 10h through 16h
+            case "CPU Core":
+            case "CCDs Max (Tdie)":
             case "Core Max": return 2;
             case "Core Average": return 1;
         }
+        // Some systems expose only the individual CPU chiplet sensors.
+        if (name.StartsWith("CCD", StringComparison.Ordinal) && name.EndsWith(" (Tdie)", StringComparison.Ordinal)
+            && name.Length > 10 && uint.TryParse(name.Substring(3, name.Length - 10),
+                NumberStyles.None, CultureInfo.InvariantCulture, out uint ccd) && ccd > 0)
+            return 2;
         foreach (string prefix in CorePrefixes)
             if (name.StartsWith(prefix, StringComparison.Ordinal) &&
                 uint.TryParse(name.Substring(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out _))
@@ -68,6 +77,16 @@ public static class CpuEngine
         return (int)Math.Round(max * 100);
     }
 
+    // Preserve only the numeric Windows driver error. No paths or event
+    // logs cross into the Dock. Absent diagnostics do not imply a failure.
+    private static int Failure(int other)
+    {
+        var last = DriverDevice.LastOpenDiagnostic;
+        if (last == null || last.Succeeded || last.StartedUtc == default) return other;
+        int error = last.NativeErrorCode.GetValueOrDefault();
+        return 0x43500000 | (error > 0 && error <= ushort.MaxValue ? error : 0);
+    }
+
     public static int Run(Func<Func<int>, int> serve)
     {
         HardwareDriver.Kind = HardwareDriverKind.Hawk;
@@ -75,8 +94,10 @@ public static class CpuEngine
         try
         {
             computer.Open();
-            return serve(() => Read(computer));
+            int result = serve(() => Read(computer));
+            return result == 3 ? Failure(result) : result;
         }
+        catch (Exception) { return Failure(4); }
         finally
         {
             try { computer.Close(); }
@@ -113,6 +134,16 @@ public static class CpuEngine
         Add("Core (Tctl)", 93, ref rank, ref temperature);
         Add("Core (Tdie)", 72, ref rank, ref temperature);
         if (temperature != 72 || Rank("Core (Tctl/Tdie)") != 4) return 13;
+        if (Rank("CPU Cores") != 2 || Rank("CPU Core") != 2 || Rank("CCD16 (Tdie)") != 2 ||
+            Rank("CCD0 (Tdie)") != 0 || Rank("CCDs Average (Tdie)") != 0) return 14;
+        rank = 0;
+        temperature = 0;
+        Add("CCD1 (Tdie)", 48, ref rank, ref temperature);
+        Add("CCD2 (Tdie)", 59, ref rank, ref temperature);
+        if (temperature != 59) return 15;
+        Add("Core (Tctl/Tdie)", 54, ref rank, ref temperature);
+        Add("CCDs Max (Tdie)", 67, ref rank, ref temperature);
+        if (temperature != 54 || Failure(3) != 3) return 16;
         return 0;
     }
 }

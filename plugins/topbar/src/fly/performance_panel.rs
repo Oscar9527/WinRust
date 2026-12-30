@@ -49,7 +49,7 @@ pub(crate) unsafe fn sync(hwnd: HWND) {
     }
     let enabled = opt(Opt::NoPerformance) == 0;
     let active = SESSION.with_borrow(Option::is_some);
-    if !enabled && cpu_sensor::running() {
+    if !enabled || opt(Opt::NoCpuSensor) != 0 {
         cpu_sensor::stop();
     }
     if !enabled || !visible() {
@@ -113,6 +113,12 @@ unsafe fn refresh_bar(view: &View) {
     }
 }
 
+// The first regular tick follows the existing provider probe. Preview
+// windows and offscreen captures must never start an elevated reader.
+fn should_auto_start(id: usize, primary: bool, disabled: bool, existing: Option<f32>) -> bool {
+    id == POLL && primary && !disabled && existing.is_none()
+}
+
 pub(crate) unsafe fn timer(hwnd: HWND, id: usize) {
     match id {
         FIRST => {
@@ -134,7 +140,16 @@ pub(crate) unsafe fn timer(hwnd: HWND, id: usize) {
     }
     SESSION.with_borrow_mut(|session| {
         let Some(m) = session else { return };
-        if m.receive() {
+        let changed = m.receive();
+        if should_auto_start(
+            id,
+            hwnd == bar() && !PREVIEW.load(Relaxed),
+            opt(Opt::NoCpuSensor) != 0,
+            m.view.cpu_temp,
+        ) {
+            cpu_sensor::request_start(true);
+        }
+        if changed || id == POLL {
             refresh_bar(&m.view);
             if is_open(Kind::Performance) && !FH.get().is_null() {
                 InvalidateRect(FH.get(), null(), 0);
@@ -165,14 +180,32 @@ struct Readout {
     temperatures: [String; 2],
 }
 
+fn missing_cpu_label(status: Status, auto: bool) -> &'static str {
+    match status {
+        Status::Starting => t!("Ждём","Wait",ja:"待機",pt:"…",zh:"等待中"),
+        Status::Cancelled => t!("Нет","UAC",ja:"未許可",pt:"UAC",zh:"未授权"),
+        Status::DriverFailed(_) => t!("Др.","Drv",ja:"失敗",pt:"Drv",zh:"驱动"),
+        Status::Failed => t!("Сбой","Error",ja:"失敗",pt:"Erro",zh:"失败"),
+        Status::NoSensor => t!("Н/Д","N/A",ja:"未取得",pt:"N/D",zh:"无读数"),
+        Status::Off if !auto => t!("Выкл","Off",ja:"オフ",pt:"Off",zh:"已关"),
+        Status::Off | Status::Active => "—",
+    }
+}
+
 impl From<&View> for Readout {
     fn from(view: &View) -> Self {
         let cpu = view.system.back().copied().unwrap_or_default();
         let gpu = view.gpu().map(|(_, g)| g);
         Self {
             loads: [cpu.cpu, gpu.and_then(|g| g.usage), cpu.memory.map(Memory::percent)].map(percent),
-            temperatures: [view.temperature(), gpu.and_then(|g| g.temperature)]
-                .map(|t| t.map_or_else(|| "—".into(), |c| format!("{c:.0}°C"))),
+            temperatures: [
+                view.temperature().map_or_else(
+                    || missing_cpu_label(cpu_sensor::status(), opt(Opt::NoCpuSensor) == 0).to_owned(),
+                    |t| format!("{t:.0}°C"),
+                ),
+                gpu.and_then(|g| g.temperature)
+                    .map_or_else(|| "—".into(), |t| format!("{t:.0}°C")),
+            ],
         }
     }
 }
@@ -342,7 +375,13 @@ pub(super) fn activate(action: Action) {
         Action::CpuDetails => HELP.set(true),
         Action::CpuSensor => {
             if HELP.get() && cpu_sensor::bundled() {
-                cpu_sensor::toggle();
+                if cpu_sensor::running() {
+                    set_opt(Opt::NoCpuSensor, 1);
+                    cpu_sensor::stop();
+                } else {
+                    set_opt(Opt::NoCpuSensor, 0);
+                    cpu_sensor::request_start(false);
+                }
                 SESSION.with_borrow(|s| {
                     if let Some(m) = s {
                         unsafe { refresh_bar(&m.view) }
@@ -465,6 +504,7 @@ pub(super) unsafe fn draw(dc: HDC, pad: i32) {
         let status = cpu_sensor::status();
         let bundled = cpu_sensor::bundled();
         let fallback = SESSION.with_borrow(|session| session.as_ref().is_some_and(|m| m.view.cpu_temp.is_some()));
+        let driver_error;
         let message = match status {
             _ if !bundled => {
                 t!("Сборка без модуля","Reader not bundled in this build",ja:"このビルドには温度計がありません",pt:"Leitor ausente nesta compilação",zh:"当前开发版未打包内置测温模块")
@@ -481,20 +521,32 @@ pub(super) unsafe fn draw(dc: HDC, pad: i32) {
             Status::NoSensor => {
                 t!("Нет данных датчика","No compatible reading available",ja:"有効な温度を取得できません",pt:"Nenhuma leitura disponível",zh:"未读到有效温度，可能受硬件或驱动限制")
             }
+            Status::DriverFailed(code) => {
+                let reason = t!("Не удалось загрузить HAWK","HAWK driver failed to open",ja:"HAWK ドライバーの起動に失敗",pt:"Falha ao abrir o driver HAWK",zh:"HAWK 驱动未能打开");
+                driver_error = if code == 0 {
+                    reason.to_owned()
+                } else {
+                    format!("{reason} · Windows {code}")
+                };
+                &driver_error
+            }
             Status::Failed => {
                 t!("Ошибка запуска датчика","Could not start the sensor",ja:"センサーを起動できませんでした",pt:"Não foi possível iniciar o sensor",zh:"测温模块启动失败，请检查系统兼容性")
             }
             Status::Off if fallback => {
                 t!("Внешний датчик активен","Using an existing sensor provider",ja:"既存のセンサーを使用中",pt:"Usando um sensor disponível",zh:"已有温度读数，无需再启用内置测温")
             }
+            Status::Off if opt(Opt::NoCpuSensor) != 0 => {
+                t!("Автозапуск отключён","Automatic readings are off",ja:"自動測定はオフです",pt:"Leitura automática desligada",zh:"已关闭自动测温，重新启用后将随 Dock 启动")
+            }
             Status::Off => {
-                t!("Встроенный датчик CPU","Built-in CPU reader • Intel / AMD",ja:"内蔵 CPU 温度計  ·  Intel / AMD",pt:"Sensor integrado • Intel / AMD",zh:"内置 Intel / AMD 测温，无需另装监控软件")
+                t!("Проверка датчика…","Checking available CPU sensors…",ja:"CPU センサーを確認中…",pt:"Verificando sensores da CPU…",zh:"正在检测温度来源，随后自动启动测温")
             }
         };
         label(normal, message, rp(30, 97, 347, 120), ink, DT_LEFT);
         if bundled {
             let note = if cpu_sensor::running() {
-                t!("До выхода из Dock","Stops when you exit the Dock",ja:"Dock の終了時に停止します",pt:"Para ao sair do Dock",zh:"仅本次运行有效，退出 Dock 时停止")
+                t!("Остановка отключит автозапуск","Stopping also disables automatic startup",ja:"停止すると自動測定もオフになります",pt:"Parar também desativa o início automático",zh:"停止后将关闭自动测温，下次启动仍生效")
             } else {
                 t!("Драйвер HAWK • права админа","Temporary HAWK driver • Admin access",ja:"一時ドライバー HAWK · 管理者権限が必要",pt:"Driver HAWK temporário • Administrador",zh:"每次启用需管理员授权，临时加载 HAWK 驱动")
             };
@@ -578,6 +630,8 @@ unsafe fn draw_readings(dc: HDC, pad: i32, view: &View) {
             let text_color = fly_accent();
             let hint = match cpu_sensor::status() {
                 Status::Starting => t!("Запуск…","Starting…",ja:"起動中…",pt:"Iniciando…",zh:"正在启动…"),
+                Status::Cancelled => t!("Нет доступа ›","Retry ›",ja:"再試行 ›",pt:"Tentar ›",zh:"未授权  ›"),
+                Status::DriverFailed(_) => t!("Драйвер ›","Driver error ›",ja:"ドライバー ›",pt:"Driver ›",zh:"驱动失败  ›"),
                 Status::Failed | Status::NoSensor => {
                     t!("Нет данных ›","No data ›",ja:"取得不可 ›",pt:"Sem dados ›",zh:"暂无读数  ›")
                 }
@@ -642,6 +696,24 @@ unsafe fn draw_readings(dc: HDC, pad: i32, view: &View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_reading_only_on_primary_tick_without_a_provider() {
+        assert!(should_auto_start(POLL, true, false, None));
+        assert!(!should_auto_start(POLL, false, false, None));
+        assert!(!should_auto_start(POLL, true, true, None));
+        assert!(!should_auto_start(POLL, true, false, Some(40.0)));
+        assert!(!should_auto_start(FIRST, true, false, None));
+        assert!(!should_auto_start(FLUSH, true, false, None));
+        assert_ne!(
+            missing_cpu_label(Status::Cancelled, true),
+            missing_cpu_label(Status::NoSensor, true)
+        );
+        assert_ne!(
+            missing_cpu_label(Status::DriverFailed(5), true),
+            missing_cpu_label(Status::NoSensor, true)
+        );
+    }
 
     #[test]
     fn a_missing_sensor_never_looks_like_zero() {
