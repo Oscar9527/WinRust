@@ -2,7 +2,7 @@
 
 ## 运行时
 
-- `plugins/topbar` 是唯一的应用程序。主窗口负责绘制图标和文字，处理点击、窗口切换和悬停动画。`common` 提供样式、语言与 Windows 工具函数。
+- `plugins/topbar` 是 Dock 主程序。主窗口负责绘制图标和文字，处理点击、窗口切换和悬停动画。`common` 提供样式、语言与 Windows 工具函数。
 - `native_glass.rs` 将圆角区域按水平方向分层。紧贴 Dock 的中央层横跨两个圆角，上下各层按垂直距离平方等分，限制内侧未覆盖像素的深度。前景以圆弧法线计算抗锯齿覆盖率，阴影仅绘制在外侧。这样两端共享同一帧背景，避免部分 Windows 10 设备上窄竖条残留另一端的颜色。DWM 更新背景，不需要 Dock 持续重绘。透明效果不可用或用户选择兼容模糊时使用软件路径。背景帧和壁纸都不可用时显示半透明底色。
 - `task_window.rs` 排除桌面和任务栏窗口，保留普通文件夹。菜单回调复核窗口所属线程和进程，禁止对 Explorer、系统桌面进程和 Dock 本身执行结束进程操作。
 - `native_taskbar.rs` 标记并隐藏 Explorer 的任务栏窗口。独立等待进程在 Dock 结束后检查标记并恢复窗口。无需注册系统服务，不写入 Windows 的自动隐藏偏好。副屏只在有 Dock 时隐藏原生栏。
@@ -40,6 +40,16 @@ SearchRepair.cs 仅在交互安装后检测旧版 rust-search。必须同时匹�
 本地 `%LOCALAPPDATA%\WinRust\Dock-click.log` 的 focus-check 9 格式中，`press-activated` 和 `press-rejected` 表示补充请求的返回值。`click-activated` 表示切换前确认 Dock 已在前台。`foreground` 才表示后续检查确认目标窗口在前台。系统正常激活 Dock 时不会记录补充请求。
 
 当切换失败时，只有 Dock 仍持有前台、用户没有新操作、原窗口进程未变且仍可见可用时才尝试交还焦点。日志中的 `return-requested` 和 `return-rejected` 表示 Windows 对这次交还请求的返回值。
+
+### 内置 CPU 测温
+
+使用 `scripts/build-pure-dock.ps1` 生成完整安装包和便携版。开发机使用 .NET SDK 10 和 .NET Framework 的 C# 编译器。构建脚本按 `tools/cpu-sensor/packages.lock.json` 还原依赖，验证 BlackSharp.Driver 程序集、HAWK 驱动的哈希与微软硬件签名，执行无需管理员权限的自检。分发包包含 [LibreHardwareMonitorLib 和 BlackSharp 的许可及源码位置](../tools/cpu-sensor/NOTICE.txt) 与 [上游第三方声明](../tools/cpu-sensor/THIRD-PARTY-NOTICES.txt)。运行时仅需 Windows x64 及 .NET Framework 4.7.2 或更高版本。
+
+只有点击「启用 CPU 测温」才会解出内置读取器并申请管理员授权。主程序保留原权限。读取器使用 LibreHardwareMonitorLib 的 CPU 类别，按需加载 HAWK，按处理器分别优先选择封装温度或 Tdie，并取多路处理器中最高的读数。缺失、超出范围或超过 6 秒的数据不参与显示。连续三次无法取得温度会退出。若已有外部传感器数据，用户可直接使用。
+
+读取器只接收 Dock 的进程号和随机会话标识。它等待采样事件与 Dock 进程的退出信号，使用 16 字节会话内共享内存传递开关和带时间戳的温度。底栏和详情共用 2 秒的节拍，均隐藏时不请求新样本。关闭内置测温、关闭监视器或退出 Dock 时释放读取器。系统阻止驱动或用户拒绝授权时不会自动重试。
+
+运行 `cargo test --locked -p topbar managed_transport -- --ignored` 可用单独编译的无驱动测试进程检查跨进程读数、等待与退出。实际硬件兼容性需在允许加载驱动的目标机上另行验证。
 
 ### 空闲开销采样
 

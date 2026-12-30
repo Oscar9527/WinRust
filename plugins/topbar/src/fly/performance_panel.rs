@@ -1,6 +1,7 @@
 //! Inline Dock readout and shared details flyout. The primary bar owns the
 //! sampling session even while the optional details window is closed.
 use super::*;
+use crate::performance::cpu_sensor::{self, Status};
 use crate::performance::{HISTORY, INTERVAL_MS, Memory, Monitor, View};
 
 pub(super) const SIZE: (i32, i32) = (376, 368);
@@ -15,6 +16,8 @@ pub(super) enum Action {
     Pin,
     NextGpu,
     Help,
+    CpuDetails,
+    CpuSensor,
 }
 
 thread_local! {
@@ -46,6 +49,9 @@ pub(crate) unsafe fn sync(hwnd: HWND) {
     }
     let enabled = opt(Opt::NoPerformance) == 0;
     let active = SESSION.with_borrow(Option::is_some);
+    if !enabled && cpu_sensor::running() {
+        cpu_sensor::stop();
+    }
     if !enabled || !visible() {
         if active {
             shutdown(hwnd);
@@ -120,6 +126,9 @@ pub(crate) unsafe fn timer(hwnd: HWND, id: usize) {
         _ => return,
     }
     if !visible() || opt(Opt::NoPerformance) != 0 {
+        if opt(Opt::NoPerformance) != 0 {
+            cpu_sensor::stop();
+        }
         shutdown(hwnd);
         return;
     }
@@ -127,7 +136,7 @@ pub(crate) unsafe fn timer(hwnd: HWND, id: usize) {
         let Some(m) = session else { return };
         if m.receive() {
             refresh_bar(&m.view);
-            if is_open(Kind::Performance) && !HELP.get() && !FH.get().is_null() {
+            if is_open(Kind::Performance) && !FH.get().is_null() {
                 InvalidateRect(FH.get(), null(), 0);
             }
         }
@@ -162,7 +171,7 @@ impl From<&View> for Readout {
         let gpu = view.gpu().map(|(_, g)| g);
         Self {
             loads: [cpu.cpu, gpu.and_then(|g| g.usage), cpu.memory.map(Memory::percent)].map(percent),
-            temperatures: [view.cpu_temp, gpu.and_then(|g| g.temperature)]
+            temperatures: [view.temperature(), gpu.and_then(|g| g.temperature)]
                 .map(|t| t.map_or_else(|| "—".into(), |c| format!("{c:.0}°C"))),
         }
     }
@@ -312,6 +321,13 @@ pub(super) fn controls() -> Vec<(RECT, Act)> {
         (r(241, 10, 326, 42), Act::Monitor(Action::Pin)),
         (r(238, 328, 364, 362), Act::Monitor(Action::Help)),
     ];
+    if cpu_sensor::bundled() {
+        if HELP.get() {
+            hits.push((r(28, 153, 348, 190), Act::Monitor(Action::CpuSensor)));
+        } else {
+            hits.push((r(224, 84, 351, 130), Act::Monitor(Action::CpuDetails)));
+        }
+    }
     if !HELP.get() && SESSION.with_borrow(|s| s.as_ref().is_some_and(|m| m.view.count() > 1)) {
         hits.push((r(14, 146, 362, 231), Act::Monitor(Action::NextGpu)));
     }
@@ -323,6 +339,17 @@ pub(super) fn activate(action: Action) {
         Action::Close => close(),
         Action::Pin => PINNED.set(!PINNED.get()),
         Action::Help => HELP.set(!HELP.get()),
+        Action::CpuDetails => HELP.set(true),
+        Action::CpuSensor => {
+            if HELP.get() && cpu_sensor::bundled() {
+                cpu_sensor::toggle();
+                SESSION.with_borrow(|s| {
+                    if let Some(m) = s {
+                        unsafe { refresh_bar(&m.view) }
+                    }
+                });
+            }
+        }
         Action::NextGpu => SESSION.with_borrow_mut(|session| {
             if let Some(m) = session {
                 m.view.next_gpu();
@@ -435,15 +462,56 @@ pub(super) unsafe fn draw(dc: HDC, pad: i32) {
     if help {
         card_surface(dc, rp(14, 53, 362, 324), card(), sc(22), false);
         label(title, "CPU", rp(30, 66, 345, 96), ink, DT_LEFT);
-        let lines = [
-            t!("Запустите один из источников температуры:","Run one of these CPU sensor tools",ja:"以下のいずれかを起動してください",pt:"Abra uma destas ferramentas de sensores",zh:"运行以下任一工具后即可尝试读取温度"),
-            "Core Temp  ·  Libre Hardware Monitor",
-            "Open Hardware Monitor",
-            t!("Повторная проверка в течение 30 с.","Allow up to 30 s for detection.",ja:"検出には最大 30 秒かかります",pt:"A detecção pode levar até 30 s.",zh:"启动工具后，等待约 30 秒即可自动重新检测"),
-        ];
-        for (i, line) in lines.iter().enumerate() {
-            let y = 99 + i as i32 * 22;
-            label(normal, line, rp(30, y, 347, y + 22), dim, DT_LEFT);
+        let status = cpu_sensor::status();
+        let bundled = cpu_sensor::bundled();
+        let fallback = SESSION.with_borrow(|session| session.as_ref().is_some_and(|m| m.view.cpu_temp.is_some()));
+        let message = match status {
+            _ if !bundled => {
+                t!("Сборка без модуля","Reader not bundled in this build",ja:"このビルドには温度計がありません",pt:"Leitor ausente nesta compilação",zh:"当前开发版未打包内置测温模块")
+            }
+            Status::Active => {
+                t!("Датчик активен","Built-in CPU sensor active",ja:"内蔵センサーで測定中",pt:"Sensor integrado ativo",zh:"正在使用内置传感器读取温度")
+            }
+            Status::Starting => {
+                t!("Ожидание датчика…","Waiting for permission or data…",ja:"許可またはデータを待っています",pt:"Aguardando permissão ou dados…",zh:"正在等待授权或传感器返回数据…")
+            }
+            Status::Cancelled => {
+                t!("Запрос отменён","Permission was declined",ja:"許可されませんでした",pt:"Autorização cancelada",zh:"已取消授权，其他读数不受影响")
+            }
+            Status::NoSensor => {
+                t!("Нет данных датчика","No compatible reading available",ja:"有効な温度を取得できません",pt:"Nenhuma leitura disponível",zh:"未读到有效温度，可能受硬件或驱动限制")
+            }
+            Status::Failed => {
+                t!("Ошибка запуска датчика","Could not start the sensor",ja:"センサーを起動できませんでした",pt:"Não foi possível iniciar o sensor",zh:"测温模块启动失败，请检查系统兼容性")
+            }
+            Status::Off if fallback => {
+                t!("Внешний датчик активен","Using an existing sensor provider",ja:"既存のセンサーを使用中",pt:"Usando um sensor disponível",zh:"已有温度读数，无需再启用内置测温")
+            }
+            Status::Off => {
+                t!("Встроенный датчик CPU","Built-in CPU reader • Intel / AMD",ja:"内蔵 CPU 温度計  ·  Intel / AMD",pt:"Sensor integrado • Intel / AMD",zh:"内置 Intel / AMD 测温，无需另装监控软件")
+            }
+        };
+        label(normal, message, rp(30, 97, 347, 120), ink, DT_LEFT);
+        if bundled {
+            let note = if cpu_sensor::running() {
+                t!("До выхода из Dock","Stops when you exit the Dock",ja:"Dock の終了時に停止します",pt:"Para ao sair do Dock",zh:"仅本次运行有效，退出 Dock 时停止")
+            } else {
+                t!("Драйвер HAWK • права админа","Temporary HAWK driver • Admin access",ja:"一時ドライバー HAWK · 管理者権限が必要",pt:"Driver HAWK temporário • Administrador",zh:"每次启用需管理员授权，临时加载 HAWK 驱动")
+            };
+            label(small, note, rp(30, 121, 349, 146), dim, DT_LEFT);
+            let command = if cpu_sensor::running() {
+                t!("Остановить датчик","Stop CPU reader",ja:"温度計を停止",pt:"Parar leitura da CPU",zh:"停止内置测温")
+            } else {
+                t!("Включить датчик","Enable CPU temperature",ja:"CPU 温度を有効化",pt:"Ativar temperatura da CPU",zh:"启用 CPU 测温")
+            };
+            fill_a(
+                dc,
+                rp(28, 153, 348, 190),
+                accent,
+                if hover(Action::CpuSensor) { 55 } else { 27 },
+                sc(16),
+            );
+            label(semi, command, rp(29, 153, 347, 190), accent, DT_CENTER);
         }
         fill_a(dc, rp(30, 201, 346, 202), dim, 45, 0);
         label(title, "GPU", rp(30, 212, 345, 242), ink, DT_LEFT);
@@ -477,6 +545,8 @@ unsafe fn draw_readings(dc: HDC, pad: i32, view: &View) {
     let cpu_color = rgb(38, 119, 226);
     let gpu_color = rgb(119, 87, 217);
     let mem_color = rgb(0, 149, 127);
+    let cpu_temperature = view.temperature();
+    let offer_cpu = cpu_temperature.is_none() && cpu_sensor::bundled();
     let row = |y: i32, name: &str, model: &str, usage: Option<f32>, extra: &str, color: u32, action: bool| {
         let rc = |l, t, r, b| RECT {
             left: pad + sc(l),
@@ -504,7 +574,22 @@ unsafe fn draw_readings(dc: HDC, pad: i32, view: &View) {
         SelectObject(dc, bold);
         text(dc, &percent(usage), rc(29, 34, 87, 74), ink, DT_LEFT);
         SelectObject(dc, semi);
-        text(dc, extra, rc(226, 34, 346, 74), ink, DT_RIGHT);
+        if y == 53 && offer_cpu {
+            let text_color = fly_accent();
+            let hint = match cpu_sensor::status() {
+                Status::Starting => t!("Запуск…","Starting…",ja:"起動中…",pt:"Iniciando…",zh:"正在启动…"),
+                Status::Failed | Status::NoSensor => {
+                    t!("Нет данных ›","No data ›",ja:"取得不可 ›",pt:"Sem dados ›",zh:"暂无读数  ›")
+                }
+                _ => t!("Включить ›","Enable temp ›",ja:"温度を有効化 ›",pt:"Ativar temp. ›",zh:"启用测温  ›"),
+            };
+            if OVER.get() == Some(Act::Monitor(Action::CpuDetails)) {
+                fill_a(dc, rc(225, 38, 350, 70), text_color, 28, sc(14));
+            }
+            text(dc, hint, rc(226, 34, 342, 74), text_color, DT_RIGHT);
+        } else {
+            text(dc, extra, rc(226, 34, 346, 74), ink, DT_RIGHT);
+        }
         rc(86, 39, 219, 69)
     };
     let chart = row(
@@ -512,7 +597,7 @@ unsafe fn draw_readings(dc: HDC, pad: i32, view: &View) {
         "CPU",
         &view.cpu_name,
         latest.cpu,
-        &degrees(view.cpu_temp),
+        &degrees(cpu_temperature),
         cpu_color,
         false,
     );
@@ -580,6 +665,16 @@ mod tests {
             }
             assert!(act_at(Kind::Performance, sc(196), sc(86)).is_none());
             assert!(act_at(Kind::Performance, sc(196), sc(185)).is_none());
+            let hit = |x, y| act_at(Kind::Performance, sc(x), sc(y)).map(|(_, a)| a);
+            if cpu_sensor::bundled() {
+                assert!(hit(278, 105) == Some(Act::Monitor(Action::CpuDetails)));
+                activate(Action::CpuDetails);
+                assert!(hit(278, 105).is_none());
+                assert!(hit(173, 175) == Some(Act::Monitor(Action::CpuSensor)));
+                assert!(!cpu_sensor::running());
+                activate(Action::Help);
+            }
+            assert!(hit(173, 175).is_none());
         }
         SCALE.set(saved);
     }

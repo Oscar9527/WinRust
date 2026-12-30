@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · 正式版 v1.0.18 · 候选版 v1.0.19**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 正式版 v1.0.18 · 候选版 v1.0.20**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
@@ -19,12 +19,13 @@
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
 
-## 性能监视器（1.0.19 候选版）
+## 性能监视器（1.0.20 候选版）
 
 默认在主屏 Dock 的托盘和语言栏之间显示 CPU、GPU 的占用率和温度，以及内存占用率。每 2 秒刷新，空间不足时精简列数。**单击读数**查看最近一分钟的趋势、设备名称和内存用量。点击 GPU 区域可在多张显卡间切换，底栏同步显示所选显卡。选择「固定」可在切换应用时保留详情。
 
 - 再次单击读数、按 Esc 或点击 × 可收起详情，底栏继续更新。右键读数，选择 **关闭性能监视器** 可移除读数并停止监视器采样。在 **任务栏设置 → 任务栏按钮 → 性能监视器** 中可重新开启。原有的 CPU 和内存小组件仍各自独立。
-- 「—」表示正在取得初始样本或数据不可用。CPU 占用率和温度独立采集。温度可从正在运行的 Core Temp 共享内存或 Libre Hardware Monitor、Open Hardware Monitor 的 WMI 接口读取。Dock 不安装传感器驱动。GPU 占用率取该显卡最繁忙的引擎，温度取自显卡驱动，部分机型不提供。
+- **CPU 温度**可在 **底栏读数 → 温度说明 → 启用 CPU 测温** 中开启。安装版和便携版都已内置测温模块。无需另装或运行监控软件。每次启用时由 Windows 请求管理员授权，仅独立测温进程使用该权限，按需加载签名的 HAWK 驱动。可在同一位置停止。关闭监视器或退出 Dock 会结束测温，下次启动需重新启用。
+- CPU 占用率与温度分别采集。已运行的 Core Temp、Libre Hardware Monitor、Open Hardware Monitor 仍可提供温度。硬件不支持、系统限制驱动或未授权时，缺失的底栏读数显示「—」。GPU 占用率取该显卡最繁忙的引擎，温度取自显卡驱动，部分机型不提供。
 - 底栏与详情共用一组采样。两者都隐藏时暂停采样。关闭功能不会影响其他小组件。
 
 ## 自动隐藏与最大化
@@ -58,7 +59,7 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\WinRust\PureDock\topbar.exe"
 
 ## English
 
-**Performance monitor (1.0.19 candidate).** The primary Dock shows CPU and GPU load, available temperatures and RAM usage every two seconds. Click the readings for one minute of history. Click the GPU row to switch adapters. Right-click the readings to turn monitoring off. Re-enable it in **Bar settings → Buttons on the bar → Performance**. A dash means the reading is pending or unavailable. CPU temperature uses a running Core Temp, Libre Hardware Monitor or Open Hardware Monitor provider. GPU temperature depends on the driver.
+**Performance monitor (1.0.20 candidate).** The primary Dock shows CPU and GPU load, available temperatures and RAM usage every two seconds. Click the readings for one minute of history. Click the GPU row to switch adapters. Right-click the readings to turn monitoring off. Re-enable it in **Bar settings → Buttons on the bar → Performance**. A dash means the reading is pending or unavailable. **Sensor info → Enable CPU temperature** starts the bundled Intel/AMD reader. Only the reader asks for elevation to load the signed HAWK driver. No separate monitoring app is needed. Stop it from the same page or by disabling the monitor or quitting the Dock. Enable it again after restarting. Existing sensor providers still work. Some CPUs and driver policies may prevent readings. GPU temperature depends on the driver.
 
 WinRust Dock is a standalone Windows application launcher and window switcher. Explorer continues to manage the desktop and files. While the Dock runs, it hides the Windows taskbar by default. Enable **Bar settings → Position and size → Show Windows taskbar** to keep both visible. Right-click an empty spot or the settings gear and choose **Restore Windows taskbar and quit** to cancel sign-in startup for the installed Dock. **Close the bar** only ends the current session.
 
@@ -72,13 +73,13 @@ Press Win to open Windows Start. Moving the pointer keeps Start centered. A clic
 
 ## 开发 / Development
 
-Windows x64 · Rust stable MSVC · Visual Studio C++ Build Tools · Windows SDK · .NET Framework 4.x C# compiler
+Windows x64 · Rust stable MSVC · Visual Studio C++ Build Tools · Windows SDK · .NET Framework 4.7.2+ · .NET SDK 10 (build only)
 
 ```powershell
 cargo test --locked --workspace
 .\scripts\build-pure-dock.ps1
 ```
 
-输出目录为 `target\dist`。参见 [架构与验证](docs/ARCHITECTURE.md) 和 [项目范围](docs/FORK_CHANGES.md)。
+输出目录为 `target\dist`。单独运行 `cargo build` 只生成不含内置测温模块的开发版。打包脚本会从 NuGet 按锁文件还原依赖并验证驱动签名。详见[测温模块许可](tools/cpu-sensor/NOTICE.txt)。参见 [架构与验证](docs/ARCHITECTURE.md) 和 [项目范围](docs/FORK_CHANGES.md)。
 
 Based on [Lemxy/WinRust](https://github.com/Lemxy/WinRust). Thanks to the [upstream contributors](CONTRIBUTORS.md). Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

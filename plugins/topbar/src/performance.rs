@@ -1,4 +1,5 @@
 //! The Dock readout and its detail flyout share one sampler on the UI thread.
+pub(crate) mod cpu_sensor;
 mod gpu;
 mod temperature;
 
@@ -249,6 +250,10 @@ fn push<T>(history: &mut VecDeque<T>, value: T) {
 }
 
 impl View {
+    pub fn temperature(&self) -> Option<f32> {
+        cpu_sensor::reading().or(self.cpu_temp)
+    }
+
     pub fn select_on_start(&mut self, id: Option<u64>) {
         self.selected = id;
     }
@@ -311,6 +316,7 @@ impl View {
 
 impl Monitor {
     pub fn open(hwnd: HWND) -> Self {
+        cpu_sensor::poll();
         let (tx, updates) = mpsc::channel();
         let requests = [
             source(hwnd, tx.clone(), System::new, |s| Update::System(s.sample())),
@@ -348,8 +354,13 @@ impl Monitor {
     }
 
     pub fn poll(&self, warmup: bool) {
-        // Only rate counters need an early second reading.
-        for request in self.requests.iter().take(if warmup { 2 } else { 3 }) {
+        if !warmup {
+            cpu_sensor::poll();
+        }
+        // Skip the external provider queries while the built-in sensor is
+        // returning fresh data. Only rate counters need the warm-up tick.
+        let count = if warmup || cpu_sensor::reading().is_some() { 2 } else { 3 };
+        for request in self.requests.iter().take(count) {
             let _ = request.try_send(());
         }
     }

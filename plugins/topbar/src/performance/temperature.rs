@@ -1,4 +1,5 @@
-//! Read CPU temperatures from already-running sensor providers.
+//! Optional fallback for temperatures from already-running sensor providers.
+//! See cpu_sensor.rs for the independent, bundled reader.
 //!
 //! Core Temp documents its read-only shared mapping at
 //! https://www.alcpu.com/CoreTemp/developers.html . Libre/Open Hardware Monitor

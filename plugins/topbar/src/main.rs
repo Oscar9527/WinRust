@@ -8312,6 +8312,7 @@ fn main() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            performance::cpu_sensor::on_exit();
             return;
         }
         // Atomic single-instance guard (FindWindow alone raced when two launchers started us at once); the handle lives until exit.
@@ -8450,6 +8451,7 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        performance::cpu_sensor::on_exit();
     }
 }
 
