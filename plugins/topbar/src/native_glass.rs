@@ -33,7 +33,7 @@ fn use_lightweight(mode: u32, build: u32) -> bool {
     }
 }
 
-pub(super) fn lightweight() -> bool {
+pub(super) fn windows_build() -> u32 {
     static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let build = BUILD.get_or_init(|| unsafe {
         use windows_sys::Win32::System::Registry::{
@@ -58,7 +58,11 @@ pub(super) fn lightweight() -> bool {
             .parse()
             .unwrap_or(0)
     });
-    use_lightweight(opt(Opt::GlassMode), *build)
+    *build
+}
+
+pub(super) fn lightweight() -> bool {
+    use_lightweight(opt(Opt::GlassMode), windows_build())
 }
 
 // Compatibility mode uses the existing software renderer even if DWM

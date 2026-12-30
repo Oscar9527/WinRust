@@ -22,6 +22,7 @@ mod app_click;
 mod task_window;
 use task_window::TaskWindow;
 mod click_guard;
+mod show_desktop;
 mod click_status;
 mod clip;
 mod dock_blur;
@@ -476,8 +477,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar, NoPerformance, NoCpuSensor }
-pub(crate) const OPTS: [(Opt, &str); 24] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar, NoPerformance, NoCpuSensor, DesktopRetry }
+pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -502,6 +503,7 @@ pub(crate) const OPTS: [(Opt, &str); 24] = [
     (Opt::StartTaskbar, "topbar-start-taskbar.txt"),
     (Opt::NoPerformance, "topbar-no-performance.txt"),
     (Opt::NoCpuSensor, "topbar-no-cpu-sensor.txt"),
+    (Opt::DesktopRetry, "topbar-win-d-retry.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -6021,6 +6023,9 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     if bar.is_null() {
         return;
     }
+    if matches!(ev, 0x0003 | 0x0016 | 0x0017) {
+        show_desktop::window_event(bar, ev, w);
+    }
     if ev == 0x8001 {
         EXE_CACHE.with_borrow_mut(|m| m.remove(&(w as usize)));
     }
@@ -7411,7 +7416,7 @@ unsafe fn start_menu() {
                 open(&wide(if wt.is_some() { "wt.exe" } else { "powershell.exe" }));
             }
             "!run" => run_box(),
-            "!desktop" => if LEGACY_TASKBAR { winrust_common::desktop::toggle() } else { keys(&[VK_LWIN, VK_D]) },
+            "!desktop" => if LEGACY_TASKBAR { winrust_common::desktop::toggle() } else { show_desktop::manual() },
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
             "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
             "!sleep" => fly::sleep_now(),
@@ -7966,6 +7971,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         performance::UPDATED => monitor::updated(hwnd),
         WM_TIMER if monitor::is_timer(wp) => monitor::timer(hwnd, wp),
+        WM_INPUT => {
+            show_desktop::input(hwnd, lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_TIMER if wp == show_desktop::TIMER => show_desktop::check(hwnd),
         WM_TIMER if wp == app_click::TIMER => app_click::check(hwnd),
         WM_TIMER if wp == overflow::REDRAW => overflow::redraw(hwnd),
         WM_TIMER if wp == overflow::TIMER => overflow::tick(hwnd),
@@ -8210,6 +8220,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_DESTROY => {
+            show_desktop::listen(hwnd, false);
             monitor::shutdown(hwnd);
             RemovePropW(hwnd, wide(DOCK_READY).as_ptr());
             app_click::cancel();
@@ -8402,6 +8413,7 @@ fn main() {
         place(hwnd);
         refresh();
         BAR.store(hwnd as isize, Relaxed);
+        show_desktop::sync();
         sync_dock_size(hwnd);
         if LEGACY_TASKBAR { announce(); }
         monitor::sync(hwnd);

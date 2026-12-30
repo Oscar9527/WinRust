@@ -411,6 +411,13 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         }
         4 => {
             let mut rows = Vec::new();
+            if !LEGACY_TASKBAR {
+                rows.push(head(t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de trabalho", zh: "桌面")));
+                rows.push(toggle(t!("Повторять Win+D при сбое", "Retry Win+D if nothing changes", ja: "Win+D が効かないときに再試行", pt: "Repetir Win+D se nada mudar", zh: "Win+D 无响应时重试一次"), show_desktop::enabled(), || {
+                    set_opt(Opt::DesktopRetry, if show_desktop::enabled() { 2 } else { 1 });
+                    show_desktop::sync();
+                }).hint(t!("Отслеживает Win+D без перехвата ввода", "Detects Win+D in the background without blocking input", ja: "入力を遮らずにバックグラウンドで Win+D を検出", pt: "Detecta Win+D em segundo plano sem bloquear a entrada", zh: "在后台识别 Win+D，不拦截按键")));
+            }
             if LEGACY_TASKBAR {
                 rows.extend([
                     head(t!("Окна", "Windows", ja: "ウィンドウ", pt: "Janelas", zh: "窗口")),
@@ -474,6 +481,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     set_power_shown(true);
                     second::set_enabled(true);
                     crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
+                    show_desktop::sync();
                     evict_gp_font_cache();
                     reload_icons();
                     refresh_windows();

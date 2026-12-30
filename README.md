@@ -2,7 +2,7 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · 正式版 v1.0.22**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 正式版 v1.0.22 · 候选版 v1.0.23**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
 一个用 Rust 编写的独立 Dock。启动常用应用、切换窗口、拖动排列图标。横向玻璃 Dock 在 Windows 10 默认使用轻量半透明背景，在 Windows 11 默认使用实时模糊。桌面和文件管理器继续由 Windows 管理。
 
@@ -18,6 +18,12 @@
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
+
+## Win+D 显示桌面（1.0.23 候选版）
+
+Windows 11 默认开启 **任务栏设置 → 窗口与通知 → Win+D 无响应时重试一次**，Windows 10 可手动开启。Windows 仍然直接处理快捷键。松开 Win 和 D 后约半秒，如果前台和可见应用窗口均未变化，Dock 才补发一次 Win+D。如果开始菜单或搜索仍停在前台，Dock 会先尝试将其收起，再直接请求系统显示桌面。两种方式只会执行其中一种。正常显示桌面后，再按一次 Win+D 仍由 Windows 恢复窗口。
+
+启用时会在后台识别 Win+D，不拦截按键，不记录输入内容。继续操作、切换窗口、进入全屏应用或 Explorer 未响应时会跳过补试。关闭选项即可停止后台识别。也可右键 Dock 空白处选择 **显示桌面**。
 
 ## 性能监视器
 
@@ -59,6 +65,8 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\WinRust\PureDock\topbar.exe"
 便携版退出后直接删除下载的程序。异常退出后如需手动恢复任务栏，确认 Dock 已退出，再运行 `topbar.exe --restore`。
 
 ## English
+
+**Win+D (1.0.23 candidate).** Windows handles the shortcut first. If the foreground and open application windows stay unchanged for about half a second, the Dock can ask Explorer to show the desktop once. Change **Bar settings → Windows and notifications → Retry Win+D if nothing changes** to enable or disable background shortcut detection. It defaults to on for Windows 11 and off for Windows 10. It neither blocks keys nor records typed text. Right-click an empty part of the Dock for **Show desktop**.
 
 **Performance monitor.** The primary Dock shows CPU and GPU load, available temperatures and RAM usage every two seconds. Click the readings for one minute of history. Click the GPU row to switch adapters. Right-click the readings to turn monitoring off. Re-enable it in **Bar settings → Buttons on the bar → Performance**. A dash means the reading is pending or unavailable. CPU temperature starts automatically with the monitor. When an existing provider has no reading, the bundled Intel/AMD reader requests elevation to load the signed HAWK driver. The reader itself is unsigned. No additional app or certificate is required. Use **Sensor info** to check errors, retry or turn off automatic readings. The standalone CPU and RAM widgets have been removed. Some CPUs and driver policies may prevent readings. GPU temperature depends on the driver.
 
