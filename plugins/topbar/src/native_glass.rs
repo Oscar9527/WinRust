@@ -1,7 +1,7 @@
 //! Non-overlapping DWM surfaces approximate the capsule without blurring
 //! the foreground's transparent corners. Only the foreground accepts input.
 use super::*;
-use windows_sys::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 
 #[repr(C)]
 struct Accent {
@@ -21,16 +21,32 @@ struct Attribute {
 type SetComposition = unsafe extern "system" fn(HWND, *const Attribute) -> i32;
 thread_local! {
     static MASK: RefCell<(i32,Vec<Rect>)> = const { RefCell::new((0,Vec::new())) };
+    static MATERIAL: Cell<u32> = const { Cell::new(0) };
     static SURFACE: Cell<HWND> = const { Cell::new(null_mut()) };
     static CAPS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     static LAST: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
 }
 
-fn prefers_dwm(build: u32, setting: u32) -> bool {
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum Failure {
+    HighContrast,
+    RemoteSession,
+    Compositor,
+}
+
+thread_local! {
+    static FAILURE: Cell<Option<(Failure, std::time::Instant)>> = const { Cell::new(None) };
+}
+
+pub(super) fn failure() -> Option<Failure> {
+    FAILURE.get().map(|(reason, _)| reason)
+}
+
+fn prefers_dwm(build: u32, setting: u32, system_transparency: bool) -> bool {
     match setting {
-        1 => true,  // Explicit real-time blur, subject to DWM/transparency support.
-        2 => false, // Fixed translucent material without helper windows.
-        _ => build >= 22000,
+        1 => true, // An explicit Dock preference is independent of Windows UI transparency.
+        2 => false,
+        _ => build >= 22000 && system_transparency,
     }
 }
 
@@ -57,17 +73,15 @@ pub(super) fn windows_build() -> u32 {
     *build
 }
 
-pub(super) fn use_compositor() -> bool {
-    prefers_dwm(windows_build(), opt(Opt::BlurMode))
-}
-
 pub(super) fn active() -> bool {
     !SURFACE.get().is_null()
 }
 
 pub(super) unsafe fn reset() {
+    FAILURE.set(None);
     let hw = SURFACE.replace(null_mut());
     LAST.set(None);
+    MATERIAL.set(0);
     MASK.set((0, Vec::new()));
     for cap in CAPS.take() {
         DestroyWindow(cap);
@@ -88,8 +102,7 @@ pub(super) unsafe fn hide() {
     }
 }
 
-// Acrylic may turn into a solid fill when Windows disables transparency.
-// Fall back to just the cached translucent mask when it is unavailable.
+// Used for automatic selection only. Never change the global preference.
 unsafe fn transparency_enabled() -> bool {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     let mut value = 1u32;
@@ -115,19 +128,60 @@ unsafe extern "system" fn backdrop_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-pub(super) unsafe fn configure(enabled: bool) {
-    if !enabled || !transparency_enabled() {
+unsafe fn high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) != 0
+        && hc.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+unsafe fn fallback(reason: Failure) {
+    reset();
+    FAILURE.set(Some((reason, std::time::Instant::now())));
+    settings::glass_status_changed();
+}
+
+pub(super) unsafe fn configure() {
+    let previous = failure();
+    configure_mode(if dock() { opt(Opt::BlurMode) } else { 2 });
+    if previous.is_some() && failure().is_none() {
+        settings::glass_status_changed();
+    }
+}
+
+unsafe fn configure_mode(mode: u32) {
+    let automatic = !matches!(mode, 1 | 2);
+    if !prefers_dwm(windows_build(), mode, automatic && transparency_enabled()) {
         reset();
         return;
     }
-    if active() {
-        return;
+    // On Windows 10/11 DwmIsCompositionEnabled may return FALSE solely
+    // because of the process manifest. Check accessibility directly, then
+    // use the actual composition call as the capability test.
+    if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+        return fallback(Failure::RemoteSession);
     }
-    let mut composed = 0;
-    if DwmIsCompositionEnabled(&mut composed) < 0 || composed == 0 || GetSystemMetrics(SM_REMOTESESSION) != 0 {
-        return;
+    if high_contrast() {
+        return fallback(Failure::HighContrast);
     }
-    SURFACE.set(create_surface());
+    if !active() {
+        let surface = create_surface();
+        if surface.is_null() {
+            return fallback(Failure::Compositor);
+        }
+        SURFACE.set(surface);
+        FAILURE.set(None);
+    }
+}
+
+// Use the existing status tick only after a failure. A temporarily busy DWM,
+// remote disconnect or graphics reset must not require restarting the Dock.
+pub(super) unsafe fn retry_if_needed(bar: HWND) {
+    if FAILURE.get().is_some_and(|(_, since)| since.elapsed().as_secs() >= 15) {
+        configure();
+        if active() {
+            InvalidateRect(bar, null(), 0);
+        }
+    }
 }
 
 unsafe fn create_surface() -> HWND {
@@ -180,8 +234,13 @@ unsafe fn create_surface() -> HWND {
         Accent { state: 4, flags: 2, color: 0x01ff_ffff, animation: 0 },
         Accent { state: 3, flags: 0, color: 0, animation: 0 },
     ] {
+        // Avoid mixing two different blur kernels in one capsule.
+        if MATERIAL.get() != 0 && MATERIAL.get() != policy.state {
+            continue;
+        }
         let attr = Attribute { id: 19, data: &mut policy, size: size_of::<Accent>() };
         if set(hw, &attr) != 0 {
+            MATERIAL.set(policy.state);
             return hw;
         }
     }
@@ -189,31 +248,28 @@ unsafe fn create_surface() -> HWND {
     null_mut()
 }
 
-// Some DWM builds ignore a popup's HRGN. Use disjoint horizontal strips:
-// both rounded ends must sample the same background frame as the center.
-// Separate narrow left/right windows can reuse stale pixels from the other end.
+// Some compositors blur the entire bounding rectangle even after SetWindowRgn.
+// Cache a circular template and stretch it along the long axis of the Dock.
 type Rect = (i32, i32, i32, i32);
 
 fn bands((x, y, w, h): Rect) -> Vec<Rect> {
     let r = h as f64 / 2.0;
-    let steps = (h / 12).clamp(4, 8);
-    let mut out = Vec::with_capacity(1 + 2 * steps as usize);
+    // Extend each strip until its next uncovered pixel would sit inside
+    // the clear part of the capsule. Keep any approximation in the soft rim.
+    let inner = (r - (h as f64 / 32.0).max(3.0)).max(0.0).powi(2);
+    let mut out = Vec::with_capacity(17);
     let mut top = 1;
-    // Sample at pixel centers, as the foreground coverage shader does.
     let center = ((r - (r * r - (r - 1.5).powi(2)).sqrt() - 0.5).ceil() as i32).max(1);
-    for i in 1..=steps {
-        // Equal increments of squared vertical distance spread the radial
-        // error evenly. Equal angles left large notches close to 45 degrees.
-        let t = i as f64 / steps as f64;
-        let dy2 = (r - 1.0).powi(2) * (1.0 - t) + (r - center as f64).powi(2) * t;
-        let bottom = (r - dy2.sqrt()).round() as i32;
-        if bottom <= top {
-            continue;
-        }
+    while top < center {
         let reach = (r * r - (r - top as f64 - 0.5).powi(2)).sqrt();
         let inset = ((r - reach - 0.5).ceil() as i32).max(1);
         if inset == 1 {
             break;
+        }
+        let mut bottom = top + 1;
+        let dx2 = (r - inset as f64 + 0.5).powi(2);
+        while bottom < center && (r - bottom as f64 - 0.5).powi(2) + dx2 >= inner {
+            bottom += 1;
         }
         out.push((x + inset, y + top, w - 2 * inset, bottom - top));
         top = bottom;
@@ -226,6 +282,23 @@ fn bands((x, y, w, h): Rect) -> Vec<Rect> {
     // main surface can miss background updates on Windows 10.
     out.insert(0, (x + 1, y + top, w - 2, h - 2 * top));
     out
+}
+
+// Keep the acrylic blur continuous across the full height of the Dock.
+// Only the middle stretches when apps are added. Legacy blur sometimes leaves stale
+// colours on very narrow windows, so keep full-width rows for that API.
+fn project((l, t, width, height): Rect, (x, y, w, h): Rect, columns: bool) -> Rect {
+    if !columns {
+        return (x + l, y + t, width + w - h, height);
+    }
+    let extra = w - h;
+    if t >= h / 2 {
+        (x + t + extra, y + l, height, width)
+    } else if t + height > h / 2 {
+        (x + t, y + l, height + extra, width)
+    } else {
+        (x + t, y + l, height, width)
+    }
 }
 
 pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> bool {
@@ -243,8 +316,8 @@ pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> 
     if last == Some(rect) && ordered {
         return true;
     }
-    // Width changes on almost every magnification frame. Only the height
-    // determines the insets. No per-frame trigonometry, allocations or HWND churn.
+    // Hover animations leave the backplate stationary. App count and monitor
+    // changes can still alter its width without invalidating the end caps.
     let layout = MASK.with_borrow_mut(|m| {
         if m.0 != h || m.1.is_empty() {
             *m = (h, bands((0, 0, h, h)));
@@ -252,17 +325,14 @@ pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> 
         std::mem::take(&mut m.1)
     });
     let same_height = last.is_some_and(|r| r.3 == h);
-    let flags = SWP_NOACTIVATE
-        | SWP_NOOWNERZORDER
-        | if ordered && same_height { SWP_NOZORDER } else { SWP_SHOWWINDOW }
-        | if same_height && last.is_some_and(|r| r.0 == x && r.1 == y) { SWP_NOMOVE } else { 0 }
-        | if same_height && last.is_some_and(|r| r.2 == w) { SWP_NOSIZE } else { 0 };
+    let update_only = ordered && same_height;
+    let columns = MATERIAL.get() == 4;
     let mut caps = CAPS.take();
     while caps.len() + 1 < layout.len() {
         let cap = create_surface();
         if cap.is_null() {
             CAPS.set(caps);
-            reset();
+            fallback(Failure::Compositor);
             return false;
         }
         caps.push(cap);
@@ -272,18 +342,34 @@ pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> 
     }
     let mut batch = BeginDeferWindowPos(layout.len() as i32);
     let mut prev = bar;
-    for (surface, (l, t, width, height)) in std::iter::once(hw).chain(caps.iter().copied()).zip(layout.iter().copied())
-    {
+    for (surface, part) in std::iter::once(hw).chain(caps.iter().copied()).zip(layout.iter().copied()) {
         if batch.is_null() {
             break;
         }
-        batch = DeferWindowPos(batch, surface, prev, x + l, y + t, width + w - h, height, flags);
+        let (px, py, width, height) = project(part, rect, columns);
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if update_only && let Some(old) = last {
+            flags |= SWP_NOZORDER;
+            let (ox, oy, ow, oh) = project(part, old, columns);
+            if (ox, oy) == (px, py) {
+                flags |= SWP_NOMOVE;
+            }
+            if (ow, oh) == (width, height) {
+                flags |= SWP_NOSIZE;
+            }
+            if flags & SWP_NOMOVE != 0 && flags & SWP_NOSIZE != 0 {
+                continue;
+            }
+        } else {
+            flags |= SWP_SHOWWINDOW;
+        }
+        batch = DeferWindowPos(batch, surface, prev, px, py, width, height, flags);
         prev = surface;
     }
     MASK.set((h, layout));
     CAPS.set(caps);
     if batch.is_null() || EndDeferWindowPos(batch) == 0 {
-        reset();
+        fallback(Failure::Compositor);
         return false;
     }
     LAST.set(Some(rect));
@@ -298,28 +384,55 @@ mod tests {
     #[test]
     fn compositor_is_optional_and_unknown_builds_keep_the_lightweight_mask() {
         for build in [0, 19045, 22000, 26100] {
-            assert_eq!(prefers_dwm(build, 0), build >= 22000);
-            assert!(prefers_dwm(build, 1));
-            assert!(!prefers_dwm(build, 2));
-            assert_eq!(prefers_dwm(build, 999), prefers_dwm(build, 0));
+            for transparency in [true, false] {
+                assert_eq!(prefers_dwm(build, 0, transparency), build >= 22000 && transparency);
+                assert!(prefers_dwm(build, 1, transparency));
+                assert!(!prefers_dwm(build, 2, transparency));
+                assert_eq!(prefers_dwm(build, 999, transparency), prefers_dwm(build, 0, transparency));
+            }
         }
     }
 
+    fn placed(rect: Rect) -> Vec<Rect> {
+        let h = rect.3;
+        bands((0, 0, h, h)).into_iter().map(|part| project(part, rect, MATERIAL.get() == 4)).collect()
+    }
+
     #[test]
-    fn magnification_keeps_the_same_end_caps_and_only_extends_the_middle() {
-        for h in 4..=192 {
+    fn wider_docks_keep_the_same_end_caps_and_only_extend_the_middle() {
+        for h in 4..=256 {
             let template = bands((0, 0, h, h));
             for w in [h, h + 1, h * 11, 3840] {
-                let projected: Vec<_> =
-                    template.iter().map(|&(x, y, span, height)| (-130 + x, 410 + y, span + w - h, height)).collect();
-                assert_eq!(projected, bands((-130, 410, w, h)));
+                let rect = (-130, 410, w, h);
+                let old: Vec<_> = template.iter().map(|&p| project(p, rect, false)).collect();
+                assert_eq!(old, bands(rect));
+                let mut cols: Vec<_> = template.iter().map(|&p| project(p, rect, true)).collect();
+                for (index, &part) in template.iter().enumerate() {
+                    let (x, y, width, height) = cols[index];
+                    let new = project(part, (-145, 410, w + 30, h), true);
+                    assert_eq!((new.1, new.2, new.3), (y, width + if index == 0 { 30 } else { 0 }, height));
+                    for px in [x, x + width - 1] {
+                        for py in [y, y + height - 1] {
+                            let d = sdf_capsule(px as f32 + 0.5, py as f32 + 0.5, -130., 410., w as f32, h as f32).0;
+                            assert!(d <= 0.001, "h={h}, w={w}, d={d}");
+                        }
+                    }
+                }
+                cols.sort_unstable();
+                let mut next = -129;
+                for (x, y, width, height) in cols {
+                    assert_eq!(x, next);
+                    assert!(width > 0 && height > 0 && y > 410 && y + height < 410 + h);
+                    next += width;
+                }
+                assert_eq!(next, -131 + w);
             }
         }
     }
 
     #[test]
-    fn common_dpi_sizes_keep_unblurred_pixels_inside_the_soft_rim() {
-        for h in [40, 48, 56, 64, 72, 84, 96, 112, 160] {
+    fn unblurred_pixels_stay_inside_the_soft_rim_at_every_scale() {
+        for h in 4..=256 {
             let w = 10 * h;
             for (x, top, _, count) in bands((0, 0, w, h)) {
                 for y in top..top + count {
@@ -411,14 +524,15 @@ mod tests {
         let r = RECT { left: 120, top: 150, right: 120 + width, bottom: 250 };
         assert!(commit_pargb_frame(bar, dc, r, width, 100));
         ShowWindow(bar, SW_SHOWNOACTIVATE);
-        configure(true);
-        if !transparency_enabled() {
-            // The application must respect this setting. Separately exercise
-            // an isolated compositor window, without altering the user's registry.
-            assert!(!active(), "transparency is off, expected alpha-only fallback");
-            eprintln!("Transparency disabled: fallback verified. Probing DWM on the test surface only.");
-            SURFACE.set(create_surface());
+        let system = transparency_enabled();
+        configure_mode(0);
+        if !system || windows_build() < 22000 {
+            assert!(!active(), "automatic mode should use the lightweight mask");
         }
+        configure_mode(1);
+        assert_eq!(transparency_enabled(), system);
+        assert_eq!(failure(), None);
+        eprintln!("Real-time mode, system transparency={system}, build={}", windows_build());
         assert!(active() && place_behind(bar, 120, 150 + pad, width, height));
         assert_eq!(GetWindow(bar, GW_HWNDNEXT), SURFACE.get());
         let draw = |left, right| {
@@ -456,7 +570,7 @@ mod tests {
             assert_eq!(GetPixel(screen, 200, 154), left);
             // Read every strip from one frame so a delayed cap cannot
             // borrow a passing result from the next frame.
-            let rows = bands((120, 150 + pad, width, height));
+            let rows = placed((120, 150 + pad, width, height));
             let shot = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, width, 100);
             let prev = SelectObject(shot, bitmap as _);
@@ -464,10 +578,16 @@ mod tests {
             let ready = loop {
                 DwmFlush();
                 assert_ne!(BitBlt(shot, 0, 0, width, 100, screen, 120, 150, SRCCOPY | CAPTUREBLT), 0);
-                if rows.iter().all(|&(_, y, _, h)| {
-                    [mid - 40, mid + 40].iter().all(|&x| {
-                        let c = GetPixel(shot, x, y - 150 + h / 2);
-                        c != CLR_INVALID && ((c >> 8 & 255) > 160) == (left == 0x00ff00)
+                if rows.iter().all(|&(x, y, w, h)| {
+                    let sample_x = x - 120 + w / 2;
+                    let xs = if w > width / 2 { [mid - 40, mid + 40] } else { [sample_x; 2] };
+                    xs.iter().all(|&px| {
+                        let c = GetPixel(shot, px, y - 150 + h / 2);
+                        let target = if px < mid { left } else { right };
+                        c != CLR_INVALID
+                            && [0, 8, 16]
+                                .iter()
+                                .all(|&shift| (((c >> shift) & 255u32) > 160) == (((target >> shift) & 255u32) > 0))
                     })
                 }) {
                     break true;
@@ -481,9 +601,9 @@ mod tests {
             let markers = corners.map(|(x, y)| GetPixel(shot, x, y));
             let edges = [6, width - 7].map(|x| GetPixel(shot, x, 50));
             if !ready {
-                for &(_, y, _, h) in &rows {
-                    let colors = [mid - 40, mid + 40].map(|x| GetPixel(shot, x, y - 150 + h / 2));
-                    eprintln!("strip y={y} h={h} got={colors:06x?} left={left:06x} right={right:06x}");
+                for &(x, y, w, h) in &rows {
+                    let color = GetPixel(shot, x - 120 + w / 2, y - 150 + h / 2);
+                    eprintln!("surface x={x} y={y} w={w} h={h} got={color:06x} left={left:06x} right={right:06x}");
                 }
             }
             SelectObject(shot, prev);
@@ -519,7 +639,7 @@ mod tests {
         if width >= 1200 && std::env::var_os("WINRUST_GLASS_TIMING").is_some() {
             let bg_dc = GetDC(bg);
             for blur in [true, false, false, true] {
-                configure(blur);
+                configure_mode(if blur { 1 } else { 2 });
                 if blur {
                     assert!(place_behind(bar, 120, 150 + pad, width, height));
                 }
@@ -551,7 +671,7 @@ mod tests {
         let check_bounds = |rect: (i32, i32, i32, i32)| {
             let (x, y, w, h) = rect;
             assert!(place_behind(bar, x, y, w, h));
-            let expected = bands(rect);
+            let expected = placed(rect);
             CAPS.with_borrow(|caps| {
                 let mut previous = bar;
                 for (i, surface) in std::iter::once(SURFACE.get()).chain(caps.iter().copied()).enumerate() {
@@ -588,7 +708,7 @@ mod tests {
         check_bounds((125, 163, 300, 70));
         check_bounds((120, 150 + pad, width, height));
         hide();
-        configure(false);
+        configure_mode(2);
         assert!(!active());
         SelectObject(dc, old);
         DeleteObject(bmp as _);

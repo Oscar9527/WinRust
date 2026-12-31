@@ -19,6 +19,7 @@ use winrust_common as i18n;
 use winrust_common::style::{card, on_accent, pal, rgb, style, ui_face};
 const LEGACY_TASKBAR: bool = false;
 mod app_click;
+mod dock_wave;
 mod launcher;
 mod task_window;
 use task_window::TaskWindow;
@@ -77,7 +78,7 @@ use windows_sys::Win32::{
             GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpPen, GpSolidFill,
             GpStringFormat, InterpolationModeBilinear, InterpolationModeHighQualityBicubic, LineCapRound, PixelFormatAlpha, PixelFormatGDI,
             PixelFormatPAlpha, PixelOffsetModeHalf, RectF, SmoothingModeAntiAlias, StringAlignmentCenter, StringAlignmentFar,
-            StringAlignmentNear, StringTrimmingEllipsisCharacter, StringTrimmingEllipsisWord, TextRenderingHintAntiAlias, UnitPixel,
+            StringAlignmentNear, StringTrimmingEllipsisCharacter, StringTrimmingEllipsisWord, StringTrimmingNone, TextRenderingHintAntiAlias, UnitPixel,
         },
     },
     NetworkManagement::WiFi::*,
@@ -159,7 +160,7 @@ pub(crate) unsafe fn apply_bar_backdrop(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
         LAYERED_READY.set(true);
     }
-    native_glass::configure(dock() && native_glass::use_compositor());
+    native_glass::configure();
 }
 /// Transparent click-through margin around the visual dock pill `(left, top, right, bottom)`.
 /// Holds soft 3D drop shadows without clipping and gives Style::Glass room for magnified icons to rise above the pill.
@@ -2329,12 +2330,12 @@ fn slot_key(i: i32, lead: &[i32], first: usize) -> i32 {
 }
 
 /// The gear, search and Task View; `dx` offsets shift Gear / Search / Task View when `Style::Glass` expands.
-unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT, gear_dx: i32, search_dx: i32, tv_dx: i32) {
+unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT, dx: i32) {
     let prev_f = SelectObject(dc, f_glyph);
     let all = [
-        (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x + gear_dx), sc(GEAR_X.1), "\u{E713}"),
-        (SEARCH, l.lead_pos(SEARCH).map(|x| x + search_dx), l.bw, "\u{E721}"),
-        (TASKVIEW, l.lead_pos(TASKVIEW).map(|x| x + tv_dx), l.bw, "\u{E7C4}"),
+        (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x + dx), sc(GEAR_X.1), "\u{E713}"),
+        (SEARCH, l.lead_pos(SEARCH).map(|x| x + dx), l.bw, "\u{E721}"),
+        (TASKVIEW, l.lead_pos(TASKVIEW).map(|x| x + dx), l.bw, "\u{E7C4}"),
     ];
     for (k, at, len, glyph) in all {
         let Some(at) = at else { continue };
@@ -2479,12 +2480,8 @@ unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButton> {
     let (pl, _, pr, _) = dock_pad();
     let (axis, length) = if vert() { (y, rect.bottom) } else { (x - pl, (rect.right - pl - pr).max(1)) };
     // Use the same expanded slot boundaries as painting and click hit-testing.
-    if !vert() && glass_magnify() {
-        if let Some(key) = LAST_WAVE.with_borrow(|wave| {
-            wave.as_ref().and_then(|(_, _, slots)| wave_hit(slots, axis as f32, true))
-        }) {
-            return button_key(key);
-        }
+    if !vert() && let Some(key) = LAST_WAVE.with_borrow(|last| last.as_ref()?.hit(axis as f32, true)) {
+        return button_key(key);
     }
     let layout = layout(length);
     let count = primary_n() as i32;
@@ -2543,87 +2540,85 @@ fn layout(w: i32) -> Layout {
     Layout { lead, gear_x, x0, bw, gap, power, apps, sys, perf, wid, clock }
 }
 
-unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
-    let mut r: RECT = zeroed();
-    GetClientRect(hwnd, &mut r);
-    let (pl, pt, pr, pb) = dock_pad();
-    // a side bar runs the same layout along its height
-    let (x, l, ly, ph) = if vert() {
-        (y, layout(r.bottom), 0, r.right)
-    } else {
-        let lx = x - pl;
-        let ly = y - pt;
-        let pw = (r.right - pl - pr).max(1);
-        let ph = (r.bottom - pt - pb).max(1);
-        let l = layout(pw);
-        if glass_magnify() {
-            let wave = LAST_WAVE.with_borrow(|w| w.clone());
-            if let Some((left_exp, right_exp, slots)) = wave {
-                let ldx = left_exp.round() as i32;
-                let rdx = right_exp.round() as i32;
-                if lx < -ldx || lx >= pw + rdx {
-                    return NONE;
-                }
-                let fx = lx as f32;
-                let in_bar_y = ly >= 0 && ly < ph;
-                if let Some(k) = wave_hit(&slots, fx, in_bar_y) {
-                    return k;
-                }
-                if !in_bar_y {
-                    return NONE;
-                }
-                let rx = lx - rdx;
-                if rx >= l.clock.1 { return if LEGACY_TASKBAR { SHOWDESK } else { NONE }; }
-                if rx >= l.clock.0 { return CLOCK; }
-                if rx >= l.power.0 { return power_keys().get(((rx - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE); }
-                if rx >= l.sys.0 {
-                    let d = rx - l.sys.0;
-                    let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
-                    return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
-                }
-                if rx >= l.perf.0 { return PERFORMANCE; }
-                if rx >= l.wid.0 { return NONE; }
-                if rx >= l.apps.0 { return TAPP + (rx - l.apps.0) / sc(24); }
-                let kx = lx + ldx;
-                if opt(Opt::NoGear) == 0 && kx < l.gear_x + sc(GEAR_X.1) {
-                    return GEAR;
-                }
-                return NONE;
-            }
+/// Coordinates relative to the visible strip, shared by hit-testing and
+/// magnification. On a side bar the long axis runs down the screen.
+struct BarPointer {
+    l: Layout,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    vertical: bool,
+}
+
+impl BarPointer {
+    unsafe fn read(hwnd: HWND, x: i32, y: i32) -> Self {
+        let mut r: RECT = zeroed();
+        GetClientRect(hwnd, &mut r);
+        let vertical = vert();
+        let (x, y, width, height) = if vertical {
+            (y, x, r.bottom, r.right)
+        } else {
+            let (pl, pt, pr, pb) = dock_pad();
+            (x - pl, y - pt, r.right - pl - pr, r.bottom - pt - pb)
+        };
+        Self { l: layout(width.max(1)), x, y, width, height, vertical }
+    }
+
+    fn key(&self) -> i32 {
+        if self.vertical {
+            self.resolve(None)
+        } else {
+            LAST_WAVE.with_borrow(|wave| self.resolve(wave.as_ref()))
         }
-        if lx < 0 || lx >= pw || (!glass_magnify() && (ly < 0 || ly >= ph)) {
+    }
+
+    fn resolve(&self, wave: Option<&dock_wave::Frame>) -> i32 {
+        let l = &self.l;
+        let (left, right) = wave.map_or((0, 0), dock_wave::Frame::expansion);
+        if self.x < -left || self.x >= self.width + right {
             return NONE;
         }
-        (lx, l, ly, ph)
-    };
-    let _ = (ly, ph);
-    if opt(Opt::NoGear) == 0 && x < l.gear_x + sc(GEAR_X.1) {
-        return GEAR;
+        let inside = (0..self.height).contains(&self.y);
+        if let Some(key) = wave.and_then(|frame| frame.hit(self.x as f32, inside)) {
+            return key;
+        }
+        // The shadow is not a button. Only lifted icons extend above/below
+        // the strip, never power, the clock, the tray or settings.
+        if !inside {
+            return NONE;
+        }
+        if opt(Opt::NoGear) == 0 && self.x + left < l.gear_x + sc(GEAR_X.1) {
+            return GEAR;
+        }
+        let x = self.x - right;
+        if x >= l.clock.1 {
+            return if LEGACY_TASKBAR { SHOWDESK } else { NONE };
+        }
+        if x >= l.clock.0 {
+            return CLOCK;
+        }
+        if x >= l.power.0 {
+            return power_keys().get(((x - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE);
+        }
+        if x >= l.sys.0 {
+            let d = x - l.sys.0;
+            let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
+            return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
+        }
+        if x >= l.perf.0 { return PERFORMANCE; }
+        if x >= l.wid.0 { return NONE; }
+        if x >= l.apps.0 { return TAPP + (x - l.apps.0) / sc(24); }
+        if wave.is_some() { return NONE; }
+        let first = first_button();
+        let n = primary_n().saturating_sub(first) as i32 + l.lead;
+        let (d, step) = (x - l.x0, l.bw + l.gap);
+        if d < 0 || d % step >= l.bw || d / step >= n { NONE } else { slot_key(d / step, lead_keys(), first) }
     }
-    if x >= l.clock.1 {
-        return if LEGACY_TASKBAR { SHOWDESK } else { NONE };
-    }
-    if x >= l.clock.0 {
-        return CLOCK;
-    }
-    if x >= l.power.0 {
-        return power_keys().get(((x - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE);
-    }
-    if x >= l.sys.0 {
-        let d = x - l.sys.0;
-        let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
-        return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
-    }
-    if x >= l.perf.0 { return PERFORMANCE; }
-    if x >= l.wid.0 {
-        return NONE; // a widget is text only
-    }
-    if x >= l.apps.0 {
-        return TAPP + (x - l.apps.0) / sc(24);
-    }
-    let n = primary_n().saturating_sub(first_button()) as i32 + l.lead;
-    let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), first_button()) }
+}
+
+unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
+    BarPointer::read(hwnd, x, y).key()
 }
 
 // ---------- animation ----------
@@ -2727,81 +2722,10 @@ thread_local! {
     static MAG_X: Cell<f32> = const { Cell::new(0.0) };
     static MAG_P: Cell<f32> = const { Cell::new(0.0) };
     static MAG_T: Cell<f64> = const { Cell::new(0.0) };
-    static LAST_WAVE: RefCell<Option<(f32, f32, Vec<(i32, f32, f32)>)>> = const { RefCell::new(None) };
-}
-
-struct DockWave {
-    scales: Vec<f32>,
-    centers: Vec<f32>,
-    half_widths: Vec<f32>,
-    left_exp: f32,
-    right_exp: f32,
-}
-
-/// Resolves a point `fx` against exact non-overlapping `(key, x0, x1)` wave intervals; negative keys (`SEARCH`, `TASKVIEW`) only match inside the bar body.
-fn wave_hit(slots: &[(i32, f32, f32)], fx: f32, in_bar_y: bool) -> Option<i32> {
-    slots
-        .iter()
-        .find(|&&(k, x0, x1)| fx >= x0 && fx < x1 && (in_bar_y || k >= 0))
-        .map(|&(k, _, _)| k)
-}
-
-/// Computes elastic macOS Dock magnification with symmetric, zero-ripple expansion around the center strip.
-#[allow(clippy::too_many_arguments)]
-fn compute_dock_wave(
-    base_centers: &[f32],
-    is_app: &[bool],
-    slot_step: f32,
-    base_icon: f32,
-    cursor_x: f32,
-    radius: f32,
-    max_extra: f32,
-    strength: f32,
-    max_left: f32,
-    max_right: f32,
-) -> DockWave {
-    let n = base_centers.len();
-    if n == 0 || strength <= 0.0 || slot_step <= 0.0 {
-        return DockWave {
-            scales: vec![1.0; n],
-            centers: base_centers.to_vec(),
-            half_widths: vec![0.5 * slot_step; n],
-            left_exp: 0.0,
-            right_exp: 0.0,
-        };
-    }
-    let mut scales = Vec::with_capacity(n);
-    let mut dws = Vec::with_capacity(n);
-    let mut raw_total = 0.0f32;
-    for i in 0..n {
-        let sc_i = if is_app.get(i).copied().unwrap_or(false) {
-            magnify_scale(base_centers[i] - cursor_x, radius, max_extra, strength)
-        } else {
-            1.0
-        };
-        let dw_i = (base_icon * (sc_i - 1.0) * 0.78).max(0.0);
-        raw_total += dw_i;
-        scales.push(sc_i);
-        dws.push(dw_i);
-    }
-    let max_l = max_left.max(0.0);
-    let max_r = max_right.max(0.0);
-    let total_exp = raw_total.min(max_l + max_r);
-    let mut left_exp = (0.5 * total_exp).min(max_l);
-    let right_exp = (total_exp - left_exp).min(max_r);
-    left_exp = (total_exp - right_exp).min(max_l);
-    let scale_dw = if raw_total > 1e-4 { (left_exp + right_exp) / raw_total } else { 0.0 };
-
-    let mut centers = Vec::with_capacity(n);
-    let mut half_widths = Vec::with_capacity(n);
-    let mut acc_dw = 0.0f32;
-    for i in 0..n {
-        let eff_dw = dws[i] * scale_dw;
-        centers.push(base_centers[i] - left_exp + acc_dw + 0.5 * eff_dw);
-        half_widths.push(0.5 * (slot_step + eff_dw));
-        acc_dw += eff_dw;
-    }
-    DockWave { scales, centers, half_widths, left_exp, right_exp }
+    // A hit must always use the last successfully displayed frame. Do not
+    // borrow either buffer across Win32 calls which may re-enter the bar.
+    static LAST_WAVE: RefCell<Option<dock_wave::Frame>> = const { RefCell::new(None) };
+    static NEXT_WAVE: RefCell<dock_wave::Frame> = RefCell::default();
 }
 
 /// Two damped macOS-style icon bounces over 640 ms (`0.0..=1.0`).
@@ -2941,7 +2865,11 @@ unsafe fn bar_anim(hwnd: HWND) {
     BAR_T.set(now_ms());
     let hide = FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed);
     BAR_ANIM_DIR.set(if hide { -1 } else { 1 });
-    SetTimer(hwnd, 5, 10, None);
+    if SetTimer(hwnd, 5, 10, None) == 0 {
+        // Jump to the requested edge instead of leaving a half-hidden bar.
+        BAR_P.set(if hide { 0.0 } else { 1.0 });
+        bar_step(hwnd);
+    }
 }
 
 unsafe fn bar_step(hwnd: HWND) {
@@ -2964,7 +2892,9 @@ unsafe fn bar_step(hwnd: HWND) {
         let mut r: RECT = zeroed();
         let got = GetWindowRect(hwnd, &mut r) != 0;
         let changed = !got || r.left != px || r.top != py || (r.right - r.left) != nw || (r.bottom - r.top) != nh;
-        SetWindowPos(hwnd, HWND_TOPMOST, px, py, nw, nh, SWP_NOACTIVATE | z_flag);
+        if changed || shown {
+            SetWindowPos(hwnd, HWND_TOPMOST, px, py, nw, nh, SWP_NOACTIVATE | z_flag);
+        }
         if changed && !LEGACY_TASKBAR {
             clip_to_work_area(hwnd, (px, py, nw, nh));
         }
@@ -2977,7 +2907,9 @@ unsafe fn bar_step(hwnd: HWND) {
         let mut r: RECT = zeroed();
         let got = GetWindowRect(hwnd, &mut r) != 0;
         let changed = !got || r.left != px || r.top != py;
-        SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | z_flag);
+        if changed || shown {
+            SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | z_flag);
+        }
         if changed && !LEGACY_TASKBAR { clip_to_work_area(hwnd, bar_win_rect()); }
         changed || shown || (p == 1.0 && target == 1.0)
     };
@@ -2990,7 +2922,8 @@ unsafe fn bar_step(hwnd: HWND) {
         BAR_ANIM_DIR.set(0);
         if p == 0.0 {
             native_glass::hide();
-            ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
+            ShowWindow(hwnd, SW_HIDE); // a hidden bar cannot cover a game
+            monitor::sync(hwnd); // keep sampling only if the details panel is open
         }
     }
 }
@@ -3308,7 +3241,9 @@ unsafe fn fs_update(hwnd: HWND) {
     let poll = reveal || ah || DESK_HIDE.load(Relaxed) || FULLSCREEN.load(Relaxed) || FS_OFF.get() != 0;
     if FS_POLL.replace(poll) != poll {
         if poll {
-            SetTimer(hwnd, 3, 250, None);
+            if SetTimer(hwnd, 3, 250, None) == 0 {
+                FS_POLL.set(false); // let the status tick retry
+            }
         } else {
             KillTimer(hwnd, 3);
         }
@@ -3976,8 +3911,12 @@ unsafe fn draw_text_gp(dc: HDC, s: &str, r: RECT, c: u32, raw_flags: u32) -> boo
         let wrap = (raw_flags & DT_WORDBREAK) != 0;
         let trim = if (raw_flags & DT_WORD_ELLIPSIS) != 0 {
             StringTrimmingEllipsisWord
-        } else {
+        } else if (raw_flags & DT_END_ELLIPSIS) != 0 {
             StringTrimmingEllipsisCharacter
+        } else {
+            // Editable text scrolls, and the native selection includes the
+            // last visible character. Never replace it by a synthetic ellipsis.
+            StringTrimmingNone
         };
         GdipSetStringFormatAlign(fmt, halign);
         GdipSetStringFormatLineAlign(fmt, valign);
@@ -4812,7 +4751,9 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     };
     if relevant && !WIN_DIRTY.replace(true) {
         let delay = if is_task_view_or_switcher_active() { 200 } else { 60 };
-        SetTimer(bar, 8, delay, None);
+        if SetTimer(bar, 8, delay, None) == 0 {
+            WIN_DIRTY.set(false); // allow the next window event to schedule a refresh
+        }
     }
 }
 
@@ -4888,7 +4829,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let active_bg = mix(pal().active, pal().accent, 0.12);
     let cell = |y: i32, len: i32| RECT { left: lft, top: y, right: rgt, bottom: y + len };
 
-    paint_lead_shifted(dc, &l, hot, f_glyph, cell, 0, 0, 0);
+    paint_lead_shifted(dc, &l, hot, f_glyph, cell, 0);
 
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate().skip(first_button()) {
@@ -5064,16 +5005,16 @@ impl Drop for ScreenDcGuard {
 }
 
 unsafe fn commit_pargb_frame(hwnd: HWND, dc: HDC, wr: RECT, w: i32, h: i32) -> bool {
-    let mut dst = POINT { x: wr.left, y: wr.top };
-    let mut sz = SIZE { cx: w, cy: h };
-    let mut src = POINT { x: 0, y: 0 };
+    let dst = POINT { x: wr.left, y: wr.top };
+    let sz = SIZE { cx: w, cy: h };
+    let src = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    let mut ok = UpdateLayeredWindow(hwnd, null_mut(), &mut dst, &mut sz, dc, &mut src, 0, &blend, ULW_ALPHA) != 0;
+    let mut ok = UpdateLayeredWindow(hwnd, null_mut(), &dst, &sz, dc, &src, 0, &blend, ULW_ALPHA) != 0;
     if !ok {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if (ex & WS_EX_LAYERED as isize) != 0 {
@@ -5081,7 +5022,7 @@ unsafe fn commit_pargb_frame(hwnd: HWND, dc: HDC, wr: RECT, w: i32, h: i32) -> b
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
         LAYERED_READY.set(true);
-        ok = UpdateLayeredWindow(hwnd, null_mut(), &mut dst, &mut sz, dc, &mut src, 0, &blend, ULW_ALPHA) != 0;
+        ok = UpdateLayeredWindow(hwnd, null_mut(), &dst, &sz, dc, &src, 0, &blend, ULW_ALPHA) != 0;
     }
     LAST_ULW_OK.set(ok);
     ok
@@ -5138,43 +5079,22 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     let leads = lead_keys();
     let base_isz = icon_px().min(l.bw - sc(6)) as f32;
 
-    let (slot_keys, base_centers, wave) = if !is_vert {
-        let count = BTNS.with_borrow(|btns| btns.len().min(PRIMARY_N.get()));
-        let group_slots = (count as i32 + l.lead - first_button() as i32).max(0);
-        let mut keys = Vec::with_capacity(group_slots as usize);
-        let mut centers = Vec::with_capacity(group_slots as usize);
-        let mut is_app = Vec::with_capacity(group_slots as usize);
-        for slot in 0..group_slots {
-            let k = slot_key(slot, leads, first_button());
-            keys.push(k);
-            centers.push((l.x0 + slot * (l.bw + l.gap) + l.bw / 2) as f32);
-            is_app.push(k >= 0 && (k as usize) < count);
-        }
-        let slot_step = (l.bw + l.gap).max(1) as f32;
-        let wave = if glass_magnify() && mag_s > 0.001 && !centers.is_empty() {
-            let mag_rad = slot_step * 3.0;
-            let max_left = (pl - sc(8)).max(0) as f32;
-            let max_right = (pr - sc(8)).max(0) as f32;
-            let w = compute_dock_wave(&centers, &is_app, slot_step, base_isz, mag_x, mag_rad, 0.88, mag_s, max_left, max_right);
-            let hit_slots: Vec<(i32, f32, f32)> = keys
-                .iter()
-                .enumerate()
-                .map(|(idx, &k)| (k, w.centers[idx] - w.half_widths[idx], w.centers[idx] + w.half_widths[idx]))
-                .collect();
-            LAST_WAVE.set(Some((w.left_exp, w.right_exp, hit_slots)));
-            w
-        } else {
-            LAST_WAVE.set(None);
-            DockWave { scales: vec![1.0; centers.len()], centers: centers.clone(), half_widths: vec![0.5 * slot_step; centers.len()], left_exp: 0.0, right_exp: 0.0 }
+    let first = first_button();
+    let count = primary_n();
+    let slots = leads.len() + count.saturating_sub(first);
+    let center0 = l.x0 + l.bw / 2;
+    let step = l.bw + l.gap;
+    let wave = (mag_s > 0.001 && slots != 0).then(|| {
+        let mut frame = NEXT_WAVE.take();
+        let row = dock_wave::Row {
+            first_center: center0 as f32, step: step.max(1) as f32, icon: base_isz,
+            margins: (!native_glass::active()).then(|| ((pl - sc(8)).max(0) as f32, (pr - sc(8)).max(0) as f32)),
         };
-        (keys, centers, wave)
-    } else {
-        LAST_WAVE.set(None);
-        (Vec::new(), Vec::new(), DockWave { scales: Vec::new(), centers: Vec::new(), half_widths: Vec::new(), left_exp: 0.0, right_exp: 0.0 })
-    };
-
-    let left_dx = -wave.left_exp.round() as i32;
-    let right_dx = wave.right_exp.round() as i32;
+        frame.rebuild(row, (0..slots as i32).map(|i| slot_key(i, leads, first)), mag_x, mag_s);
+        frame
+    });
+    let (left_exp, right_dx) = wave.as_ref().map_or((0, 0), dock_wave::Frame::expansion);
+    let left_dx = -left_exp;
     let dc = {
         let Some((d, bits)) = CANVAS_DIB.with_borrow_mut(|c| c.ensure(wdc, cr.right, h)) else {
             LAST_ULW_OK.set(false);
@@ -5188,7 +5108,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
             GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
             GdipSetPixelOffsetMode(gp, PixelOffsetModeHalf);
             GdipSetTextRenderingHint(gp, TextRenderingHintAntiAlias);
-            let interp = if glass_magnify() && mag_s > 0.001 && BUSY.get() {
+            let interp = if wave.is_some() && BUSY.get() {
                 InterpolationModeBilinear
             } else {
                 InterpolationModeHighQualityBicubic
@@ -5214,43 +5134,25 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: ox + x, top, right: ox + x + w, bottom: bot };
     let hot = HOT.get();
-    let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
-    let lead_dx = |target: i32| {
-        slot_keys
-            .iter()
-            .position(|&k| k == target)
-            .map_or(left_dx, |idx| (wave.centers[idx] - base_centers[idx]).round() as i32)
-    };
-
-    paint_lead_shifted(dc, &l, hot, f_glyph, cell, left_dx, lead_dx(SEARCH), lead_dx(TASKVIEW));
-
-    // Start, pinned apps, open windows (center) — drawn sorted by magnification so larger hovered icons sit on top
+    // Lead controls never magnify, so all shift by the same left expansion.
+    paint_lead_shifted(dc, &l, hot, f_glyph, cell, left_dx);
     let icon_space = win_reveal::icon_space(wr, oy + ph);
     BTNS.with_borrow(|btns| {
-        let count = btns.len().min(PRIMARY_N.get());
-        let mut items: Vec<(usize, f32, f32)> = (first_button()..count)
-            .map(|i| {
-                if let Some(pos) = slot_keys.iter().position(|&k| k == i as i32) {
-                    (i, wave.scales[pos], wave.centers[pos])
-                } else {
-                    (i, 1.0, l.btn_pos(i as i32) as f32 + 0.5 * l.bw as f32)
-                }
-            })
-            .collect();
-        if glass_magnify() && mag_s > 0.001 {
-            items.sort_by_key(|&(_, scale, _)| (scale * 1000.0) as i32);
-        }
-        for (i, scale, local_cx_f) in items {
-            let b = &btns[i];
+        for pos in 0..count.saturating_sub(first) {
+            let (i, scale, local_cx_f) = if let Some(frame) = &wave {
+                let Some(icon) = frame.icon(pos) else { continue };
+                icon
+            } else {
+                let slot = (leads.len() + pos) as i32;
+                (first + pos, 1.0, (center0 + slot * step) as f32)
+            };
+            let Some(b) = btns.get(i) else { continue };
             let draw_cx_f = ox as f32 + local_cx_f;
             let draw_cx = draw_cx_f.round() as i32;
             let r = RECT { left: draw_cx - l.bw / 2, top, right: draw_cx + l.bw / 2, bottom: bot };
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
-            if !glass_magnify() && (th > 0.01 || ta > 0.01 || tp > 0.0) {
-                fill_bar_state(dc, r, th, ta, tp, pal().bg, pal().hover, active_bg, sc(8));
-            }
+            let tp = press_t(i as i32);
             if att {
                 if pargb_dc() {
                     fill_a(dc, r, pal().accent, 110, sc(8));
@@ -5258,22 +5160,14 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                     fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
                 }
             }
-            let lift_f = if glass_magnify() && scale > 1.0 {
-                (base_isz * (scale - 1.0)).max(0.0) * 0.82
-            } else {
-                0.0
-            };
+            let lift_f = (base_isz * (scale - 1.0)).max(0.0) * 0.82;
             let bounce = bounce_offset(i as i32);
-            let y_shift_f = if at_top() {
-                lift_f + bounce as f32 + if glass_magnify() { 0.0 } else { sc(1) as f32 * th }
-            } else {
-                -lift_f - bounce as f32 - if glass_magnify() { 0.0 } else { sc(1) as f32 * th }
-            };
+            let y_shift_f = if at_top() { lift_f + bounce as f32 } else { -lift_f - bounce as f32 };
             if i == 0 {
                 let lift = lift_f.round() as i32;
-                // Windows logo in four tiles, lit from the top left; participates in Style::Glass wave & bounce
-                let max_t = if glass_magnify() { icon_sc(22) } else { ((l.bw - sc(6)) / 2).max(2) };
-                let base_t = if glass_magnify() { icon_sc(11) } else { icon_sc(8) };
+                let th = hv(0, hot == 0);
+                let max_t = icon_sc(22);
+                let base_t = icon_sc(11);
                 let t = (((base_t as f32) * scale * (1.0 + 0.08 * th) * (1.0 - 0.16 * tp)).round() as i32).min(max_t);
                 let g = (sc(1) as f32 * scale.sqrt()).round().max(1.0) as i32;
                 let logo_mid = mid + if at_top() { lift + bounce } else { -lift - bounce };
@@ -5296,7 +5190,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
             // squeezes on click, grows in when new, smoothly magnifies on Style::Glass hover
             let isz_f = base_isz * scale * (1.0 - 0.14 * tp) * (0.55 + 0.45 * appear(key));
             if !ic.is_null() {
-                if glass_magnify() && mag_s > 0.001 {
+                if wave.is_some() {
                     let y = mid as f32 - 0.5 * isz_f - sc(2) as f32 + y_shift_f;
                     let (icon_y, size) = icon_space.fit(draw_cx_f, y, isz_f, base_isz);
                     if (size-base_isz).abs()<0.025 && (lift_f+y_shift_f).abs()<0.01 {
@@ -5314,24 +5208,10 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                 }
             }
             if !b.wins.is_empty() {
-                let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                if glass_magnify() {
-                    // macOS Dock indicator dot centered beneath the icon
-                    let ds = sc(4);
-                    let dot_y = oy + ph - sc(5);
-                    let dot_col = rgb(28, 32, 42);
-                    let dot_a = if act || att { 235 } else if min { 115 } else { 195 };
-                    fill_a(dc, RECT { left: draw_cx - ds / 2, top: dot_y, right: draw_cx + ds / 2, bottom: dot_y + ds }, dot_col, dot_a, ds);
-                } else {
-                    let pw_ind = (sc(6) + (sc(12) as f32 * ta) as i32).min((l.bw - sc(4)).max(sc(4))); // the running-app pill stretches when its window is active
-                    let py = bot - sc(4);
-                    let col = if act || att { pal().accent } else if min { mix(bar_dim(), pal().bg, 0.45) } else { bar_dim() };
-                    fill(dc, RECT { left: draw_cx - pw_ind / 2, top: py, right: draw_cx + pw_ind / 2, bottom: py + sc(3) }, col, sc(3));
-                    if b.wins.len() > 1 {
-                        // a second, shorter pill: more than one window behind this button
-                        fill(dc, RECT { left: draw_cx + pw_ind / 2 + sc(2), top: py, right: draw_cx + pw_ind / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
-                    }
-                }
+                let ds = sc(4);
+                let dot_y = oy + ph - sc(5);
+                let dot_a = if act || att { 235 } else if b.wins.iter().all(|&w| IsIconic(w) != 0) { 115 } else { 195 };
+                fill_a(dc, RECT { left: draw_cx - ds / 2, top: dot_y, right: draw_cx + ds / 2, bottom: dot_y + ds }, rgb(28, 32, 42), dot_a, ds);
             }
         }
     });
@@ -5389,10 +5269,16 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     }
 
     drop(_frame_gp_guard);
-    commit_pargb_frame(hwnd, dc, wr, cr.right, h);
+    if commit_pargb_frame(hwnd, dc, wr, cr.right, h) {
+        if let Some(previous) = LAST_WAVE.replace(wave) {
+            NEXT_WAVE.set(previous);
+        }
+    } else if let Some(frame) = wave {
+        NEXT_WAVE.set(frame);
+    }
     SelectObject(dc, of);
-    if BUSY.get() {
-        SetTimer(hwnd, 4, 10, None); // next animation frame (~64Hz+ under 15.6ms timer tick)
+    if BUSY.get() && IsWindowVisible(hwnd) != 0 {
+        SetTimer(hwnd, 4, 10, None);
     } else {
         KillTimer(hwnd, 4);
     }
@@ -6519,8 +6405,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PAINT => paint(hwnd),
         WM_SHOWWINDOW => {
             if wp == 0 {
+                KillTimer(hwnd, 4);
                 native_glass::hide();
-            } else if native_glass::active() {
+            } else {
                 InvalidateRect(hwnd, null(), 0);
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -6561,7 +6448,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0); // the label shows the new language right away
         }
         WM_TIMER if wp == 4 => {
-            InvalidateRect(hwnd, null(), 0);
+            // One shot. A hidden window or failed paint may never commit
+            // another frame to cancel a repeating timer.
+            KillTimer(hwnd, 4);
+            if IsWindowVisible(hwnd) != 0 {
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
         ALT_TAB => alt_tab(wp == 1),
@@ -6623,7 +6515,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh_windows();
             repaint_if_changed(hwnd, false);
         }
-        WM_TIMER => {
+        WM_TIMER if wp == 1 => {
+            native_glass::retry_if_needed(hwnd);
             hide_taskbar_if_shown();
             if work_area_drifted() && (!LEGACY_TASKBAR || may_fix_drift()) { place(hwnd); }
             refresh_status();
@@ -6654,25 +6547,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
-            let h = hit(hwnd, x, y);
+            let point = BarPointer::read(hwnd, x, y);
+            let h = point.key();
             if GetCapture() != hwnd { app_click::hover(hwnd, h); }
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             let mut mag_dirty = false;
-            if glass_magnify() && opt(Opt::NoMagnify) == 0 {
-                let (pl, pt, _, _) = dock_pad();
-                let lx = x - pl;
-                let ly = y - pt;
-                let l = bar_layout(hwnd);
+            if !point.vertical && opt(Opt::NoMagnify) == 0 {
+                let (lx, ly) = (point.x, point.y);
                 let was_on = MAG_ON.get();
-                let (left_exp, right_exp) = LAST_WAVE.with_borrow(|w| w.as_ref().map_or((0.0, 0.0), |w| (w.0, w.1)));
+                let (left_exp, right_exp) = LAST_WAVE.with_borrow(|w| w.as_ref().map_or((0, 0), dock_wave::Frame::expansion));
                 let left_pad = if was_on { sc(10) } else { sc(4) };
                 let right_pad = if was_on { 0 } else { sc(6) };
-                let min_x = l.x0 - left_exp.round() as i32 - left_pad;
-                let max_x = l.apps.0 + right_exp.round() as i32 - right_pad;
+                let min_x = point.l.x0 - left_exp - left_pad;
+                let max_x = point.l.apps.0 + right_exp - right_pad;
                 let y_pad_out = if was_on { sc(52) } else { sc(44) };
                 let y_pad_in = if was_on { sc(12) } else { sc(8) };
-                let in_y = if at_top() { ly >= -y_pad_in && ly <= bar_h() + y_pad_out } else { ly >= -y_pad_out && ly <= bar_h() + y_pad_in };
+                let in_y = if at_top() { ly >= -y_pad_in && ly <= point.height + y_pad_out } else { ly >= -y_pad_out && ly <= point.height + y_pad_in };
                 let in_strip = in_y && lx >= min_x && lx <= max_x;
                 if in_strip {
                     let fx = lx as f32;
@@ -6839,7 +6730,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SETTINGCHANGE if dock() => {
             let was_native = native_glass::active();
-            native_glass::configure(dock() && native_glass::use_compositor());
+            native_glass::configure();
             if was_native != native_glass::active() {
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -7779,6 +7670,38 @@ mod sdf_glass_magnify_tests {
     }
 
     #[test]
+    fn dock_shadow_cannot_activate_power_clock_or_tray() {
+        use super::*;
+        let mut pointer = BarPointer {
+            l: Layout {
+                gear_x: 10, x0: 80, bw: 40, gap: 2, lead: 0,
+                apps: (600, 640), wid: (640, 650), perf: (650, 750),
+                sys: (750, 850), power: (850, 940), clock: (940, 1000),
+            },
+            width: 1020, height: 56, x: 0, y: 0, vertical: false,
+        };
+        let mut frame = dock_wave::Frame::default();
+        let row = dock_wave::Row { first_center: 100.0, step: 42.0, icon: 34.0, margins: Some((56.0, 56.0)) };
+        frame.rebuild(row, 0..5, 184.0, 1.0);
+        for wave in [None, Some(&frame)] {
+            let (left, dx) = wave.map_or((0, 0), |w| w.expansion());
+            for x in [15 - left, 610 + dx, 674 + dx, 770 + dx, 855 + dx, 950 + dx] {
+                pointer.x = x;
+                for y in [-1, pointer.height] {
+                    pointer.y = y;
+                    assert_eq!(pointer.resolve(wave), NONE);
+                }
+            }
+            pointer.x = 950 + dx;
+            pointer.y = 31;
+            assert_eq!(pointer.resolve(wave), CLOCK);
+        }
+        pointer.x = 184;
+        pointer.y = -12;
+        assert_eq!(pointer.resolve(Some(&frame)), 2);
+    }
+
+    #[test]
     fn shadow_cannot_intercept_native_taskbar_clicks() {
         assert_eq!(super::work_clip((249, 740, 1038, 107), (0, 0, 1536, 834)), (0, 0, 1038, 94));
         assert_eq!(super::work_clip((-8, 20, 600, 80), (0, 40, 1920, 1080)), (8, 20, 600, 80));
@@ -7839,21 +7762,6 @@ mod sdf_glass_magnify_tests {
     }
 
     #[test]
-    fn dock_wave_expands_without_overlap_and_anchors_hovered_icon() {
-        let base: Vec<f32> = (0..7).map(|i| 100.0 + i as f32 * 42.0).collect();
-        let apps = vec![true; 7];
-        let wave = super::compute_dock_wave(&base, &apps, 42.0, 34.0, base[3], 42.0 * 2.85, 0.88, 1.0, 60.0, 60.0);
-        assert!((wave.scales[3] - 1.88).abs() < 1e-4);
-        assert!((wave.centers[3] - base[3]).abs() < 1e-3, "hovered center drifted: {} vs {}", wave.centers[3], base[3]);
-        assert!((wave.left_exp - wave.right_exp).abs() < 1e-3);
-        assert!(wave.left_exp > 10.0 && wave.left_exp <= 60.0 && wave.right_exp <= 60.0);
-        for i in 0..base.len() - 1 {
-            let need = 0.5 * 34.0 * (wave.scales[i] + wave.scales[i + 1]);
-            assert!(wave.centers[i + 1] - wave.centers[i] >= need, "overlap at {i}");
-        }
-    }
-
-    #[test]
     fn dock_bounce_peaks_twice_and_settles() {
         assert_eq!(super::dock_bounce(-10.0), 0.0);
         let p1 = super::dock_bounce(160.0);
@@ -7872,69 +7780,6 @@ mod sdf_glass_magnify_tests {
         let (g0, w0) = super::icon_spacing_metrics(0, true, 1);
         let (g100, w100) = super::icon_spacing_metrics(100, true, 1);
         assert!(g0 > 2 && g100 == 0 && w0 > 40 && w100 < 40);
-    }
-
-    #[test]
-    fn dock_wave_hit_intervals_never_overlap_taskview_and_first_app() {
-        use super::{SEARCH, TASKVIEW, compute_dock_wave, wave_hit};
-        let keys = [SEARCH, SEARCH, SEARCH, SEARCH, TASKVIEW, 1, 2, 3];
-        let is_app: Vec<bool> = keys.iter().map(|&k| k >= 0).collect();
-        let slot_step = 42.0;
-        let base: Vec<f32> = (0..keys.len()).map(|i| 120.0 + i as f32 * slot_step).collect();
-        // Cursor hovered right over TASKVIEW (index 4), causing neighboring App 1 (index 5) to magnify strongly too.
-        let wave = compute_dock_wave(&base, &is_app, slot_step, 34.0, base[4], slot_step * 2.85, 0.88, 1.0, 56.0, 56.0);
-        for i in 0..keys.len() - 1 {
-            let end_i = wave.centers[i] + wave.half_widths[i];
-            let start_next = wave.centers[i + 1] - wave.half_widths[i + 1];
-            assert!((end_i - start_next).abs() < 1e-3, "gap/overlap between slot {i} and {}: {end_i} vs {start_next}", i + 1);
-        }
-        let hit_slots: Vec<(i32, f32, f32)> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| (k, wave.centers[i] - wave.half_widths[i], wave.centers[i] + wave.half_widths[i]))
-            .collect();
-        assert_eq!(wave_hit(&hit_slots, wave.centers[4], true), Some(TASKVIEW));
-        assert_eq!(wave_hit(&hit_slots, wave.centers[5], true), Some(1));
-        assert_eq!(wave_hit(&hit_slots, wave.centers[2], true), Some(SEARCH));
-        assert_eq!(wave_hit(&hit_slots, wave.centers[4], false), None); // TASKVIEW does not intercept clicks above the pill
-    }
-
-    #[test]
-    fn dock_wave_interior_slide_has_zero_pill_jitter() {
-        use super::{SEARCH, TASKVIEW, compute_dock_wave, wave_hit};
-        let keys = [SEARCH, SEARCH, TASKVIEW, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-        let is_app: Vec<bool> = keys.iter().map(|&k| k >= 0).collect();
-        let slot_step = 42.0;
-        let base: Vec<f32> = (0..keys.len()).map(|i| 120.0 + i as f32 * slot_step).collect();
-        let radius = slot_step * 3.0;
-        let mut min_left = f32::INFINITY;
-        let mut max_left = f32::NEG_INFINITY;
-        let start_x = base[6]; // app 4 (well inside [3..9] for radius = 3*slot_step)
-        let end_x = base[9]; // app 7
-        let steps = ((end_x - start_x) / 0.5).round() as usize;
-        for step in 0..=steps {
-            let cx = start_x + step as f32 * 0.5;
-            let wave = compute_dock_wave(&base, &is_app, slot_step, 34.0, cx, radius, 0.88, 1.0, 56.0, 56.0);
-            assert!((wave.left_exp - wave.right_exp).abs() < 1e-4, "asymmetric at {cx}: {} vs {}", wave.left_exp, wave.right_exp);
-            min_left = min_left.min(wave.left_exp);
-            max_left = max_left.max(wave.left_exp);
-            for i in 0..keys.len() - 1 {
-                let need = 0.5 * 34.0 * (wave.scales[i] + wave.scales[i + 1]);
-                assert!(wave.centers[i + 1] - wave.centers[i] >= need, "overlap at {i} for cx={cx}");
-                let end_i = wave.centers[i] + wave.half_widths[i];
-                let start_next = wave.centers[i + 1] - wave.half_widths[i + 1];
-                assert!((end_i - start_next).abs() < 1e-3, "gap/overlap between {i} and {} at cx={cx}", i + 1);
-            }
-            let hit_slots: Vec<(i32, f32, f32)> = keys
-                .iter()
-                .enumerate()
-                .map(|(i, &k)| (k, wave.centers[i] - wave.half_widths[i], wave.centers[i] + wave.half_widths[i]))
-                .collect();
-            for (i, &k) in keys.iter().enumerate() {
-                assert_eq!(wave_hit(&hit_slots, wave.centers[i], true), Some(k));
-            }
-        }
-        assert!(max_left - min_left < 1e-3, "pill width rippled during interior slide: min={min_left}, max={max_left}");
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub(super) fn event(kind: &'static str) {
     }
 }
 
-const HEADER: &[u8] = b"-- Dock 1.2.1 launcher 1 --\n";
+const HEADER: &[u8] = concat!("-- Dock ", env!("CARGO_PKG_VERSION"), " launcher 1 --\n").as_bytes();
 const MAX_BYTES: u64 = 16 * 1024;
 
 fn append_batch(

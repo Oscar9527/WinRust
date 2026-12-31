@@ -183,6 +183,7 @@ impl Canvas<'_> {
 #[derive(Clone, Copy)]
 enum Damage<'a> {
     Full,
+    Field,
     Hover(Act),
     Icons(&'a [usize]),
 }
@@ -194,6 +195,7 @@ impl Damage<'_> {
         let on = |a| a == Act::Launch(i) || a == Act::Pin(i);
         match self {
             Self::Full => true,
+            Self::Field => false,
             Self::Hover(old) => on(old) || on(hot),
             Self::Icons(items) => items.contains(&i),
         }
@@ -242,14 +244,16 @@ fn caption(name: &str, width: i32, measure: impl Fn(&str) -> i32) -> std::borrow
 }
 
 impl Canvas<'_> {
-    unsafe fn search(&mut self, query: &str, has_focus: bool, composing: bool, selected_text: bool, caret: usize) {
+    unsafe fn search(&mut self, query: &str, has_focus: bool, composing: bool, selection: field::Selection) {
         let l = self.l;
         let r = |x, y, w, h| l.rect(x, y, w, h);
         let field = r(36, 32, 672, 44);
         let dc = self.dc;
         fill_a(dc, r(35, 31, 674, 46), rgb(52, 103, 164), 32, l.s(33));
         fill_a(dc, field, SNOW, 212, l.s(31));
-        self.hits.push((field, Act::Search));
+        if self.damage.full() {
+            self.hits.push((field, Act::Search));
+        }
         self.label(r(43, 32, 38, 44), "\u{e721}", 3, BLUE, DT_CENTER);
         let (x, _, w, _) = layout::SEARCH;
         let search = r(x, 32, w, 44);
@@ -264,37 +268,35 @@ impl Canvas<'_> {
                 self.label(search, msg, 2, rgb(99, 111, 133), DT_LEFT);
             }
             let esc = r(650, 41, 44, 26);
-            self.hits.push((esc, Act::Dismiss));
+            if self.damage.full() {
+                self.hits.push((esc, Act::Dismiss));
+            }
             fill_a(dc, esc, DIM, if self.hot == Act::Dismiss { 48 } else { 20 }, l.s(13));
             self.label(esc, "Esc", 5, if self.hot == Act::Dismiss { BLUE } else { DIM }, DT_CENTER);
         } else {
-            let prefix = String::from_utf16_lossy(&query.encode_utf16().take(caret).collect::<Vec<_>>());
-            let measure = |s: &str| text_size(dc, self.fonts[2], s).0;
-            // Keep the caret visible when moving through a long query, including IME text.
-            let mut offset = 0;
-            while offset < prefix.len() && measure(&prefix[offset..]) > search.right - search.left - l.s(5) {
-                offset += prefix[offset..].chars().next().unwrap().len_utf8();
-            }
-            let shown = query.get(offset..).unwrap_or(query);
-            if selected_text {
+            let visible =
+                selection.layout(query, search.right - search.left - l.s(4), |s| text_size(dc, self.fonts[2], s).0);
+            if selection.selected() && visible.right > visible.left {
                 fill_a(
                     dc,
                     RECT {
-                        right: (search.left + measure(shown)).min(search.right),
+                        left: search.left + visible.left,
+                        right: search.left + visible.right,
                         top: search.top + l.s(10),
                         bottom: search.bottom - l.s(10),
-                        ..search
                     },
                     BLUE,
                     60,
                     l.s(3),
                 );
             }
-            self.label(search, shown, 2, INK, DT_LEFT);
-            caret_x = (search.left + measure(&prefix[offset..]) + l.s(1)).min(search.right);
+            let old = SelectObject(dc, self.fonts[2]);
+            draw_text_glass_raw(dc, visible.text, search, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, old);
+            caret_x = (search.left + visible.right + l.s(1)).min(search.right);
             self.control(r(663, 39, 30, 30), Act::Clear, "\u{e711}");
         }
-        if has_focus && !selected_text && !composing {
+        if has_focus && !selection.selected() && !composing {
             fill_a(
                 dc,
                 RECT { left: caret_x, top: l.s(44), right: caret_x + l.s(2).max(1), bottom: l.s(64) },
@@ -408,6 +410,10 @@ pub(super) unsafe fn render(m: &mut Menu) {
     repaint(m, Damage::Full);
 }
 
+pub(super) unsafe fn input(m: &mut Menu) {
+    repaint(m, Damage::Field);
+}
+
 pub(super) unsafe fn hover(m: &mut Menu, old: Act) {
     let app = |a| matches!(a, Act::None | Act::Launch(_) | Act::Pin(_));
     if app(old) && app(m.hot) {
@@ -467,6 +473,10 @@ unsafe fn repaint(m: &mut Menu, damage: Damage<'_>) {
         panel.paint(frame, clip);
         m.surface.initialized = true;
         m.hits.clear();
+    } else if matches!(damage, Damage::Field) {
+        let clip = l.rect(32, 28, 680, 52);
+        panel.paint(frame, clip);
+        m.surface.dirty = Some(clip);
     } else {
         let mut restore = |rect: RECT| {
             panel.paint(frame, rect);
@@ -502,8 +512,11 @@ unsafe fn repaint(m: &mut Menu, damage: Damage<'_>) {
     let _gp = FrameGpGuard;
     let input = m.filtering();
     let mut c = Canvas { dc, l, fonts: m.surface.fonts, hits: &mut m.hits, hot: m.hot, damage };
-    if damage.full() {
-        c.search(&m.query, m.has_focus, m.composing, m.selected_text, m.caret);
+    if matches!(damage, Damage::Full | Damage::Field) {
+        c.search(&m.query, m.has_focus, m.composing, m.selection);
+        if matches!(damage, Damage::Field) {
+            return;
+        }
         if m.grid.has_pins() {
             c.heading(&m.grid, true, false);
             fill_a(dc, l.rect(38, layout::PIN_BOTTOM, 668, 1), DIM, 34, 0);

@@ -14,14 +14,14 @@ use std::{
 use windows::{
     Win32::System::{
         Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoTaskMemFree,
-            CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket,
+            CoTaskMemFree, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
         },
         Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE},
         Variant::{VARIANT, VariantClear, VariantToDouble, VariantToStringAlloc},
         Wmi::{
             IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY,
-            WBEM_FLAG_RETURN_IMMEDIATELY, WbemLocator,
+            WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_FALSE, WBEM_S_TIMEDOUT, WbemLocator,
         },
     },
     core::{BSTR, HSTRING},
@@ -53,7 +53,8 @@ fn valid_temperature(value: f32) -> Option<f32> {
 }
 
 fn core_temp_value(data: &CoreTempPrefix) -> Option<f32> {
-    if data.fahrenheit > 1 || data.delta > 1 || data.cores == 0 || data.cpus == 0 || data.cpus > 128 || data.cores > 256 {
+    if data.fahrenheit > 1 || data.delta > 1 || data.cores == 0 || data.cpus == 0 || data.cpus > 128 || data.cores > 256
+    {
         return None;
     }
     let count = data.cores.checked_mul(data.cpus)? as usize;
@@ -216,6 +217,25 @@ fn connect(namespace: &str) -> Option<IWbemServices> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum NextResult {
+    Item,
+    Retry,
+    Done,
+}
+
+fn next_result(status: i32, returned: u32) -> NextResult {
+    if status < 0 {
+        NextResult::Done
+    } else if returned != 0 {
+        NextResult::Item
+    } else if status == WBEM_S_TIMEDOUT.0 {
+        NextResult::Retry
+    } else {
+        NextResult::Done
+    }
+}
+
 fn query(service: &IWbemServices) -> Option<f32> {
     unsafe {
         let enumerator = service
@@ -236,10 +256,18 @@ fn query(service: &IWbemServices) -> Option<f32> {
             let mut objects = [None];
             let mut returned = 0;
             let status = enumerator.Next(150, &mut objects, &mut returned);
-            if status.is_err() || returned == 0 {
-                break;
+            // Next can return a successful timeout with no object while the
+            // provider is still producing results. Keep waiting within the
+            // deadline instead of treating that as an empty enumeration.
+            match next_result(status.0, returned) {
+                NextResult::Item => (),
+                NextResult::Retry => continue,
+                NextResult::Done => break,
             }
             let Some(object) = objects[0].take() else {
+                if status.0 == WBEM_S_FALSE.0 {
+                    break;
+                }
                 continue;
             };
             let Some(id) = string_property(&object, "Identifier") else {
@@ -321,6 +349,15 @@ impl CpuTemperature {
 mod tests {
     use super::*;
 
+    #[test]
+    fn enumeration_retries_timeouts_and_accepts_final_objects() {
+        assert_eq!(next_result(WBEM_S_TIMEDOUT.0, 0), NextResult::Retry);
+        assert_eq!(next_result(WBEM_S_FALSE.0, 0), NextResult::Done);
+        assert_eq!(next_result(WBEM_S_FALSE.0, 1), NextResult::Item);
+        assert_eq!(next_result(0, 1), NextResult::Item);
+        assert_eq!(next_result(-1, 0), NextResult::Done);
+    }
+
     fn core_temp() -> CoreTempPrefix {
         CoreTempPrefix {
             _load: [0; 256],
@@ -385,10 +422,7 @@ mod tests {
         assert_eq!(sensor_rank("/intelcpu/0/temperature/1", "CPU Core #1"), Some(0));
         assert_eq!(sensor_rank("/gpu-nvidia/0/temperature/0", "CPU Package"), None);
         assert_eq!(sensor_rank("/lpc/0/temperature/0", "CPU"), None);
-        assert_eq!(
-            sensor_rank("/intelcpu/0/temperature/1", "CPU Core #1 Distance to TjMax"),
-            None
-        );
+        assert_eq!(sensor_rank("/intelcpu/0/temperature/1", "CPU Core #1 Distance to TjMax"), None);
         assert_eq!(sensor_rank("/intelcpu/0/load/1", "CPU Package"), None);
     }
 

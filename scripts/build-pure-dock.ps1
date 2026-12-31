@@ -2,7 +2,13 @@
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot)
 try {
+    $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+    $dockVersion = ($metadata.packages | Where-Object name -EQ 'topbar').version
+    if ($LASTEXITCODE -or !$dockVersion) { throw 'Could not read the Dock package version' }
     & "$PSScriptRoot\build-cpu-sensor.ps1"
+    if ((Get-Item 'target\cpu-sensor\WinRust.CpuSensor.exe').VersionInfo.FileVersion -ne "$dockVersion.0") {
+        throw "CPU reader version does not match Dock $dockVersion"
+    }
     $previous = $env:WINRUST_BUNDLE_CPU
     try {
         $env:WINRUST_BUNDLE_CPU = '1'
@@ -28,7 +34,7 @@ try {
     $files = 'WinRust-Dock-Setup.exe', 'topbar.exe'
     $files | ForEach-Object {
         $file = Join-Path 'target\dist' $_
-        if ((Get-Item $file).VersionInfo.ProductVersion -ne '1.2.1') { throw "Unexpected version in $file" }
+        if ((Get-Item $file).VersionInfo.ProductVersion -ne $dockVersion) { throw "Unexpected version in $file" }
         (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_
     } | Set-Content 'target\dist\SHA256SUMS.txt' -Encoding ascii
 } finally {

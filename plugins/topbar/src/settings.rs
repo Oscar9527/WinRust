@@ -143,6 +143,23 @@ pub(crate) fn size_name(n: u8) -> &'static str {
     }
 }
 
+pub(crate) unsafe fn glass_status_changed() {
+    let h = WIN.get();
+    if !h.is_null() {
+        InvalidateRect(h, null(), 0);
+    }
+}
+
+fn glass_hint() -> &'static str {
+    match native_glass::failure() {
+        Some(native_glass::Failure::HighContrast) =>
+            t!("Включена высокая контрастность","High contrast is on",ja:"ハイコントラストが有効です",pt:"Alto contraste ativo",zh:"高对比度模式下使用轻量透明"),
+        Some(native_glass::Failure::RemoteSession) =>
+            t!("Удалённый сеанс","Remote desktop session",ja:"リモート接続中です",pt:"Área de trabalho remota",zh:"远程桌面会话中使用轻量透明"),
+        _ => t!("Сбой эффекта Windows","Windows could not apply blur",ja:"Windows のぼかしを適用できません",pt:"O Windows não aplicou o desfoque",zh:"系统未能应用模糊，暂用轻量透明"),
+    }
+}
+
 /// Repaints the bar in the new look; `moved` = its place or size may have changed too.
 pub(crate) unsafe fn relook(moved: bool) {
     let bar = BAR.load(Relaxed) as HWND;
@@ -242,10 +259,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     crate::set_opt(Opt::BlurMode,mode);
                     relook(false);
                 }).when(dock()),
-                Row::new(t!("Проверить прозрачность Windows","Windows transparency",ja:"Windows の透明効果",pt:"Transparência do Windows",zh:"Windows 透明效果"),Kind::Action,|_| {
-                    open(&wide("ms-settings:colors"));
-                }).hint(t!("Лёгкий режим","Using lightweight mode",ja:"省負荷モードを使用中",pt:"Modo leve ativo",zh:"实时模糊不可用，当前使用轻量透明"))
-                  .when(dock() && crate::opt(Opt::BlurMode)==1 && !native_glass::active()),
+                Row::new(t!("Повторить размытие","Retry live blur",ja:"ぼかしを再試行",pt:"Tentar desfoque novamente",zh:"重试实时毛玻璃"),Kind::Action,|_| {
+                    relook(false);
+                }).hint(glass_hint())
+                  .when(dock() && crate::opt(Opt::BlurMode)==1 && native_glass::failure().is_some()),
                 choice(t!("Непрозрачность дока", "Dock opacity", ja: "Dock の不透明度", pt: "Opacidade do Dock", zh: "背景不透明度"), &[100u8, 85, 70, 55, 40].map(|v| (v, pct(v))), st::bar_opacity(), |v| {
                     st::set_bar_opacity(v);
                     relook(false);
@@ -452,7 +469,12 @@ pub(crate) unsafe fn bar_settings() {
     GetMonitorInfoW(MonitorFromWindow(BAR.load(Relaxed) as HWND, MONITOR_DEFAULTTOPRIMARY), &mut mi);
     let a = mi.rcWork;
     let (ww, wh) = (sc(840).min(a.right - a.left), sc(600).min(a.bottom - a.top));
-    (SEC.set(0), FOCUS.set(None), IN_SIDE.set(true), SCROLL.set(0), ARMED.set(false), HOVER.set(None));
+    SEC.set(0);
+    FOCUS.set(None);
+    IN_SIDE.set(true);
+    SCROLL.set(0);
+    ARMED.set(false);
+    HOVER.set(None);
     let h = CreateWindowExW(0, class.as_ptr(), wide(&window_title()).as_ptr(), WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX, a.left + (a.right - a.left - ww) / 2, a.top + (a.bottom - a.top - wh) / 2, ww, wh, null_mut(), null_mut(), hi, null());
     if h.is_null() {
         return;
@@ -483,7 +505,10 @@ unsafe fn content_h(h: HWND) -> i32 {
 
 unsafe fn goto(h: HWND, s: usize) {
     if s != SEC.get() {
-        (SEC.set(s), FOCUS.set(None), SCROLL.set(0), ARMED.set(false));
+        SEC.set(s);
+        FOCUS.set(None);
+        SCROLL.set(0);
+        ARMED.set(false);
         CHIP.set(0);
         HOVER.set(None);
         HITS.with_borrow_mut(Vec::clear);
@@ -877,17 +902,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     goto(h, s);
                 }
                 Some(Hit::Row(i)) => {
-                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    IN_SIDE.set(false);
+                    FOCUS.set(Some(i));
                     CHIP.set(0);
                     activate(h, i, None);
                 }
                 Some(Hit::Chip(i, k)) => {
-                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    IN_SIDE.set(false);
+                    FOCUS.set(Some(i));
                     CHIP.set(k);
                     activate(h, i, Some(k));
                 }
                 Some(Hit::Slider(i, tl, tr)) => {
-                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    IN_SIDE.set(false);
+                    FOCUS.set(Some(i));
                     DRAG_SLIDER.set(Some((i, tl, tr)));
                     SetCapture(h);
                     if let Some(Row { kind: Kind::Slider(min, max, _), .. }) = rows(SEC.get()).into_iter().nth(i) {
@@ -1000,9 +1028,9 @@ mod tests {
                             assert!(matches!(read().kind, Kind::Toggle(v) if v == before), "{}", control.label);
                         }
                         Kind::Choice(options, Some(original)) => {
-                            for i in 0..options.len() {
+                            for (i, label) in options.iter().enumerate() {
                                 (control.act)(i);
-                                assert!(matches!(read().kind, Kind::Choice(_, Some(v)) if v == i), "{} / {}", control.label, options[i]);
+                                assert!(matches!(read().kind, Kind::Choice(_, Some(v)) if v == i), "{} / {}", control.label, label);
                             }
                             (control.act)(original);
                         }

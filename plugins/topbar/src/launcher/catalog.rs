@@ -204,13 +204,24 @@ fn coalesce(apps: Vec<App>, identity: impl Fn(&str) -> Option<LaunchKey>) -> Vec
 }
 
 pub(super) fn canonical_pins(apps: &[App], pins: Vec<String>) -> Vec<String> {
-    if pins.is_empty() || apps.iter().all(|a| a.aliases.is_empty()) {
+    if pins.is_empty() || apps.is_empty() {
         return pins;
     }
+    // Windows paths are case-insensitive. Shortcut names can change casing
+    // between scans, including when the primary of a group changes.
+    let mut targets = HashMap::new();
+    for app in apps {
+        targets.insert(app.target.to_lowercase(), &app.target);
+        for alias in &app.aliases {
+            targets.insert(alias.to_lowercase(), &app.target);
+        }
+    }
     let mut mapped = Vec::with_capacity(pins.len());
+    let mut seen = HashSet::with_capacity(pins.len());
     for pin in pins {
-        let canonical = apps.iter().find(|a| a.aliases.contains(&pin)).map_or(pin, |a| a.target.clone());
-        if !mapped.contains(&canonical) {
+        let key = pin.to_lowercase();
+        let canonical = targets.get(&key).map_or(pin, |target| (*target).clone());
+        if seen.insert(canonical.to_lowercase()) {
             mapped.push(canonical);
         }
     }
@@ -499,6 +510,19 @@ mod tests {
         assert_eq!(
             canonical_pins(&folded, vec!["b.lnk".into(), "offline.lnk".into(), "a.lnk".into()]),
             ["a.lnk", "offline.lnk"]
+        );
+    }
+
+    #[test]
+    fn pins_follow_case_changes_and_shortcut_aliases() {
+        let mut primary = app("Editor", r"C:\Start\Editor.lnk");
+        primary.aliases.push(r"D:\Start\Editor.lnk".into());
+        assert_eq!(
+            canonical_pins(
+                &[primary],
+                vec![r"d:\start\EDITOR.LNK".into(), r"c:\start\editor.lnk".into(), "Missing".into(), "missing".into()]
+            ),
+            [r"C:\Start\Editor.lnk", "Missing"]
         );
     }
 

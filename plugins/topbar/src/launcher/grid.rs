@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 pub(super) const COLS: usize = 6;
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct Grid {
     pins: Vec<usize>,
     apps: Vec<usize>,

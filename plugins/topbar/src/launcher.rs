@@ -2,6 +2,7 @@
 //! No edits to Explorer, SearchHost, shortcuts or the system Start layout.
 use super::*;
 mod catalog;
+mod field;
 mod grid;
 pub(super) mod input;
 mod layout;
@@ -12,7 +13,7 @@ use grid::{COLS, Grid};
 use layout::Layout;
 use library::Library;
 use paint::Surface;
-use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL};
 
 pub(super) const TOGGLE: u32 = WM_APP + 73;
 const READY: u32 = WM_APP + 74;
@@ -36,6 +37,7 @@ thread_local! {
     static EDIT:Cell<HWND>=const {Cell::new(null_mut())};
     static MENU:RefCell<Option<Menu>>=const {RefCell::new(None)};
     static ICON_FRAME:Cell<bool>=const{Cell::new(false)};
+    static EDIT_QUEUED:Cell<bool>=const {Cell::new(false)};
     static IME:Cell<bool>=const{Cell::new(false)};
     static SWITCH:Cell<Option<(u64, Option<click_guard::Guard>)>>=const{Cell::new(None)};
 }
@@ -61,12 +63,12 @@ struct Menu {
     query: String,
     composing: bool,
     has_focus: bool,
-    caret: usize,
-    selected_text: bool,
+    selection: field::Selection,
+    unfocused_at: Option<u64>,
     grid: Grid,
     hits: Vec<(RECT, Act)>,
     hot: Act,
-    pressed: Act,
+    pressed: Option<(Act, bool)>,
     failed: bool,
 }
 impl Menu {
@@ -75,7 +77,7 @@ impl Menu {
     }
     fn filter(&mut self) {
         self.grid = Grid::new(&self.lib.apps, &self.lib.pins, &self.query);
-        self.pressed = Act::None;
+        self.pressed = None;
         self.hot = Act::None;
     }
     fn hit(&self, x: i32, y: i32) -> Act {
@@ -97,6 +99,7 @@ pub(super) unsafe fn close() {
         return;
     }
     EDIT.set(null_mut());
+    EDIT_QUEUED.set(false);
     IME.set(false);
     ICON_FRAME.set(false);
     DestroyWindow(w);
@@ -250,12 +253,12 @@ unsafe fn show(bar: HWND) {
         query: String::new(),
         composing: false,
         has_focus: true,
-        caret: 0,
-        selected_text: false,
+        selection: field::Selection::default(),
+        unfocused_at: None,
         grid: Grid::default(),
         hits: vec![],
         hot: Act::None,
-        pressed: Act::None,
+        pressed: None,
         failed: false,
     };
     m.filter();
@@ -280,10 +283,13 @@ unsafe fn show(bar: HWND) {
         MENU.with_borrow_mut(|s| {
             if let Some(m) = s {
                 m.has_focus = false;
+                m.unfocused_at = Some(now_ms());
             }
         });
         draw(window);
-        SetTimer(window, CHECK_FOCUS, 100, None);
+        if SetTimer(window, CHECK_FOCUS, 100, None) == 0 {
+            close();
+        }
     }
     InvalidateRect(bar, null(), 0);
 }
@@ -297,27 +303,36 @@ unsafe fn sync_input(hw: HWND) {
     let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
     let query = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
     let sel = SendMessageW(edit, EM_GETSEL, 0, 0) as u32;
-    let changed = MENU.with_borrow_mut(|s| {
-        if let Some(m) = s {
-            let changed = m.query != query
-                || m.caret != (sel >> 16) as usize
-                || m.selected_text != ((sel & 0xffff) == 0 && n > 0 && (sel >> 16) == n as u32)
-                || m.composing != IME.get();
-            m.composing = IME.get();
-            if m.query != query {
-                m.query = query;
-                m.filter();
-            }
-            m.caret = (sel >> 16) as usize;
-            m.selected_text = (sel & 0xffff) == 0 && m.caret > 0 && m.caret == n as usize;
-            changed
-        } else {
-            false
+    let first = SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
+    let range = field::Selection::read(&query, sel, first);
+    MENU.with_borrow_mut(|s| {
+        let Some(m) = s else { return };
+        let composing = IME.get();
+        let mut field_only = true;
+        if m.query != query {
+            let grid = Grid::new(&m.lib.apps, &m.lib.pins, &query);
+            // Even when two queries match the same apps, an empty query
+            // changes the heading, the hit map and the clear button.
+            field_only = m.hot == Act::None
+                && m.query.is_empty() == query.is_empty()
+                && m.filtering() == !query.trim().is_empty()
+                && m.grid == grid;
+            m.query = query;
+            m.grid = grid;
+            m.pressed = None;
+            m.hot = Act::None;
+        } else if m.selection == range && m.composing == composing {
+            return;
         }
+        m.composing = composing;
+        m.selection = range;
+        if field_only {
+            paint::input(m);
+        } else {
+            paint::render(m);
+        }
+        m.surface.present(hw, now_ms().saturating_sub(m.surface.started));
     });
-    if changed {
-        draw(hw);
-    }
 }
 
 unsafe fn act(hw: HWND, a: Act) {
@@ -346,7 +361,7 @@ unsafe fn act(hw: HWND, a: Act) {
             if let Some(m) = s
                 && m.grid.change_page(pin, step)
             {
-                m.pressed = Act::None;
+                m.pressed = None;
                 m.hot = Act::None;
             }
         }),
@@ -396,10 +411,23 @@ unsafe extern "system" fn edit_proc(edit: HWND, msg: u32, w: WPARAM, l: LPARAM, 
         RemoveWindowSubclass(edit, Some(edit_proc), 1);
     }
     let r = DefSubclassProc(edit, msg, w, l);
-    if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION | WM_LBUTTONUP | WM_KEYUP)
-        && !WINDOW.get().is_null()
+    let selection_event = matches!(
+        msg,
+        WM_IME_STARTCOMPOSITION
+            | WM_IME_ENDCOMPOSITION
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_LBUTTONDBLCLK
+            | WM_KEYUP
+            | EM_SETSEL
+    ) || (msg == WM_KEYDOWN && matches!(w as u16, VK_LEFT | VK_RIGHT | VK_HOME | VK_END))
+        || (msg == WM_MOUSEMOVE && w & 1 != 0);
+    if selection_event
+        && edit == EDIT.get()
+        && !EDIT_QUEUED.replace(true)
+        && PostMessageW(WINDOW.get(), SYNC_INPUT, 0, 0) == 0
     {
-        PostMessageW(WINDOW.get(), SYNC_INPUT, 0, 0);
+        EDIT_QUEUED.set(false);
     }
     r
 }
@@ -457,7 +485,7 @@ pub(super) unsafe fn key(msg: &MSG) -> bool {
                         if let Some(m) = s {
                             m.grid.navigate(step);
                             m.hot = Act::None;
-                            m.pressed = Act::None;
+                            m.pressed = None;
                         }
                     });
                     draw(hw);
@@ -469,6 +497,21 @@ pub(super) unsafe fn key(msg: &MSG) -> bool {
         _ => {}
     }
     false
+}
+
+fn focus_expired(start: Option<u64>, now: u64) -> bool {
+    start.is_some_and(|t| now.saturating_sub(t) >= 8000)
+}
+
+fn released(pressed: Option<(Act, bool)>, target: Act, right: bool) -> Option<Act> {
+    if pressed != Some((target, right)) {
+        return None;
+    }
+    match (target, right) {
+        (Act::Launch(i) | Act::Pin(i), true) => Some(Act::Pin(i)),
+        (Act::None, _) | (_, true) => None,
+        (a, false) => Some(a),
+    }
 }
 
 unsafe extern "system" fn procedure(hw: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -493,12 +536,20 @@ unsafe extern "system" fn procedure(hw: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if !EDIT.get().is_null() && GetFocus() != EDIT.get() {
                     SetFocus(EDIT.get());
                 }
-                let redraw =
-                    MENU.with_borrow_mut(|s| s.as_mut().is_some_and(|m| !std::mem::replace(&mut m.has_focus, true)));
+                let redraw = MENU.with_borrow_mut(|s| {
+                    s.as_mut().is_some_and(|m| {
+                        m.unfocused_at = None;
+                        !std::mem::replace(&mut m.has_focus, true)
+                    })
+                });
                 if redraw {
                     click_status::event("launcher-focus-acquired");
                     draw(hw);
                 }
+            } else if MENU.with_borrow(|s| s.as_ref().is_some_and(|m| focus_expired(m.unfocused_at, now_ms()))) {
+                // A blocked activation need not produce WA_INACTIVE. Never
+                // leave an unowned, topmost window or its polling timer behind.
+                close();
             } else if GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0 {
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt) != 0 && GetAncestor(WindowFromPoint(pt), GA_ROOT) != hw {
@@ -508,7 +559,10 @@ unsafe extern "system" fn procedure(hw: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         DISMISS if GetForegroundWindow() != hw => close(),
         WM_COMMAND if l as HWND == EDIT.get() && w >> 16 == EN_CHANGE as usize => sync_input(hw),
-        SYNC_INPUT => sync_input(hw),
+        SYNC_INPUT => {
+            EDIT_QUEUED.set(false);
+            sync_input(hw);
+        }
         READY => {
             if !ICON_FRAME.replace(true) && SetTimer(hw, ICONS, 20, None) == 0 {
                 PostMessageW(hw, WM_TIMER, ICONS, 0);
@@ -539,6 +593,16 @@ unsafe extern "system" fn procedure(hw: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 KillTimer(hw, FRAME);
             }
         }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            MENU.with_borrow_mut(|s| {
+                if let Some(m) = s {
+                    m.pressed = None;
+                }
+            });
+            if msg == WM_CANCELMODE && GetCapture() == hw {
+                ReleaseCapture();
+            }
+        }
         WM_MOUSELEAVE => hover(hw, Act::None),
         WM_MOUSEWHEEL => {
             let mut pt = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
@@ -563,19 +627,16 @@ unsafe extern "system" fn procedure(hw: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             } else if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
                 MENU.with_borrow_mut(|s| {
                     if let Some(m) = s {
-                        m.pressed = a;
+                        m.pressed = Some((a, msg == WM_RBUTTONDOWN));
                     }
                 });
                 SetCapture(hw);
             } else {
-                let matched = MENU
-                    .with_borrow_mut(|s| s.as_mut().is_some_and(|m| std::mem::replace(&mut m.pressed, Act::None) == a));
-                ReleaseCapture();
-                if matched {
-                    if msg == WM_LBUTTONUP {
-                        act(hw, a);
-                    } else if let Act::Launch(i) | Act::Pin(i) = a {
-                        act(hw, Act::Pin(i));
+                let pressed = MENU.with_borrow_mut(|s| s.as_mut().and_then(|m| m.pressed.take()));
+                if GetCapture() == hw {
+                    ReleaseCapture();
+                    if let Some(action) = released(pressed, a, msg == WM_RBUTTONUP) {
+                        act(hw, action);
                     }
                 }
             }
@@ -583,4 +644,23 @@ unsafe extern "system" fn procedure(hw: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         _ => return DefWindowProcW(hw, msg, w, l),
     }
     0
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    #[test]
+    fn release_must_match_button_target_and_capture_session() {
+        assert_eq!(released(Some((Act::Launch(4), false)), Act::Launch(4), false), Some(Act::Launch(4)));
+        assert_eq!(released(Some((Act::Launch(4), true)), Act::Launch(4), true), Some(Act::Pin(4)));
+        assert_eq!(released(None, Act::Power, false), None);
+        assert_eq!(released(Some((Act::Restart, true)), Act::Restart, false), None);
+        assert_eq!(released(Some((Act::Launch(3), false)), Act::Launch(4), false), None);
+    }
+    #[test]
+    fn only_failed_activation_expires() {
+        assert!(!focus_expired(None, u64::MAX));
+        assert!(!focus_expired(Some(10), 8009));
+        assert!(focus_expired(Some(10), 8010));
+    }
 }

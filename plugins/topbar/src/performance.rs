@@ -232,7 +232,7 @@ enum Update {
 /// An unresponsive WMI provider cannot stall the Dock or either load counter.
 fn source<S: 'static>(
     hwnd: HWND,
-    tx: mpsc::Sender<Update>,
+    tx: mpsc::Sender<(Instant, Update)>,
     init: fn() -> S,
     read: impl Fn(&mut S) -> Update + Send + 'static,
 ) -> SyncSender<()> {
@@ -241,7 +241,9 @@ fn source<S: 'static>(
     let _ = std::thread::Builder::new().name("Dock sensor".into()).spawn(move || {
         let mut state = init();
         loop {
-            if tx.send(read(&mut state)).is_err() {
+            // Stamp before entering a potentially slow driver or WMI call.
+            let sampled_at = Instant::now();
+            if tx.send((sampled_at, read(&mut state))).is_err() {
                 break;
             }
             // Post a wakeup only. No pointers cross the window boundary,
@@ -264,7 +266,7 @@ fn source<S: 'static>(
 // leaves an unchanged GPU driver and its utilization counter running.
 struct Provider {
     request: SyncSender<()>,
-    replies: Receiver<Update>,
+    replies: Receiver<(Instant, Update)>,
 }
 impl Provider {
     fn start<S: 'static>(hwnd: HWND, init: fn() -> S, read: impl Fn(&mut S) -> Update + Send + 'static) -> Self {
@@ -300,6 +302,40 @@ fn push<T>(history: &mut VecDeque<T>, value: T) {
 }
 
 impl View {
+    // Keep unaffected history when a provider is replaced, but never display
+    // values from a previous selection after a metric is enabled again.
+    fn forget_changed_metrics(&mut self, old: Metrics, next: Metrics) {
+        if old == next {
+            return;
+        }
+        let changed = |metric| old.has(metric) != next.has(metric);
+        let memory_changed = old.any(&options::RAM) != next.any(&options::RAM);
+        for reading in &mut self.system {
+            if changed(Metric::Cpu) {
+                reading.cpu = None;
+            }
+            if memory_changed {
+                reading.memory = None;
+            }
+            if changed(Metric::Discharge) {
+                reading.battery = Battery::Unknown;
+            }
+        }
+        for cards in &mut self.graphics {
+            for card in cards {
+                if changed(Metric::Gpu) {
+                    card.usage = None;
+                }
+                if changed(Metric::GpuTemp) {
+                    card.temperature = None;
+                }
+                if changed(Metric::GpuPower) {
+                    card.power = None;
+                }
+            }
+        }
+    }
+
     pub fn temperature(&self) -> Option<f32> {
         cpu_sensor::reading().or(self.cpu_temp)
     }
@@ -393,6 +429,7 @@ impl Monitor {
     pub fn configure(&mut self, hwnd: HWND, next: Metrics) {
         let old = self.metrics;
         self.metrics = next;
+        self.view.forget_changed_metrics(old, next);
         let interval = options::interval_ms();
         if self.interval != interval {
             self.view.system.clear();
@@ -440,11 +477,15 @@ impl Monitor {
 
     pub fn receive(&mut self) -> bool {
         let mut changed = false;
-        for event in self.sources.iter().flatten().flat_map(|p| p.replies.try_iter()) {
-            self.view.apply(event, Instant::now());
+        let now = Instant::now();
+        for (sampled_at, event) in self.sources.iter().flatten().flat_map(|p| p.replies.try_iter()) {
+            if now.saturating_duration_since(sampled_at) >= max_age() {
+                continue;
+            }
+            self.view.apply(event, sampled_at);
             changed = true;
         }
-        self.view.expire(Instant::now()) || changed
+        self.view.expire(now) || changed
     }
 
     pub fn poll(&self, warmup: bool) {
@@ -463,6 +504,85 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_metrics_preserves_only_unchanged_history() {
+        let all = Metrics::from_bits(0b1_1111_1111);
+        let reduced = Metrics::from_bits(0b1_1111_0110);
+        let mut view = View::default();
+        let now = Instant::now();
+        view.apply(
+            Update::System(SystemReading {
+                cpu: Some(30.0),
+                memory: Memory::new(100, 25),
+                battery: Battery::Discharge(12.0),
+            }),
+            now,
+        );
+        view.apply(
+            Update::Graphics(vec![GpuReading {
+                id: 1,
+                usage: Some(20.0),
+                temperature: Some(50.0),
+                power: Some(90.0),
+                ..Default::default()
+            }]),
+            now,
+        );
+        view.forget_changed_metrics(all, reduced);
+        view.forget_changed_metrics(reduced, all);
+        let system = view.system.back().unwrap();
+        assert_eq!(system.cpu, None);
+        assert_eq!(system.memory.unwrap().used, 75);
+        assert_eq!(system.battery, Battery::Discharge(12.0));
+        let gpu = view.gpu().unwrap().1;
+        assert_eq!(gpu.usage, None);
+        assert_eq!(gpu.temperature, Some(50.0));
+        assert_eq!(gpu.power, Some(90.0));
+    }
+
+    #[test]
+    fn delayed_worker_results_do_not_refresh_stale_readings() {
+        let (request, _wake) = mpsc::sync_channel(0);
+        let (tx, replies) = mpsc::channel();
+        let mut monitor = Monitor {
+            sources: [Some(Provider { request, replies }), None, None],
+            metrics: Metrics::empty(),
+            interval: options::interval_ms(),
+            opened: Instant::now(),
+            view: View::default(),
+        };
+        tx.send((Instant::now() - max_age(), Update::System(SystemReading::default()))).unwrap();
+        assert!(!monitor.receive());
+        assert!(monitor.view.system.is_empty());
+        let sampled_at = Instant::now();
+        tx.send((sampled_at, Update::System(SystemReading::default()))).unwrap();
+        assert!(monitor.receive());
+        assert_eq!(monitor.view.last[0], Some(sampled_at));
+    }
+
+    #[test]
+    fn gpu_option_changes_do_not_reuse_old_temperature_or_power() {
+        let mut view = View::default();
+        view.apply(
+            Update::Graphics(vec![GpuReading {
+                id: 7,
+                usage: Some(12.0),
+                temperature: Some(55.0),
+                power: Some(80.0),
+                ..Default::default()
+            }]),
+            Instant::now(),
+        );
+        let all = Metrics::from_bits((1 << 3) | (1 << 4) | (1 << 5));
+        let load = Metrics::from_bits(1 << 3);
+        view.forget_changed_metrics(all, load);
+        view.forget_changed_metrics(load, all);
+        let gpu = view.gpu().unwrap().1;
+        assert_eq!(gpu.usage, Some(12.0));
+        assert_eq!(gpu.temperature, None);
+        assert_eq!(gpu.power, None);
+    }
 
     #[test]
     fn temperature_probe_waits_for_response_or_timeout() {
@@ -603,7 +723,7 @@ mod tests {
         assert!(matches!(request.try_send(()), Err(TrySendError::Full(()))));
         drop(request);
         release.send(()).unwrap();
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)), Ok(Update::Temperature(None))));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)), Ok((_, Update::Temperature(None)))));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 

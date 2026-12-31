@@ -436,7 +436,7 @@ mod tests {
             MAG_ON.set(true);
             MAG_P.set(1.0);
             BOUNCE.set((3, now_ms()));
-            LAST_WAVE.set(Some((20.0, 20.0, vec![(3, 40.0, 110.0)])));
+            LAST_WAVE.set(Some(dock_wave::Frame::default()));
             assert!(observe_panel(null_mut(), GetDesktopWindow()));
             assert!(!observe_panel(null_mut(), null_mut()));
             assert!(LAST_WAVE.take().is_some());

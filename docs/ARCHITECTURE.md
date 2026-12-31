@@ -5,14 +5,15 @@
 - `show_desktop.rs` 负责 Win+D 兼容模式。Windows 11 默认开启，Windows 10 默认关闭。开启时向主窗口注册键盘 Raw Input 通知，不抢占快捷键，不轮询，不持久化按键或窗口信息。关闭及退出时注销。仅识别完整 Win+D，兼容系统消费 D 按下事件的情况。窗口焦点或最小化状态变化会取消等待。按键松开约 550 毫秒后复核输入时间、前台窗口身份、普通窗口列表和位置、Explorer 响应及全屏状态。若开始菜单或搜索仍占前台，先发 Esc，约 250 毫秒后复核原有应用。检查总时限 1350 毫秒。普通应用前台时用一批带标记的 SendInput 补发一次 Win+D，避免后台 COM 请求被忽略。忽略自身标记和补发后 300 毫秒内的检测事件。若先收起了开始菜单或搜索，则只调用一次 IShellDispatch4::ToggleDesktop。两个分支互斥。日志中的 desktop-retry-requested 只表示请求被接受。
 
 - `plugins/topbar` 是 Dock 主程序。主窗口负责绘制图标和文字，处理点击、窗口切换和悬停动画。`common` 提供样式、语言与 Windows 工具函数。
-- `common/src/style.rs` 只提供浅色毛玻璃。横向 Dock 的背景模式由 `topbar-frost.txt` 控制。自动模式在 Windows 10 上用轻量遮罩，在支持透明效果的 Windows 11 上用 DWM。合成器不可用时仍绘制前景。胶囊两端、阴影和中间一列共用像素缓存。`native_glass.rs` 按高度复用圆角区域的位置和宽度，动画期间分批移动窗口。`glass_panel.rs` 只在弹出窗口时采集所需矩形的缩小背景，不轮询桌面。
+- `common/src/style.rs` 只提供浅色毛玻璃。横向 Dock 的 `topbar-frost.txt` 支持自动、实时和轻量模式。自动模式在 Windows 10 上使用轻量透明，在开启系统透明效果的 Windows 11 上请求 DWM。手选实时模式时，Dock 会独立请求模糊，保留用户的 Windows 设置。高对比度、远程桌面和合成失败各有提示，可手动重试。失败状态在已有计时器上每 15 秒复查一次。
+- `native_glass.rs` 用一个连续区域渲染亚克力背景的中部，圆弧两端使用较小的合成区域。旧式模糊保留横向分片。区域按高度缓存，图标放大期间不移动或拉伸实时模糊窗口。`dock_wave.rs` 根据剩余图标间距分配放大空间。绘制、点击、拖动共用最近一次成功呈现的位置。轻量透明保留可伸展底板。`glass_panel.rs` 只在弹出窗口时采集所需矩形的缩小背景。
 - `task_window.rs` 排除桌面和任务栏窗口，保留普通文件夹。菜单回调复核窗口所属线程和进程，禁止对 Explorer、系统桌面进程和 Dock 本身执行结束进程操作。
 - `native_taskbar.rs` 标记并隐藏 Explorer 的任务栏窗口。独立等待进程在 Dock 结束后检查标记并恢复窗口。无需注册系统服务，不写入 Windows 的自动隐藏偏好。副屏只在有 Dock 时隐藏原生栏。
 - 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。有效缓存复用 15 秒。首次请求约 700 毫秒后检查结果，已有图标则继续接收 500 毫秒，仍空则在 120 毫秒后补试一次。整轮定时等待共享 2 秒预算，系统调度和同步转发耗时可能推迟实际刷新。首条消息设置 16 毫秒重绘定时器，后续消息不推迟该刷新。关闭面板或进入开始菜单会释放临时接收窗口。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
 - `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。清理标准旧安装或恢复匹配的旧版搜索设置时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。安装和升级从当前用户的 DesktopDirectory 和 Programs 获取真实目录，创建指向 PureDock 中 topbar.exe 的快捷方式。只更新同一目标且无参数的快捷方式。构建后在 Windows PowerShell 中运行 `.\scripts\test-dock-shortcuts.ps1` 可使用临时目录验证安装包中的快捷方式代码。
 
 - `launcher/input.rs` 在独立输入线程区分单按 Win 与组合键。只在单按释放并成功发送屏蔽和释放事件后，才通知主线程切换 WinRust 菜单。失败时保留系统行为。`launcher.rs` 处理菜单窗口、输入法、交互和启动请求。`launcher/layout.rs` 结合显示器工作区与 Dock 上沿计算位置和缩放。`launcher/paint.rs` 负责界面绘制。
-- `launcher/catalog.rs` 在本机枚举开始菜单快捷方式、AppsFolder 和系统工具。`launcher/grid.rs` 统一键盘导航、固定和结果分页。`launcher/library.rs` 在后台读取当前页的图标，可复用 60 秒内的应用目录，F5 强制刷新。关闭时释放绘图表面、字体与图标句柄，只短暂保留同一应用目录和尺寸的一页图标像素，最多 24 × 80 × 80 × 4 字节。独立的固定列表保存在 `%APPDATA%\topbar-launcher-pins.bin`。
+- `launcher/catalog.rs` 在本机枚举开始菜单快捷方式、AppsFolder 和系统工具。`launcher/grid.rs` 统一键盘导航、固定和结果分页。`launcher/library.rs` 在后台读取当前页的图标，可复用 60 秒内的应用目录。F5 刷新后拒绝过期的扫描结果。翻页后停止请求过期图标。关闭时释放绘图表面、字体与图标句柄，只短暂保留同一应用目录和尺寸的一页图标像素，最多 24 × 80 × 80 × 4 字节。独立的固定列表保存在 `%APPDATA%\topbar-launcher-pins.bin`。
 - `win_reveal.rs` 观察系统的搜索和开始面板，避免搜索期间触发预览或工作区调整。WinRust 不再移动系统面板。Win+S 等组合键仍由 Windows 处理。
 - `scripts/build-pure-dock.ps1` 将程序压缩后嵌入安装器。`SwitchDock.cs` 流式解压并按块比较文件，避免同时把完整程序读入多个字节数组。
 
@@ -65,6 +66,8 @@ GPU 使用率来自 Windows 性能计数器，温度来自 WDDM。以设备地�
 
 启动 Dock 后等界面稳定，移开鼠标，保持相同的显示器、应用和电源设置。运行 `./scripts/measure-dock.ps1 -Seconds 10 -Samples 3`。脚本按 Dock 主窗口定位进程，不包含守护进程和桌面窗口管理器。Cycles 是单段 CPU 周期数，TotalCycles 是累计值。比较时检查采样时长和可见模糊窗口数 Surfaces 是否一致，重复多轮。周期数不能直接换算成 CPU 占用率。
 
+启用横向实时毛玻璃和图标放大，确保 Dock 可见、图标列表稳定。运行 `./scripts/test-glass-motion.ps1` 会在 Dock 上移动鼠标，验证主窗口响应和所有模糊窗口的边界是否不变。脚本不点击或修改设置，按 Esc 或移动鼠标可取消。参见 [1.2.2 验证记录](REVIEW-1.2.2.zh.md)。
+
 ## 窗口切换
 
 主栏、预览、窗口菜单与副屏共用 app_click.rs。鼠标左键点后台应用时，Dock 通过 WM_MOUSEACTIVATE 接收本次点击，再把前台交给目标窗口。悬停、点击系统控件或只展开多窗口选择时不主动切换。取消拖动时，仅在 Dock 仍持有前台且原窗口进程不变的情况下交回焦点。按下和松开时都检查前台，避免把刚激活的应用误最小化。直接点击时不绑定其他进程的输入队列，也不向应用模拟 Alt。SetForegroundWindow 接受请求后，约 150 毫秒检查一次。如果出现了第三个窗口，先观察，不抢焦点。约 360 毫秒再确认结果。仅当原前台状态恢复、目标进程匹配且没有新操作时，才允许补试一次。原前台为空时也要求复查时仍为空。补试后约 180 毫秒检查结果。普通补试限于 500 毫秒内。
@@ -81,7 +84,7 @@ click_guard.rs 在现有按键观察线程上短暂监听鼠标按钮与滚轮�
 
 ## 验证
 
-在 Windows x64 的 MSVC 环境中运行以下命令。第二条需要本地未锁屏会话、DWM 和系统透明效果，测试会短暂显示窗口。脚本自动枚举桌面用例，逐个启动独立的测试进程，避免前一个测试销毁窗口后丢失前台权限。任何用例失败或没有实际运行都会报错。
+在 Windows x64 的 MSVC 环境中运行以下命令。第二条需要本地未锁屏会话、常规对比度和支持模糊的 DWM，测试会短暂显示窗口。无需打开 Windows 全局透明效果。脚本自动枚举桌面用例，逐个启动独立的测试进程，避免前一个测试销毁窗口后丢失前台权限。任何用例失败或没有实际运行都会报错。
 
 ```powershell
 cargo test --locked --workspace -- --test-threads=1
@@ -95,7 +98,7 @@ cargo test --locked --workspace -- --test-threads=1
 
 在独立测试程序中用 LockSetForegroundWindow 临时限制主动切换，设置自动解除计时器。分别在移入图标后立即点击、停留再点击，检查目标窗口句柄及最小化状态。另用自定义窗口分别忽略直接还原和系统还原命令，确认两者均可恢复，用户中途切换窗口时取消补试。
 
-运行 `cargo test --locked -p topbar compositor_tracks_background -- --ignored --nocapture` 单独验证实时模糊。测试保持 Dock 前景静止，在红蓝、绿白两组背景间切换，检查同一帧内各层是否更新、中央渐变和两端颜色是否正确、四个外角是否保持清晰。默认测试 320 × 80 像素，主屏宽度至少为 1320 像素时还会测试 1200 × 56 像素。
+运行 `cargo test --locked -p topbar compositor_tracks_background -- --ignored --nocapture` 单独验证实时模糊。测试先选择自动模式，再通过和用户设置相同的路径启用实时模式，并检查系统透明偏好保持不变。测试保持 Dock 前景静止，在红蓝、绿白两组背景间切换，检查同一帧内各层是否更新、中央渐变和两端颜色是否正确、四个外角是否保持清晰。默认测试 320 × 80 像素，主屏宽度至少为 1320 像素时还会测试 1200 × 56 像素。
 
 发布前分别测试单栏、共存、退出与异常终止，确认 Explorer 桌面不被覆盖。校验 `target/dist` 中安装包和便携程序的产品版本、嵌入内容与 SHA-256。
 

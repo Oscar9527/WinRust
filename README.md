@@ -17,8 +17,10 @@ WinRust Dock 1.2.1 提供独立的开始菜单、应用搜索和窗口切换。�
    - 首页按六列排列，有固定项时显示一行固定应用和三行其他应用。搜索结果每页最多 24 个，包含已固定的应用。较长名称分两行显示，悬停可在底部查看名称。
    - 「应用程序」包含当前用户和公共开始菜单中的应用快捷方式、Windows 应用文件夹中注册的应用和部分系统工具。不会扫描整块硬盘寻找便携程序。重新打开菜单时可复用一分钟内的应用列表，安装新软件后可按 F5 立即刷新。同名快捷方式仅在程序、参数、工作目录和启动方式等信息一致时合并，旧固定项仍可使用。
    - **Dock 设置 → 按钮与动效 → 显示开始按钮** 可隐藏图标。Win+R、Win+D、Win+S 等组合键仍交给 Windows。退出 Dock 后单按 Win 恢复系统开始菜单。
-5. 只提供浅色毛玻璃主题。旧皮肤选项不再生效。**Dock 设置 → 外观与布局 → 背景模糊** 可选择自动、实时毛玻璃或轻量透明。自动模式下，横向 Dock 在 Windows 10 使用轻量透明，在支持的 Windows 11 上使用实时模糊。系统关闭透明效果或合成器不可用时会回到轻量透明。菜单不会给整张桌面加暗色遮罩。
+5. 只提供浅色毛玻璃主题。旧皮肤选项不再生效。**Dock 设置 → 外观与布局 → 背景模糊** 可选择自动、实时毛玻璃或轻量透明。自动模式下，横向 Dock 在 Windows 10 使用轻量透明，在支持的 Windows 11 上使用实时模糊。在 1.2.1 中，关闭系统透明效果或合成器不可用时会回到轻量透明。菜单不会给整张桌面加暗色遮罩。
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
+
+**1.2.2 候选版**　如果打开 Windows 透明效果会卡顿，可以保持系统透明效果关闭，在 **Dock 设置 → 外观与布局 → 背景模糊** 里单独选择「实时毛玻璃」。图标放大时毛玻璃底板保持固定。在高对比度、远程桌面或系统无法合成模糊时，Dock 会说明原因并使用轻量透明。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
 
@@ -88,6 +90,8 @@ WinRust Dock is a standalone Windows application launcher and window switcher. E
 With the Windows taskbar hidden, either auto-hide mode lets maximized apps use the space previously reserved for the taskbar. Revealing the Dock leaves the window size unchanged. Low-contrast notification icons get a contrasting background.
 
 WinRust Dock 1.2.1 uses one light glass appearance. Automatic mode uses low-overhead translucency on Windows 10 and live blur on supported Windows 11 PCs. Change the horizontal Dock’s blur mode under **Position and size**. When transparency is disabled or unavailable, the Dock uses lightweight translucency.
+
+**1.2.2 candidate**　You can leave Windows transparency off and select **Real time** under **Dock blur**. Magnifying icons no longer resizes the live backdrop. The Dock explains when high contrast, a remote session or a failed compositor request requires the lightweight fallback.
 
 Press Win or click Start to open the centered WinRust launcher. Type an app name, press Enter to launch it, or right-click to pin or unpin it. The six-column grid shows pins and apps separately. Search includes both and shows up to 24 results per page. Browse registered Windows apps and Start menu shortcuts, or press F5 to refresh the list. The launcher does not scan the drive for loose executables. Press Win again or Esc to dismiss it. Win+S still opens Windows Search.
 

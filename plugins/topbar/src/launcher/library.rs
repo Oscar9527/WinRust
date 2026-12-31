@@ -2,6 +2,7 @@ use super::*;
 use std::collections::HashSet;
 use std::sync::{
     Arc,
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver, Sender},
 };
 
@@ -61,6 +62,8 @@ struct WarmPage {
 thread_local! {static WARM:RefCell<Option<WarmPage>>=const{RefCell::new(None)};}
 pub(super) fn expire() {
     WARM.set(None);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    // Never wait for an in-progress Shell scan on the window thread.
     if let Ok(mut list) = RECENT.try_lock() {
         *list = None;
     }
@@ -69,12 +72,19 @@ pub(super) fn expire() {
 enum ResultItem {
     List(Arc<Vec<App>>),
     Image(usize, Icon),
+    Skipped(usize),
 }
 // One in-flight scan across rapid open/close cycles. Only a worker waits
 // for the mutex. Names expire after a minute and no icons live here.
-static RECENT: Mutex<Option<(u64, Arc<Vec<App>>)>> = Mutex::new(None);
-fn recent(slot: &Option<(u64, Arc<Vec<App>>)>, now: u64) -> Option<Arc<Vec<App>>> {
-    slot.as_ref().filter(|(time, _)| now.saturating_sub(*time) <= 60_000).map(|(_, a)| a.clone())
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+struct CachedCatalog {
+    time: u64,
+    generation: u64,
+    apps: Arc<Vec<App>>,
+}
+static RECENT: Mutex<Option<CachedCatalog>> = Mutex::new(None);
+fn recent(slot: &Option<CachedCatalog>, now: u64, generation: u64) -> Option<Arc<Vec<App>>> {
+    slot.as_ref().filter(|c| c.generation == generation && now.saturating_sub(c.time) <= 60_000).map(|c| c.apps.clone())
 }
 pub(super) struct Library {
     pub apps: Arc<Vec<App>>,
@@ -85,6 +95,7 @@ pub(super) struct Library {
     request: Sender<Vec<usize>>,
     receive: Receiver<ResultItem>,
     pending: HashSet<usize>,
+    visible: Arc<Mutex<HashSet<usize>>>,
 }
 
 fn initial_pins(apps: &[App], names: &[String]) -> Vec<String> {
@@ -122,19 +133,20 @@ fn default_pins(apps: &[App]) -> Vec<String> {
 
 impl Library {
     pub fn refresh(hwnd: HWND) -> Self {
-        // If a scan is already running, let the worker reuse that result.
-        if let Ok(mut slot) = RECENT.try_lock() {
-            *slot = None;
-        }
+        // Invalidate even a scan that currently owns the mutex.
+        GENERATION.fetch_add(1, Ordering::AcqRel);
         Self::new(hwnd)
     }
     pub fn new(hwnd: HWND) -> Self {
+        let generation = GENERATION.load(Ordering::Acquire);
         let now = unsafe { now_ms() };
-        let cached = RECENT.try_lock().ok().and_then(|slot| recent(&slot, now));
+        let cached = RECENT.try_lock().ok().and_then(|slot| recent(&slot, now, generation));
         let apps = cached.clone().unwrap_or_default();
         let pins = catalog::canonical_pins(&apps, catalog::read_pins().unwrap_or_else(|| default_pins(&apps)));
         let (req, rx) = mpsc::channel::<Vec<usize>>();
         let (tx, replies) = mpsc::channel();
+        let visible = Arc::new(Mutex::new(HashSet::new()));
+        let worker_visible = visible.clone();
         let size = sc(42).clamp(24, MAX_SIDE);
         let icons = WARM
             .take()
@@ -154,11 +166,19 @@ impl Library {
                     a
                 } else {
                     let mut slot = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-                    let a = recent(&slot, now_ms()).unwrap_or_else(|| {
-                        let a = Arc::new(catalog::scan(session()));
-                        *slot = Some((now_ms(), a.clone()));
+                    if GENERATION.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    let a = if let Some(a) = recent(&slot, now_ms(), generation) {
                         a
-                    });
+                    } else {
+                        let a = Arc::new(catalog::scan(session()));
+                        if GENERATION.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        *slot = Some(CachedCatalog { time: now_ms(), generation, apps: a.clone() });
+                        a
+                    };
                     drop(slot);
                     if tx.send(ResultItem::List(a.clone())).is_err() {
                         return;
@@ -171,8 +191,15 @@ impl Library {
                     session();
                     for index in page {
                         let Some(app) = apps.get(index) else { continue };
-                        let icon = Icon::load(&app.target, size, &mut scratch);
-                        if tx.send(ResultItem::Image(index, icon)).is_err() {
+                        // A query or page change can make queued work obsolete.
+                        // Check just before invoking the potentially slow Shell.
+                        let wanted = worker_visible.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                        let result = if wanted {
+                            ResultItem::Image(index, Icon::load(&app.target, size, &mut scratch))
+                        } else {
+                            ResultItem::Skipped(index)
+                        };
+                        if tx.send(result).is_err() {
                             break 'worker;
                         }
                         PostMessageW(window as HWND, READY, 0, 0);
@@ -187,6 +214,7 @@ impl Library {
             request: req,
             receive: replies,
             pending: HashSet::new(),
+            visible,
             icons,
             size,
         }
@@ -211,11 +239,19 @@ impl Library {
                     }
                     self.icons.insert(i, icon);
                 }
+                ResultItem::Skipped(i) => {
+                    self.pending.remove(&i);
+                }
             }
         }
         changed
     }
     pub fn show(&mut self, visible: &[usize]) {
+        {
+            let mut wanted = self.visible.lock().unwrap_or_else(|e| e.into_inner());
+            wanted.clear();
+            wanted.extend(visible.iter().copied());
+        }
         if self.icons.len() > PAGE * 2 {
             self.icons.retain(|i, _| visible.contains(i));
         }
@@ -269,6 +305,14 @@ impl Drop for Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_requires_matching_generation_and_fresh_timestamp() {
+        let apps = Arc::new(vec![App::new("Editor".into(), "editor.lnk".into())]);
+        let slot = Some(CachedCatalog { time: 100, generation: 7, apps: apps.clone() });
+        assert!(Arc::ptr_eq(&recent(&slot, 60_100, 7).unwrap(), &apps));
+        assert!(recent(&slot, 60_101, 7).is_none());
+        assert!(recent(&slot, 100, 8).is_none());
+    }
     #[test]
     fn initial_pins_prefer_dock_order_and_skip_missing_entries() {
         let util = catalog::utilities();
