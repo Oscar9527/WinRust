@@ -12,8 +12,8 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("WinRust Dock CPU Sensor")]
 [assembly: AssemblyProduct("WinRust Dock")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 internal static class CpuSensor
 {
@@ -60,7 +60,7 @@ internal static class CpuSensor
 
     // Sleeping on both handles avoids polling while hidden. A crashed Dock
     // also releases the driver, even if the monitor was paused.
-    private static int Serve(WaitHandle parent, EventWaitHandle request, MemoryMappedViewAccessor view, Func<int> sample)
+    private static int Serve(WaitHandle parent, EventWaitHandle request, MemoryMappedViewAccessor view, Func<long> sample)
     {
         var signals = new WaitHandle[] { parent, request };
         var elapsed = Stopwatch.StartNew();
@@ -71,10 +71,14 @@ internal static class CpuSensor
             if (!first && elapsed.ElapsedMilliseconds < 1500) continue;
             first = false;
             elapsed.Restart();
-            int centi = sample();
-            // One aligned 64-bit store on x64, timestamp in the upper DWORD.
-            view.Write(8, ((long)Environment.TickCount << 32) | (uint)centi);
-            if (centi > 0) misses = 0;
+            long values = sample();
+            uint temperature = (uint)values;
+            uint power = (uint)(values >> 32);
+            long stamp = (long)Environment.TickCount << 32;
+            // Each aligned 64-bit packet has its own timestamp and validity.
+            view.Write(8, stamp | temperature);
+            view.Write(16, stamp | power);
+            if (temperature > 0 || power > 0) misses = 0;
             else if (++misses >= 3) return 3;
         }
         return 0;
@@ -101,17 +105,17 @@ internal static class CpuSensor
             using (var parent = new ManualResetEvent(false))
             using (var request = EventWaitHandle.OpenExisting(name + ".tick", System.Security.AccessControl.EventWaitHandleRights.Synchronize))
             using (var data = MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.ReadWrite))
-            using (var view = data.CreateViewAccessor(0, 16, MemoryMappedFileAccess.ReadWrite))
+            using (var view = data.CreateViewAccessor(0, 24, MemoryMappedFileAccess.ReadWrite))
             {
                 parent.SafeWaitHandle = OpenProcess(0x00100000, false, pid); // SYNCHRONIZE only
                 if (parent.SafeWaitHandle.IsInvalid || parent.WaitOne(0) || view.ReadInt32(0) != 1) return 1;
 #if TEST_TRANSPORT
                 // Compiled only into the test harness, never into a Dock payload.
-                return Serve(parent, request, view, () => 5175);
+                return Serve(parent, request, view, () => ((long)6525 << 32) | 5175);
 #else
                 using (var identity = WindowsIdentity.GetCurrent())
                     if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return 2;
-                Func<Func<int>, int> run = sample => Serve(parent, request, view, sample);
+                Func<Func<long>, int> run = sample => Serve(parent, request, view, sample);
                 return (int)Engine().GetMethod("Run").Invoke(null, new object[] { run });
 #endif
             }

@@ -134,15 +134,7 @@ impl Drop for FlyDib {
     }
 }
 
-struct FlyBackdrop {
-    cap_x: i32,
-    cap_y: i32,
-    cap_w: i32,
-    cap_h: i32,
-    bw: i32,
-    bh: i32,
-    blur: Vec<u8>,
-}
+use super::glass_panel::Backdrop as FlyBackdrop;
 
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
@@ -168,10 +160,8 @@ thread_local! {
     static FLY_SHELL_CACHE: RefCell<FlyShellCache> = const { RefCell::new(FlyShellCache { key: 0, pixels: Vec::new() }) };
     static FLY_FONTS: Cell<([HFONT; 8], u64)> = const { Cell::new(([null_mut(); 8], 0)) };
     static FLY_ALPHA: Cell<u8> = const { Cell::new(0) };
-    static FLY_DARK_BG: Cell<bool> = const { Cell::new(false) };
     static AUDIO_OUTS: RefCell<Vec<AudioOut>> = const { RefCell::new(Vec::new()) };
     static GHOST_GLASS: Cell<bool> = const { Cell::new(false) };
-    static FORCE_GLASS: Cell<bool> = const { Cell::new(false) };
 }
 
 struct FlyShellCache {
@@ -179,19 +169,8 @@ struct FlyShellCache {
     pixels: Vec<u32>,
 }
 
-fn fly_shell_cache_key(
-    win_w: i32,
-    win_h: i32,
-    pad: i32,
-    body_w: i32,
-    body_h: i32,
-    rad_bits: u32,
-    dark: bool,
-    clear_mode: bool,
-    fin: (i32, i32),
-    bg_rev: u64,
-) -> u64 {
-    key_of(([win_w, win_h, pad, body_w, body_h, fin.0, fin.1], (rad_bits, dark, clear_mode, bg_rev)))
+fn fly_shell_cache_key(w:i32,h:i32,pad:i32,radius:u32,origin:(i32,i32),revision:u64)->u64 {
+    key_of((w,h,pad,radius,origin,revision))
 }
 
 unsafe fn fly_fonts() -> [HFONT; 8] {
@@ -224,28 +203,18 @@ unsafe fn fly_fonts() -> [HFONT; 8] {
     next
 }
 
-fn fly_glass() -> bool {
-    FORCE_GLASS.get() || glass() || clear()
-}
 fn fly_pad() -> i32 {
-    if fly_glass() { sc(12) } else { 0 }
+    sc(12)
 }
 
-fn dark_surface(apple_glass: bool, sampled_dark: bool) -> bool {
-    !apple_glass && sampled_dark
-}
-
-fn fly_dark() -> bool {
-    fly_glass() && dark_surface(glass(), FLY_DARK_BG.get())
-}
 fn fly_text() -> u32 {
-    if fly_dark() { rgb(248, 250, 255) } else if fly_glass() { rgb(20, 24, 34) } else { pal().text }
+    rgb(20, 24, 34)
 }
 fn fly_dim() -> u32 {
-    if fly_dark() { rgb(204, 214, 230) } else if fly_glass() { rgb(78, 90, 112) } else { pal().dim }
+    rgb(78, 90, 112)
 }
 fn fly_accent() -> u32 {
-    if fly_dark() { rgb(64, 167, 227) } else if fly_glass() { rgb(20, 91, 190) } else { pal().accent }
+    rgb(20, 91, 190)
 }
 fn tile_tint(id: u8) -> u32 {
     match id {
@@ -280,208 +249,26 @@ unsafe fn commit_fly_dib(hw: HWND, pos: Option<POINT>, dib: &FlyDib, alpha: u8) 
     UpdateLayeredWindow(hw, null_mut(), if pos.is_some() { &mut pt } else { null_mut() }, &mut sz, dib.dc, &mut src, 0, &blend, ULW_ALPHA);
 }
 
-unsafe fn capture_fly_backdrop(fx: i32, fy: i32, fw: i32, fh: i32) {
-    if !fly_glass() || fw <= 0 || fh <= 0 {
-        FLY_BG.with_borrow_mut(|b| *b = None);
-        return;
-    }
-    // Capture the small area under this popup once *before* showing it.
-    // Avoid PrintWindow on arbitrary foreground apps and full-size window DIBs.
-    let bw = (fw / 5).max(1) as usize;
-    let bh = (fh / 5).max(1) as usize;
-    let mut down = vec![225u8; bw * bh * 4];
-    let screen = GetDC(null_mut());
-    if !screen.is_null() {
-        let mut small = FlyDib::empty();
-        if let Some((dc, ptr)) = small.ensure(screen, bw as i32, bh as i32) {
-            SetStretchBltMode(dc, HALFTONE);
-            SetBrushOrgEx(dc, 0, 0, null_mut());
-            if StretchBlt(dc, 0, 0, bw as i32, bh as i32, screen, fx, fy, fw, fh, SRCCOPY) != 0 {
-                GdiFlush();
-                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), down.as_mut_ptr(), down.len());
-            }
-        }
-        ReleaseDC(null_mut(), screen);
-    }
-    let mut blur = Vec::new();
-    let mut tmp = Vec::new();
-    box_blur_rgba_into(&down, bw, bh, 7, &mut blur, &mut tmp);
-    boost_vibrancy_bgra(&mut blur, 1.35, 0.0);
-    let mut luma_sum = 0.0f64;
-    let mut luma_cnt = 0usize;
-    for px in blur.chunks_exact(4).step_by(4) {
-        luma_sum += 0.2126 * px[2] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[0] as f64;
-        luma_cnt += 1;
-    }
-    let avg_luma = if luma_cnt > 0 { luma_sum / luma_cnt as f64 } else { 200.0 };
-    FLY_DARK_BG.set(avg_luma < 145.0);
+unsafe fn capture_fly_backdrop(x: i32, y: i32, w: i32, h: i32) {
+    FLY_BG.set(glass_panel::capture(x,y,w,h));
     FLY_BG_REV.set(FLY_BG_REV.get().wrapping_add(1).max(1));
-    FLY_BG.with_borrow_mut(|slot| {
-        *slot = Some(FlyBackdrop {
-            cap_x: fx,
-            cap_y: fy,
-            cap_w: fw,
-            cap_h: fh,
-            bw: bw as i32,
-            bh: bh as i32,
-            blur,
-        });
-    });
 }
 
-// Render the same glass, rim, shadow and tint into the launcher's own cache.
-pub(super) unsafe fn launcher_shell(x:i32, y:i32, w:i32, h:i32, pad:i32) -> Vec<u32> {
-    let old = FIN.replace((x,y));
-    capture_fly_backdrop(x,y,w,h);
-    let mut pixels = vec![0u32; (w*h) as usize];
-    paint_fly_glass_shell(pixels.as_mut_ptr(),w,h,pad,w-2*pad,h-2*pad,sc(30) as f32, false);
-    FIN.set(old);
-    release_backdrop();
-    pixels
-}
 fn release_backdrop() {
     FLY_BG.set(None);
-    FLY_SHELL_CACHE.set(FlyShellCache { key:0,pixels:Vec::new() });
+    FLY_SHELL_CACHE.set(FlyShellCache {key:0,pixels:Vec::new()});
 }
 
-unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32, body_w: i32, body_h: i32, rad: f32, cache: bool) {
-    if bits.is_null() || win_w <= 0 || win_h <= 0 || body_w <= 0 || body_h <= 0 {
-        return;
-    }
-    let pxs = std::slice::from_raw_parts_mut(bits, (win_w * win_h) as usize);
-    let dark = fly_dark();
-    let clear_mode = clear();
-    let fin = FIN.get();
-    let bg_rev = FLY_BG_REV.get();
-    let shell_key = fly_shell_cache_key(win_w, win_h, pad, body_w, body_h, rad.to_bits(), dark, clear_mode, fin, bg_rev);
-    let cache_hit = FLY_SHELL_CACHE.with_borrow(|c| {
-        if c.key == shell_key && c.pixels.len() == pxs.len() {
-            pxs.copy_from_slice(&c.pixels);
-            true
-        } else {
-            false
+unsafe fn paint_fly_glass_shell(bits:*mut u32, w:i32, h:i32, pad:i32, rad:f32) {
+    let key=fly_shell_cache_key(w,h,pad,rad.to_bits(),FIN.get(),FLY_BG_REV.get());
+    FLY_SHELL_CACHE.with_borrow_mut(|cache| {
+        let pxs=std::slice::from_raw_parts_mut(bits,w as usize*h as usize);
+        if cache.key!=key || cache.pixels.len()!=pxs.len() {
+            cache.pixels.resize(pxs.len(),0);
+            FLY_BG.with_borrow(|bg|glass_panel::render(&mut cache.pixels,w,h,pad,rad,FIN.get(),bg.as_ref()));
+            cache.key=key;
         }
-    });
-    if cache_hit {
-        return;
-    }
-    pxs.fill(0);
-    let (rx, ry, rw, rh) = (pad as f32, pad as f32, body_w as f32, body_h as f32);
-    let sh_off_y = sc(5) as f32;
-    let sh_sigma = (sc(7) as f32).max(2.5);
-    let sh_peak = if dark { 0.38 } else { 0.22 };
-    let apple_glass = glass();
-    let body_alpha = match (clear_mode, dark) {
-        _ if apple_glass => 1.0,
-        (true, true) => 0.72,
-        (false, true) => 0.80,
-        (true, false) => 0.74,
-        (false, false) => 0.82,
-    };
-    let refract_w = (sc(12) as f32).min(rad * 0.65);
-    let refract_shift = sc(5) as f32;
-    let wx = fin.0;
-    let wy = fin.1;
-
-    FLY_BG.with_borrow(|bg_slot| {
-        let bg = bg_slot.as_ref().filter(|b| !b.blur.is_empty());
-        for y in 0..win_h {
-            let py = y as f32 + 0.5;
-            let vt = ((py - ry) / rh).clamp(0.0, 1.0);
-            let frost_w = if dark {
-                0.26 * (1.0 - vt) + 0.36 * vt
-            } else {
-                0.38 * (1.0 - vt) + 0.48 * vt
-            };
-            let frost_w = if apple_glass { 0.81 + 0.045 * (1.0 - vt) } else { frost_w };
-            let sheen = (1.0 - vt / 0.28).clamp(0.0, 1.0);
-            let sheen_add = if dark { 14.0 * sheen * sheen } else { 10.0 * sheen * sheen };
-            let row = (y * win_w) as usize;
-            for x in 0..win_w {
-                let px_c = x as f32 + 0.5;
-                let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let sh_a = if d <= -sh_off_y {
-                    sh_peak
-                } else {
-                    let (d_sh, _, _) = sdf_rounded_rect(px_c, py - sh_off_y, rx, ry, rw, rh, rad);
-                    let sh_d = d_sh.max(0.0) / sh_sigma;
-                    if sh_d < 3.6 { sh_peak * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
-                };
-                if cov <= 0.0 && sh_a <= 0.002 {
-                    continue;
-                }
-                if cov <= 0.0 {
-                    pxs[row + x as usize] = pack_pargb(0.0, 0.0, 0.0, sh_a);
-                    continue;
-                }
-                let scr_x = wx as f32 + px_c;
-                let scr_y = wy as f32 + py;
-                let (sample, edge_lift) = if let Some(b) = bg {
-                    let sx_scale = b.bw as f32 / b.cap_w.max(1) as f32;
-                    let sy_scale = b.bh as f32 / b.cap_h.max(1) as f32;
-                    if d > -refract_w && d < 0.0 {
-                        let edge_t = (1.0 - (-d / refract_w)).clamp(0.0, 1.0);
-                        let bend = edge_t * edge_t;
-                        let shift = bend * refract_shift;
-                        let disp = bend * 0.9;
-                        let sx = scr_x - nx * shift;
-                        let sy = scr_y - ny * shift;
-                        let sr = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx - nx * disp - b.cap_x as f32) * sx_scale, (sy - ny * disp - b.cap_y as f32) * sy_scale)[0];
-                        let sg = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx - b.cap_x as f32) * sx_scale, (sy - b.cap_y as f32) * sy_scale)[1];
-                        let sb = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx + nx * disp - b.cap_x as f32) * sx_scale, (sy + ny * disp - b.cap_y as f32) * sy_scale)[2];
-                        ([sr, sg, sb], bend * if dark { 14.0 } else { 10.0 })
-                    } else {
-                        (
-                            sample_bgra_bilinear(&b.blur, b.bw, b.bh, (scr_x - b.cap_x as f32) * sx_scale, (scr_y - b.cap_y as f32) * sy_scale),
-                            0.0,
-                        )
-                    }
-                } else if dark {
-                    ([24.0f32, 34.0, 46.0], 0.0)
-                } else {
-                    ([240.0f32, 245.0, 252.0], 0.0)
-                };
-                let hash = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) & 0xFF;
-                let grain = (hash as f32 / 255.0 - 0.5) * 2.0;
-                let base_tint = if dark { [22.0f32, 31.0, 42.0] } else { [246.0f32, 249.0, 254.0] };
-                let mut r = sample[0] * (1.0 - frost_w) + base_tint[0] * frost_w + sheen_add + edge_lift + grain;
-                let mut g = sample[1] * (1.0 - frost_w) + base_tint[1] * frost_w + sheen_add + edge_lift + grain;
-                let mut bl = sample[2] * (1.0 - frost_w) + base_tint[2] * frost_w + sheen_add + edge_lift + grain;
-                // Directional liquid glass specular rim
-                let rim_band = (1.0 - (d + 0.85).abs() / 1.35).clamp(0.0, 1.0);
-                if rim_band > 0.0 {
-                    let ny_top = (-ny).max(0.0);
-                    let nx_abs = nx.abs();
-                    let ny_bot = ny.max(0.0);
-                    let dir_w = (0.28 + ny_top * ny_top.sqrt().sqrt() * 0.72 + nx_abs * nx_abs.sqrt() * 0.48 + ny_bot * ny_bot.sqrt() * 0.36).min(1.0);
-                    let spec = rim_band * dir_w * if dark { 0.42 } else { 0.78 };
-                    r += (255.0 - r) * spec;
-                    g += (255.0 - g) * spec;
-                    bl += (255.0 - bl) * spec;
-                    if d > -0.85 {
-                        let outer_dark = (1.0 - d.abs() / 0.85).clamp(0.0, 1.0) * if dark { 0.28 } else { 0.14 };
-                        r += (16.0 - r) * outer_dark;
-                        g += (22.0 - g) * outer_dark;
-                        bl += (34.0 - bl) * outer_dark;
-                    }
-                }
-                let fg_a = body_alpha * cov;
-                let out_a = fg_a + sh_a * (1.0 - fg_a);
-                pxs[row + x as usize] = if out_a <= 0.002 {
-                    0
-                } else {
-                    let s = fg_a / out_a;
-                    pack_pargb(r * s, g * s, bl * s, out_a)
-                };
-            }
-        }
-    });
-    if !cache { return; }
-    FLY_SHELL_CACHE.with_borrow_mut(|c| {
-        c.key = shell_key;
-        c.pixels.clear();
-        c.pixels.extend_from_slice(pxs);
+        pxs.copy_from_slice(&cache.pixels);
     });
 }
 
@@ -1279,20 +1066,16 @@ pub fn close() {
     }
     unsafe {
         kill_ghost();
-        if fly_glass() {
-            FLY_DIB.with_borrow_mut(|fd| {
-                GHOST_DIB.with_borrow_mut(|gd| {
-                    if !fd.dc.is_null() && fd.w > 0 && fd.h > 0 {
-                        std::mem::swap(&mut *fd, &mut *gd);
-                        GHOST_GLASS.set(true);
-                    } else {
-                        GHOST_GLASS.set(false);
-                    }
-                });
+        FLY_DIB.with_borrow_mut(|fd| {
+            GHOST_DIB.with_borrow_mut(|gd| {
+                if !fd.dc.is_null() && fd.w > 0 && fd.h > 0 {
+                    std::mem::swap(&mut *fd, &mut *gd);
+                    GHOST_GLASS.set(true);
+                } else {
+                    GHOST_GLASS.set(false);
+                }
             });
-        } else {
-            GHOST_GLASS.set(false);
-        }
+        });
         GHOST.set((h, now_ms(), FIN.get()));
         SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_TRANSPARENT as isize);
         KillTimer(h, 1);
@@ -1340,7 +1123,7 @@ unsafe fn anim_step(hw: HWND) {
         let p = 1.0 - (1.0 - t).powi(3);
         let (x, y) = FIN.get();
         let dy = ((1.0 - p) * sc(14) as f32).round() as i32;
-        if fly_glass() {
+        {
             let a = if t >= 1.0 { 255 } else { (p * 255.0).round().clamp(1.0, 255.0) as u8 };
             FLY_ALPHA.set(a);
             let ready = FLY.get().is_some_and(|k| {
@@ -1361,9 +1144,6 @@ unsafe fn anim_step(hw: HWND) {
             if !ready {
                 InvalidateRect(hw, null(), 0);
             }
-        } else {
-            SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
-            SetWindowPos(hw, null_mut(), x, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if t >= 1.0 {
             KillTimer(hw, 3);
@@ -1395,13 +1175,9 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     let (wx, wy) = (bx - pad, by - pad);
     FIN.set((wx, wy));
     unsafe {
-        if fly_glass() {
-            capture_fly_backdrop(wx, wy, w + 2 * pad, h + 2 * pad);
-            SetWindowPos(FH.get(), null_mut(), wx, wy + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            InvalidateRect(FH.get(), null(), 0);
-        } else {
-            SetWindowPos(FH.get(), null_mut(), wx, wy + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        capture_fly_backdrop(wx, wy, w + 2 * pad, h + 2 * pad);
+        SetWindowPos(FH.get(), null_mut(), wx, wy + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(FH.get(), null(), 0);
     }
 }
 
@@ -1471,36 +1247,28 @@ fn toggle_with_backdrop(k: Kind, capture: bool) {
         let lift = sc(14);
         FIN.set((win_x, win_y));
         T0.set(now_ms());
-        let glass_mode = fly_glass();
-        if glass_mode {
-            if !capture {
-                // A pinned panel outlives the windows underneath it. Use the
-                // translucent shell without PrintWindow or a wallpaper cache.
-                FLY_BG.set(None);
-                FLY_DARK_BG.set(false);
-                FLY_BG_REV.set(FLY_BG_REV.get().wrapping_add(1).max(1));
-            } else {
-                capture_fly_backdrop(win_x, win_y, win_w, win_h);
-            }
-            FLY_ALPHA.set(if PREVIEW.load(Relaxed) { 255 } else { 16 });
+
+        if !capture {
+            // A pinned panel outlives the windows underneath it. Use the
+            // translucent shell without PrintWindow or a wallpaper cache.
+            FLY_BG.set(None);
+            FLY_BG_REV.set(FLY_BG_REV.get().wrapping_add(1).max(1));
+        } else {
+            capture_fly_backdrop(win_x, win_y, win_w, win_h);
         }
+        FLY_ALPHA.set(if PREVIEW.load(Relaxed) { 255 } else { 16 });
         let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, win_x, win_y + lift, win_w, win_h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         if hw.is_null() {
             return;
         }
-        if !glass_mode {
-            SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
-            SetWindowRgn(hw, CreateRoundRectRgn(0, 0, win_w + 1, win_h + 1, rr(16), rr(16)), 1);
-        }
+
         FH.set(hw);
         FLY.set(Some(k));
         if k == Kind::Performance { performance_panel::start(hw); }
-        if glass_mode {
-            paint_hwnd_dib(hw, k);
-            FLY_DIB.with_borrow(|fd| {
-                commit_fly_dib(hw, Some(POINT { x: win_x, y: win_y + lift }), fd, FLY_ALPHA.get().max(1));
-            });
-        }
+        paint_hwnd_dib(hw, k);
+        FLY_DIB.with_borrow(|fd| {
+            commit_fly_dib(hw, Some(POINT { x: win_x, y: win_y + lift }), fd, FLY_ALPHA.get().max(1));
+        });
         T0.set(now_ms());
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
@@ -1690,13 +1458,8 @@ unsafe fn track_capsule(dc: HDC, rc: RECT, frac: f32, muted: bool) {
     let top = (rc.top + rc.bottom - h) / 2;
     let bar = RECT { left: rc.left, top, right: rc.right, bottom: top + h };
     let bar_w = (bar.right - bar.left).max(h);
-    let glass_mode = fly_glass();
-    let dark = fly_dark();
-    if glass_mode {
-        fill_a(dc, bar, if dark { rgb(255, 255, 255) } else { rgb(24, 38, 58) }, if dark { 32 } else { 22 }, h);
-    } else {
-        fill(dc, bar, mix(card(), pal().text, 0.12), h);
-    }
+
+    fill_a(dc, bar, rgb(24, 38, 58), 22, h);
     let fill_w = if muted || f <= 0.005 {
         0
     } else {
@@ -1705,11 +1468,7 @@ unsafe fn track_capsule(dc: HDC, rc: RECT, frac: f32, muted: bool) {
     if fill_w > 0 {
         let filled = RECT { left: bar.left, top: bar.top, right: (bar.left + fill_w).min(bar.right), bottom: bar.bottom };
         let fill_col = fly_accent();
-        if glass_mode {
-            fill_a(dc, filled, fill_col, 240, h);
-        } else {
-            fill(dc, filled, fill_col, h);
-        }
+        fill_a(dc, filled, fill_col, 240, h);
     }
     let ks = sc(18);
     let kr = ks / 2;
@@ -1719,40 +1478,16 @@ unsafe fn track_capsule(dc: HDC, rc: RECT, frac: f32, muted: bool) {
         bar.left + kr
     };
     let ky = (bar.top + bar.bottom) / 2;
-    if glass_mode {
-        fill_a(dc, RECT { left: kx - kr - 1, top: ky - kr, right: kx + kr + 1, bottom: ky + kr + sc(2) }, rgb(0, 0, 0), if dark { 78 } else { 42 }, ks + 2);
-        fill_a(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, rgb(255, 255, 255), 255, ks);
-    } else {
-        fill(dc, RECT { left: kx - kr - 1, top: ky - kr, right: kx + kr + 1, bottom: ky + kr + sc(2) }, mix(card(), 0, 0.22), ks + 2);
-        fill(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, ks);
-    }
+    fill_a(dc, RECT { left: kx - kr - 1, top: ky - kr, right: kx + kr + 1, bottom: ky + kr + sc(2) }, rgb(0, 0, 0), 42, ks + 2);
+    fill_a(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, rgb(255, 255, 255), 255, ks);
 }
 
-/// Layered adaptive Telegram/Apple glass card surface, falling back to `surface()` on non-glass themes.
-unsafe fn card_surface(dc: HDC, rc: RECT, base: u32, rad: i32, active: bool) {
-    if fly_dark() {
-        let border_col = if active { mix(rgb(255, 255, 255), fly_accent(), 0.45) } else { rgb(255, 255, 255) };
-        fill_a(dc, rc, border_col, if active { 74 } else { 28 }, rad);
-        let fill_col = if active { mix(rgb(36, 52, 70), fly_accent(), 0.34) } else { rgb(255, 255, 255) };
-        fill_a(dc, inset(rc, 1), fill_col, if active { 145 } else { 18 }, (rad - 2).max(2));
-    } else if fly_glass() {
-        let border_col = if active { mix(rgb(255, 255, 255), fly_accent(), 0.35) } else { rgb(255, 255, 255) };
-        fill_a(dc, rc, border_col, if active { 210 } else { 155 }, rad);
-        let fill_col = if active { mix(rgb(255, 255, 255), fly_accent(), 0.16) } else { rgb(255, 255, 255) };
-        fill_a(dc, inset(rc, 1), fill_col, if active { 195 } else { 128 }, (rad - 2).max(2));
-    } else {
-        surface(dc, rc, base, rad);
-    }
-}
-
-/// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
-unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
-    let light = style().light();
-    if light {
-        fill(dc, RECT { top: rc.top + sc(1), bottom: rc.bottom + sc(2), ..rc }, mix(pal().bg, pal().dim, 0.16), rad);
-    }
-    fill(dc, rc, if light { mix(pal().bg, pal().line, 0.9) } else { mix(base, pal().text, 0.07) }, rad);
-    fill(dc, RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 }, base, rad - 2);
+/// A slightly brighter rim keeps controls legible over a tinted backdrop.
+unsafe fn card_surface(dc: HDC, rc: RECT, rad: i32, active: bool) {
+    let white = rgb(255, 255, 255);
+    let tint = |weight| if active { mix(white, fly_accent(), weight) } else { white };
+    fill_a(dc, rc, tint(0.35), if active { 210 } else { 155 }, rad);
+    fill_a(dc, inset(rc, 1), tint(0.16), if active { 195 } else { 128 }, (rad - 2).max(2));
 }
 
 fn inset(rc: RECT, d: i32) -> RECT {
@@ -1769,11 +1504,10 @@ unsafe fn paint_hwnd_dib(hw: HWND, k: Kind) -> bool {
 unsafe fn paint_to_dib(wdc: HDC, k: Kind) -> bool {
     let (win_w, win_h) = win_dims(k);
     let pad = fly_pad();
-    let (w, h) = size(k);
     let Some((dc, bits)) = FLY_DIB.with_borrow_mut(|fd| fd.ensure(wdc, win_w, win_h)) else {
         return false;
     };
-    paint_fly_glass_shell(bits, win_w, win_h, pad, sc(w), sc(h), sc(22) as f32, true);
+    paint_fly_glass_shell(bits, win_w, win_h, pad, sc(22) as f32);
     let mut gp: *mut GpGraphics = null_mut();
     if GdipCreateFromHDC(dc, &mut gp) == 0 && !gp.is_null() {
         GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
@@ -1784,7 +1518,7 @@ unsafe fn paint_to_dib(wdc: HDC, k: Kind) -> bool {
     }
     let _pargb_guard = PargbGuard::enter();
     let _frame_gp_guard = FrameGpGuard;
-    render_fly_contents(dc, k, true, pad);
+    render_fly_contents(dc, k, pad);
     true
 }
 
@@ -1792,24 +1526,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
     BUSY.set(false);
-    let glass_mode = fly_glass();
-    if glass_mode {
-        if paint_to_dib(wdc, k) {
-            FLY_DIB.with_borrow(|fd| commit_fly_dib(hw, None, fd, FLY_ALPHA.get().max(1)));
-        }
-    } else {
-        let mut cr: RECT = zeroed();
-        GetClientRect(hw, &mut cr);
-        let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-        let old = SelectObject(dc, bmp);
-        fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
-        fill(dc, inset(cr, 1), pal().bg, sc(16));
-        winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
-        render_fly_contents(dc, k, false, 0);
-        BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
+
+    if paint_to_dib(wdc, k) {
+        FLY_DIB.with_borrow(|fd| commit_fly_dib(hw, None, fd, FLY_ALPHA.get().max(1)));
     }
     if BUSY.get() {
         SetTimer(hw, 2, 16, None); // next animation frame
@@ -1819,7 +1538,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
     EndPaint(hw, &ps);
 }
 
-unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
+unsafe fn render_fly_contents(dc: HDC, k: Kind, pad: i32) {
     let _no_shadow = TextNoShadowGuard::enter();
     let (w, _) = size(k);
     let rp = |l: i32, t: i32, rr: i32, b: i32| RECT { left: sc(l) + pad, top: sc(t) + pad, right: sc(rr) + pad, bottom: sc(b) + pad };
@@ -1830,18 +1549,14 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
     let ink_text = fly_text();
     let ink_dim = fly_dim();
     let ink_acc = fly_accent();
-    let dark = fly_dark();
+
     let of = SelectObject(dc, f_txt);
     let over = OVER.get();
     let hot = |a: Act| over == Some(a);
     // hover highlight that fades; the key is the element's position (flyout keys start at 1_000_000)
-    let g = |a: Act, rc: RECT, from: u32, to: u32, rad: i32| {
+    let highlight = |a: Act, rc: RECT, rad: i32| {
         let key = rc.top * 4096 + rc.left + 1_000_000;
-        if glass_mode {
-            glow_a(dc, key, hot(a), rc, rgb(255, 255, 255), rgb(255, 255, 255), 0, if dark { 42 } else { 96 }, rad);
-        } else {
-            glow(dc, key, hot(a), rc, from, to, rad);
-        }
+        glow_a(dc, key, hot(a), rc, rgb(255, 255, 255), rgb(255, 255, 255), 0, 96, rad);
     };
     let (vol, muted) = VOL.get();
 
@@ -1855,27 +1570,23 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             let (pct, ac) = BAT.get();
             if pct >= 0 {
                 let pill = rp(w - 134, 16, w - 56, 44);
-                card_surface(dc, pill, card, sc(28), false);
+                card_surface(dc, pill, sc(28), false);
                 SelectObject(dc, f_glyph);
                 text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, rp(w - 128, 16, w - 104, 44), if ac { GOOD } else if pct <= 15 { BAD } else { ink_text }, DT_CENTER);
                 SelectObject(dc, f_semi);
                 text(dc, &format!("{pct}%"), rp(w - 102, 16, w - 62, 44), ink_text, DT_LEFT);
             }
             let gear = rp(w - 48, 14, w - 16, 46);
-            card_surface(dc, gear, card, sc(32), false);
-            g(Act::Settings("ms-settings:"), inset(gear, 1), card, rgb(255, 255, 255), sc(30));
+            card_surface(dc, gear, sc(32), false);
+            highlight(Act::Settings("ms-settings:"), inset(gear, 1), sc(30));
             SelectObject(dc, f_glyph);
             text(dc, "\u{E713}", gear, ink_text, DT_CENTER);
 
             // Group 2 unified Bento container behind slots 2..=8
             let grp2 = rp(16, 136, w - 16, 294);
-            card_surface(dc, grp2, card, sc(20), false);
+            card_surface(dc, grp2, sc(20), false);
             let sep_g2 = rp(32, 214, w - 32, 215);
-            if glass_mode {
-                fill_a(dc, sep_g2, ink_text, 22, 0);
-            } else {
-                fill(dc, sep_g2, pal().line, 0);
-            }
+            fill_a(dc, sep_g2, ink_text, 22, 0);
 
             let q = WIFI.get();
             let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
@@ -1917,25 +1628,16 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                 let full = rp(tl, tt, tl + tw, tt + th);
                 if lifted == Some(i) {
                     let sh = RECT { left: full.left - sc(2), top: full.top + sc(4), right: full.right + sc(2), bottom: full.bottom + sc(8) };
-                    if glass_mode {
-                        fill_a(dc, sh, rgb(0, 0, 0), 54, sc(18));
-                    } else {
-                        fill(dc, sh, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(18));
-                    }
+                    fill_a(dc, sh, rgb(0, 0, 0), 54, sc(18));
                 }
                 let on = states[i];
                 let tint = tile_tint(i as u8);
-                let base = if on { mix(card, tint, 0.16) } else { card };
                 if p_slot < 2 {
                     // Hero connectivity card (166x68): 38x38 vibrant circular badge + title/sub + circular > chevron
-                    card_surface(dc, full, base, sc(18), on);
-                    g(Act::Tile(i as u8), inset(full, 1), base, rgb(255, 255, 255), sc(17));
+                    card_surface(dc, full, sc(18), on);
+                    highlight(Act::Tile(i as u8), inset(full, 1), sc(17));
                     let badge = RECT { left: full.left + sc(12), top: full.top + sc(15), right: full.left + sc(50), bottom: full.top + sc(53) };
-                    if glass_mode {
-                        fill_a(dc, badge, if on { tint } else { ink_text }, if on { 242 } else if dark { 32 } else { 20 }, sc(38));
-                    } else {
-                        fill(dc, badge, if on { tint } else { mix(card, pal().text, 0.08) }, sc(38));
-                    }
+                    fill_a(dc, badge, if on { tint } else { ink_text }, if on { 242 } else { 20 }, sc(38));
                     let ink = if on { rgb(255, 255, 255) } else { ink_text };
                     if i == 0 {
                         wifi_glyph(dc, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2 - sc(1), sc(15), if q >= 0 { arcs_lit(q) } else { 0 }, ink, mix(ink, if on { tint } else { card }, 0.55), if q < 0 { 1 } else { 0 });
@@ -1950,28 +1652,20 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                     text(dc, sub, RECT { left: badge.right + sc(10), top: full.top + sc(34), right: tr_r, bottom: full.top + sc(52) }, if on { ink_acc } else { ink_dim }, DT_LEFT | DT_END_ELLIPSIS);
                     if let Some(m) = more(i as u8) {
                         let mr = RECT { left: full.right - sc(34), top: full.top + sc(22), right: full.right - sc(10), bottom: full.top + sc(46) };
-                        if glass_mode {
-                            fill_a(dc, mr, ink_text, if dark { 24 } else { 14 }, sc(24));
-                        } else {
-                            fill(dc, mr, mix(card, pal().text, 0.07), sc(24));
-                        }
-                        g(m, mr, base, rgb(255, 255, 255), sc(24));
+                        fill_a(dc, mr, ink_text, 14, sc(24));
+                        highlight(m, mr, sc(24));
                         SelectObject(dc, f_gs);
                         text(dc, "\u{E76C}", mr, ink_dim, DT_CENTER);
                     }
                 } else {
                     // Compact Telegram circular icon button inside Group 2 card
                     if lifted == Some(i) {
-                        card_surface(dc, full, base, sc(16), on);
+                        card_surface(dc, full, sc(16), on);
                     }
-                    g(Act::Tile(i as u8), inset(full, 2), card, rgb(255, 255, 255), sc(14));
+                    highlight(Act::Tile(i as u8), inset(full, 2), sc(14));
                     let cx = (full.left + full.right) / 2;
                     let badge = RECT { left: cx - sc(19), top: full.top + sc(7), right: cx + sc(19), bottom: full.top + sc(45) };
-                    if glass_mode {
-                        fill_a(dc, badge, if on { tint } else { ink_text }, if on { 240 } else if dark { 28 } else { 16 }, sc(38));
-                    } else {
-                        fill(dc, badge, if on { tint } else { mix(card, pal().text, 0.08) }, sc(38));
-                    }
+                    fill_a(dc, badge, if on { tint } else { ink_text }, if on { 240 } else { 16 }, sc(38));
                     let ink = if on { rgb(255, 255, 255) } else { ink_text };
                     if i == 0 {
                         wifi_glyph(dc, (badge.left + badge.right) / 2, (badge.top + badge.bottom) / 2 - sc(1), sc(15), if q >= 0 { arcs_lit(q) } else { 0 }, ink, mix(ink, if on { tint } else { card }, 0.55), if q < 0 { 1 } else { 0 });
@@ -1981,10 +1675,8 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                     }
                     if let Some(m) = more(i as u8) {
                         let mr = RECT { left: cx + sc(9), top: full.top + sc(4), right: cx + sc(27), bottom: full.top + sc(22) };
-                        if glass_mode {
-                            fill_a(dc, mr, ink_text, if dark { 26 } else { 18 }, sc(18));
-                        }
-                        g(m, mr, card, rgb(255, 255, 255), sc(18));
+                        fill_a(dc, mr, ink_text, 18, sc(18));
+                        highlight(m, mr, sc(18));
                         SelectObject(dc, f_gs);
                         text(dc, "\u{E76C}", mr, ink_dim, DT_CENTER);
                     }
@@ -1995,14 +1687,10 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             // Group 3: unified Telegram inset-grouped sliders card
             let n = sliders();
             let s_card = rp(16, SL_TOP, w - 16, SL_TOP + 8 + SL_ROW * n);
-            card_surface(dc, s_card, card, sc(20), false);
+            card_surface(dc, s_card, sc(20), false);
             if n > 1 {
                 let sep_sl = rp(32, SL_TOP + 4 + SL_ROW, w - 32, SL_TOP + 4 + SL_ROW + 1);
-                if glass_mode {
-                    fill_a(dc, sep_sl, ink_text, 22, 0);
-                } else {
-                    fill(dc, sep_sl, pal().line, 0);
-                }
+                fill_a(dc, sep_sl, ink_text, 22, 0);
             }
             let mut y = SL_TOP + 4;
             let b = BRIGHT.load(Relaxed);
@@ -2012,9 +1700,7 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                 SelectObject(dc, f_semi);
                 text(dc, &format!("{b}%"), rp(w - 76, y + 6, w - 26, y + 24), ink_dim, DT_RIGHT);
                 let b_ico = rp(26, y + 24, 56, y + 54);
-                if glass_mode {
-                    fill_a(dc, b_ico, ink_text, if dark { 22 } else { 14 }, sc(30));
-                }
+                fill_a(dc, b_ico, ink_text, 14, sc(30));
                 SelectObject(dc, f_glyph);
                 text(dc, "\u{E706}", b_ico, ink_dim, DT_CENTER);
                 let sr = shift(rs.iter().find(|(_, a)| *a == Act::BrightSlide).unwrap().0, pad);
@@ -2034,21 +1720,15 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             };
             text(dc, &v_txt, rp(108, y + 6, w - 26, y + 24), if muted { BAD } else { ink_dim }, DT_RIGHT | DT_END_ELLIPSIS);
             let mute_rc = rp(26, y + 24, 56, y + 54);
-            if glass_mode {
-                fill_a(dc, mute_rc, if muted { BAD } else { ink_text }, if muted { 36 } else if dark { 22 } else { 14 }, sc(30));
-            }
-            g(Act::Mute, mute_rc, card, rgb(255, 255, 255), sc(30));
+            fill_a(dc, mute_rc, if muted { BAD } else { ink_text }, if muted { 36 } else { 14 }, sc(30));
+            highlight(Act::Mute, mute_rc, sc(30));
             SelectObject(dc, f_glyph);
             text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, mute_rc, if muted { BAD } else { ink_text }, DT_CENTER);
             let vr = shift(rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, pad);
             track_capsule(dc, vr, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 }, muted);
             let audio_btn = shift(rs.iter().find(|(_, a)| *a == Act::AudioMore).unwrap().0, pad);
-            if glass_mode {
-                fill_a(dc, audio_btn, ink_text, if dark { 26 } else { 16 }, sc(28));
-            } else {
-                fill(dc, audio_btn, mix(card, pal().text, 0.07), sc(28));
-            }
-            g(Act::AudioMore, audio_btn, card, rgb(255, 255, 255), sc(28));
+            fill_a(dc, audio_btn, ink_text, 16, sc(28));
+            highlight(Act::AudioMore, audio_btn, sc(28));
             SelectObject(dc, f_glyph);
             text(dc, "\u{E7F6}", RECT { left: audio_btn.left + sc(3), right: audio_btn.right - sc(12), ..audio_btn }, ink_text, DT_CENTER);
             SelectObject(dc, f_gs);
@@ -2058,13 +1738,9 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             let mc = shift(media_card(w), pad);
             let m = crate::quick::MEDIA.lock().unwrap().clone();
             let art_playing = m.as_ref().is_some_and(|x| x.playing);
-            card_surface(dc, mc, card, sc(20), art_playing);
+            card_surface(dc, mc, sc(20), art_playing);
             let art = RECT { left: mc.left + sc(12), top: mc.top + sc(12), right: mc.left + sc(54), bottom: mc.bottom - sc(12) };
-            if glass_mode {
-                fill_a(dc, art, if art_playing { ink_acc } else { ink_text }, if art_playing { 64 } else if dark { 28 } else { 16 }, sc(14));
-            } else {
-                fill(dc, art, if art_playing { mix(card, pal().accent, 0.16) } else { mix(card, pal().text, 0.08) }, sc(14));
-            }
+            fill_a(dc, art, if art_playing { ink_acc } else { ink_text }, if art_playing { 64 } else { 16 }, sc(14));
             SelectObject(dc, f_glyph);
             text(dc, "\u{E8D6}", art, if art_playing { ink_acc } else { ink_dim }, DT_CENTER);
             let tr = RECT { left: art.right + sc(12), top: mc.top + sc(12), right: mc.right - sc(12 + 34 * 3 + 4), bottom: mc.top + sc(33) };
@@ -2082,10 +1758,10 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                 let Act::Media(j) = *a else { continue };
                 let rcp = shift(*rc, pad);
                 if j == 1 {
-                    fill_a(dc, rcp, if art_playing { ink_acc } else { ink_text }, if art_playing { 48 } else if dark { 24 } else { 14 }, sc(30));
+                    fill_a(dc, rcp, if art_playing { ink_acc } else { ink_text }, if art_playing { 48 } else { 14 }, sc(30));
                 }
                 if m.is_some() {
-                    g(*a, rcp, card, rgb(255, 255, 255), sc(30));
+                    highlight(*a, rcp, sc(30));
                 }
                 let glyph = match j { 0 => "\u{E892}", 2 => "\u{E893}", _ if art_playing => "\u{E769}", _ => "\u{E768}" };
                 text(dc, glyph, rcp, if m.is_some() { ink_text } else { ink_dim }, DT_CENTER);
@@ -2094,15 +1770,15 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
         Kind::Audio => {
             let rs = rects(k);
             let back = shift(rs.iter().find(|(_, a)| *a == Act::AudioBack).unwrap().0, pad);
-            card_surface(dc, back, card, sc(32), false);
-            g(Act::AudioBack, inset(back, 1), card, rgb(255, 255, 255), sc(30));
+            card_surface(dc, back, sc(32), false);
+            highlight(Act::AudioBack, inset(back, 1), sc(30));
             SelectObject(dc, f_gs);
             text(dc, "\u{E76B}", back, ink_text, DT_CENTER);
             SelectObject(dc, f_title);
             text(dc, t!("Устройства вывода", "Sound output", ja: "サウンド出力", pt: "Saída de som", zh: "选择声音输出设备"), rp(58, 14, w - 16, 46), ink_text, DT_LEFT);
 
             let rows = AUDIO_OUTS.with_borrow(|l| l.len().clamp(1, 6) as i32);
-            card_surface(dc, rp(16, 58, w - 16, 58 + rows * 52), card, sc(20), false);
+            card_surface(dc, rp(16, 58, w - 16, 58 + rows * 52), sc(20), false);
             AUDIO_OUTS.with_borrow(|outs| {
                 if outs.is_empty() {
                     SelectObject(dc, f_txt);
@@ -2115,16 +1791,12 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                         let Some(dev) = outs.get(i) else { continue };
                         let rcp = shift(rc, pad);
                         if dev.default {
-                            fill_a(dc, rcp, ink_acc, if dark { 42 } else { 24 }, sc(14));
+                            fill_a(dc, rcp, ink_acc, 24, sc(14));
                         }
-                        g(a, inset(rcp, 1), card, rgb(255, 255, 255), sc(13));
+                        highlight(a, inset(rcp, 1), sc(13));
                         if idx + 1 < n_picks {
                             let sep = RECT { left: pad + sc(68), top: rcp.bottom + sc(3), right: pad + sc(w - 28), bottom: rcp.bottom + sc(4) };
-                            if glass_mode {
-                                fill_a(dc, sep, ink_text, 22, 0);
-                            } else {
-                                fill(dc, sep, pal().line, 0);
-                            }
+                            fill_a(dc, sep, ink_text, 22, 0);
                         }
                         let low = dev.name.to_lowercase();
                         let glyph = if low.contains("headphone") || low.contains("ear") || low.contains("airpod") || low.contains("耳机") || low.contains("bluetooth") || low.contains("蓝牙") {
@@ -2134,11 +1806,7 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                         };
                         let cy = (rcp.top + rcp.bottom) / 2;
                         let badge = RECT { left: rcp.left + sc(10), top: cy - sc(17), right: rcp.left + sc(44), bottom: cy + sc(17) };
-                        if glass_mode {
-                            fill_a(dc, badge, if dev.default { ink_acc } else { ink_text }, if dev.default { 240 } else if dark { 28 } else { 18 }, sc(34));
-                        } else {
-                            fill(dc, badge, if dev.default { ink_acc } else { mix(card, pal().text, 0.08) }, sc(34));
-                        }
+                        fill_a(dc, badge, if dev.default { ink_acc } else { ink_text }, if dev.default { 240 } else { 18 }, sc(34));
                         SelectObject(dc, f_glyph);
                         text(dc, glyph, badge, if dev.default { rgb(255, 255, 255) } else { ink_text }, DT_CENTER);
                         SelectObject(dc, if dev.default { f_semi } else { f_txt });
@@ -2154,12 +1822,10 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             });
 
             let y_sl = 58 + rows * 52 + 12;
-            card_surface(dc, rp(16, y_sl, w - 16, y_sl + 56), card, sc(20), false);
+            card_surface(dc, rp(16, y_sl, w - 16, y_sl + 56), sc(20), false);
             let mute_rc = shift(rs.iter().find(|(_, a)| *a == Act::Mute).unwrap().0, pad);
-            if glass_mode {
-                fill_a(dc, mute_rc, if muted { BAD } else { ink_text }, if muted { 36 } else if dark { 22 } else { 14 }, sc(30));
-            }
-            g(Act::Mute, mute_rc, card, rgb(255, 255, 255), sc(30));
+            fill_a(dc, mute_rc, if muted { BAD } else { ink_text }, if muted { 36 } else { 14 }, sc(30));
+            highlight(Act::Mute, mute_rc, sc(30));
             SelectObject(dc, f_glyph);
             text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, mute_rc, if muted { BAD } else { ink_text }, DT_CENTER);
             let vr = shift(rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, pad);
@@ -2167,8 +1833,8 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
 
             if let Some(&(sr, sa)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings(_))) {
                 let srp = shift(sr, pad);
-                card_surface(dc, srp, card, sc(18), false);
-                g(sa, inset(srp, 1), pal().bg, rgb(255, 255, 255), sc(17));
+                card_surface(dc, srp, sc(18), false);
+                highlight(sa, inset(srp, 1), sc(17));
                 SelectObject(dc, f_semi);
                 text(dc, t!("Дополнительные параметры звука", "More sound settings", ja: "サウンドの詳細設定", pt: "Mais configurações de som", zh: "更多声音设置"), RECT { left: srp.left + sc(14), ..srp }, ink_acc, DT_LEFT);
                 SelectObject(dc, f_gs);
@@ -2208,31 +1874,27 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             }
             // notifications
             let sep_rc = rp(16, CAL_H - 2, w - 16, CAL_H - 1);
-            if glass_mode {
-                fill_a(dc, sep_rc, ink_text, 28, 0);
-            } else {
-                fill(dc, sep_rc, pal().line, 0);
-            }
+            fill_a(dc, sep_rc, ink_text, 28, 0);
             SelectObject(dc, f_semi);
             text(dc, t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知"), rp(20, CAL_H + 6, w - 120, CAL_H + 34), ink_text, DT_LEFT);
             let list = crate::notif::LIST.lock().unwrap().clone();
             match list.as_deref() {
                 Some([_, ..]) => {
                     let clear = rp(w - 110, CAL_H + 6, w - 16, CAL_H + 34);
-                    g(Act::NoteClear, clear, pal().bg, rgb(255, 255, 255), sc(8));
+                    highlight(Act::NoteClear, clear, sc(8));
                     SelectObject(dc, f_small);
                     text(dc, t!("Очистить", "Clear all", ja: "すべて消去", pt: "Limpar tudo", zh: "全部清除"), clear, ink_dim, DT_CENTER);
                     for (i, n) in list.iter().flatten().take(crate::notif::ROWS).enumerate() {
                         let top = CAL_H + 40 + 56 * i as i32;
                         let nrc = rp(14, top, w - 14, top + 50);
-                        card_surface(dc, nrc, card, sc(10), false);
-                        g(Act::NoteOpen(n.id), nrc, card, if glass_mode { rgb(255, 255, 255) } else { mix(card, pal().text, 0.06) }, sc(10));
+                        card_surface(dc, nrc, sc(10), false);
+                        highlight(Act::NoteOpen(n.id), nrc, sc(10));
                         SelectObject(dc, f_label);
                         text(dc, &n.app, rp(24, top + 6, w - 56, top + 24), ink_text, DT_LEFT | DT_END_ELLIPSIS);
                         SelectObject(dc, f_small);
                         text(dc, &n.text, rp(24, top + 26, w - 56, top + 44), ink_dim, DT_LEFT | DT_END_ELLIPSIS);
                         let x = shift(note_x(w, i as i32), pad);
-                        g(Act::Note(n.id), x, card, rgb(255, 255, 255), sc(14));
+                        highlight(Act::Note(n.id), x, sc(14));
                         SelectObject(dc, f_gs);
                         text(dc, "\u{E711}", x, ink_dim, DT_CENTER);
                     }
@@ -2316,7 +1978,7 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                     }
                     let others: Vec<usize> = (0..nets.len()).filter(|&i| !nets[i].connected).collect();
                     if let (Some(&a), Some(&b)) = (others.first(), others.last()) {
-                        card_surface(dc, rp(12, rows[a].0, w - 12, rows[b].1), card, sc(14), false);
+                        card_surface(dc, rp(12, rows[a].0, w - 12, rows[b].1), sc(14), false);
                     }
                     for (i, n) in nets.iter().enumerate() {
                         let rc = shift(rs[i].0, pad);
@@ -2324,25 +1986,20 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                         if t < 1.0 {
                             BUSY.set(true);
                         }
-                        let ink = |c: u32| if glass_mode { c } else { mix(card, c, t) };
                         let busy = joining.as_deref() == Some(n.ssid.as_str());
                         if n.connected {
-                            card_surface(dc, rc, card, sc(14), true);
+                            card_surface(dc, rc, sc(14), true);
                         } else if others.last() != Some(&i) {
                             let hrc = RECT { left: rc.left + sc(48), top: rc.bottom - 1, right: rc.right - sc(14), bottom: rc.bottom };
-                            if glass_mode {
-                                fill_a(dc, hrc, ink_text, 24, 0);
-                            } else {
-                                fill(dc, hrc, mix(card, pal().text, 0.08), 0);
-                            }
+                            fill_a(dc, hrc, ink_text, 24, 0);
                         }
                         let open = hot(Act::Net(i)) || (n.connected && hot(Act::NetOff));
-                        g(Act::Net(i), RECT { left: rc.left + sc(4), top: rc.top + sc(4), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, card, if glass_mode { rgb(255, 255, 255) } else { mix(card, pal().text, 0.045) }, sc(10));
+                        highlight(Act::Net(i), RECT { left: rc.left + sc(4), top: rc.top + sc(4), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, sc(10));
                         let lit = if busy { BUSY.set(true); (now / 230 % 4) as i32 } else { arcs_lit(n.q) };
                         let online = !matches!(state, Link::NoInternet(_));
                         let cy = (rc.top + rc.bottom) / 2;
                         let arc = if n.connected || busy { ink_acc } else { ink_text };
-                        wifi_glyph(dc, rc.left + sc(26), cy - sc(1), sc(16), lit, ink(arc), ink(mix(ink_dim, card, 0.55)), if n.connected && !online { 2 } else { 0 });
+                        wifi_glyph(dc, rc.left + sc(26), cy - sc(1), sc(16), lit, arc, mix(ink_dim, card, 0.55), if n.connected && !online { 2 } else { 0 });
                         let saved = n.profile.is_some();
                         let (sub, sub_c) = if busy {
                             (format!("{}{}", t!("Подключение", "Connecting", ja: "接続中", pt: "Conectando", zh: "正在连接"), &"...."[..(now / 400 % 4) as usize]), ink_acc)
@@ -2364,11 +2021,11 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                         let right = rc.right - sc(118);
                         SelectObject(dc, if n.connected { f_semi } else { f_txt });
                         if sub.is_empty() {
-                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), right, ..rc }, ink(ink_text), DT_LEFT);
+                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), right, ..rc }, ink_text, DT_LEFT);
                         } else {
-                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), top: cy - sc(19), right, bottom: cy + sc(1) }, ink(ink_text), DT_LEFT);
+                            text(dc, &n.ssid, RECT { left: rc.left + sc(48), top: cy - sc(19), right, bottom: cy + sc(1) }, ink_text, DT_LEFT);
                             SelectObject(dc, f_small);
-                            text(dc, &sub, RECT { left: rc.left + sc(48), top: cy, right, bottom: cy + sc(18) }, ink(sub_c), DT_LEFT);
+                            text(dc, &sub, RECT { left: rc.left + sc(48), top: cy, right, bottom: cy + sc(18) }, sub_c, DT_LEFT);
                         }
                         if busy {
                             let (l, rr) = (rc.left + sc(48), rc.right - sc(16));
@@ -2383,13 +2040,13 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                             if open {
                                 if let Some(&(ob, _)) = rs.iter().find(|(_, a)| *a == Act::NetOff) {
                                     let obp = shift(ob, pad);
-                                    g(Act::NetOff, obp, card, mix(card, BAD, 0.14), obp.bottom - obp.top);
+                                    highlight(Act::NetOff, obp, obp.bottom - obp.top);
                                     SelectObject(dc, f_semi);
                                     text(dc, t!("Отключиться", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接"), obp, if hot(Act::NetOff) { BAD } else { ink_dim }, DT_CENTER);
                                 }
                             } else {
                                 SelectObject(dc, f_glyph);
-                                text(dc, "\u{E73E}", RECT { left: rc.right - sc(44), right: rc.right - sc(14), ..rc }, ink(ink_acc), DT_CENTER);
+                                text(dc, "\u{E73E}", RECT { left: rc.right - sc(44), right: rc.right - sc(14), ..rc }, ink_acc, DT_CENTER);
                             }
                         } else if open && !busy {
                             SelectObject(dc, f_semi);
@@ -2397,14 +2054,14 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                             text(dc, action, RECT { left: rc.right - sc(130), right: rc.right - sc(16), ..rc }, ink_acc, DT_RIGHT);
                         } else if n.secure && !busy {
                             SelectObject(dc, f_gs);
-                            text(dc, "\u{E72E}", RECT { left: rc.right - sc(42), right: rc.right - sc(14), ..rc }, ink(mix(ink_dim, card, 0.35)), DT_CENTER);
+                            text(dc, "\u{E72E}", RECT { left: rc.right - sc(42), right: rc.right - sc(14), ..rc }, mix(ink_dim, card, 0.35), DT_CENTER);
                         }
                     }
                 });
             }
             if let Some(&(lr, la)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings(_))) {
                 let lrp = shift(lr, pad);
-                g(la, lrp, pal().bg, rgb(255, 255, 255), sc(10));
+                highlight(la, lrp, sc(10));
                 SelectObject(dc, f_txt);
                 text(dc, t!("Параметры сети", "Network settings", ja: "ネットワーク設定", pt: "Configurações de rede", zh: "网络设置"), RECT { left: lrp.left + sc(8), ..lrp }, ink_acc, DT_LEFT);
                 SelectObject(dc, f_gs);
@@ -2412,7 +2069,7 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             }
             if let Some(&(vr, va)) = rs.iter().find(|(_, a)| matches!(a, Act::Settings("ms-settings:network-vpn"))) {
                 let vrp = shift(vr, pad);
-                g(va, vrp, pal().bg, rgb(255, 255, 255), sc(10));
+                highlight(va, vrp, sc(10));
                 SelectObject(dc, f_txt);
                 text(dc, "VPN", vrp, ink_acc, DT_CENTER);
             }
@@ -2425,13 +2082,13 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                 let full = sc(12 + CTX_ROW * items.len() as i32);
                 let mr = RECT { left: mx + pad, top: my + pad, right: mx + pad + sc(CTX_W), bottom: my + pad + (full as f32 * (0.4 + 0.6 * t)) as i32 };
                 fill(dc, RECT { left: mr.left - 1, top: mr.top + sc(2), right: mr.right + 1, bottom: mr.bottom + sc(4) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(14));
-                card_surface(dc, mr, card, sc(12), false);
+                card_surface(dc, mr, sc(12), false);
                 for ((ir, a), (label, what)) in ctx_rects().iter().zip(&items) {
                     let irp = shift(*ir, pad);
                     if irp.bottom > mr.bottom - sc(4) {
                         break;
                     }
-                    g(*a, irp, card, if *what == 2 { mix(card, BAD, 0.12) } else { rgb(255, 255, 255) }, sc(8));
+                    highlight(*a, irp, sc(8));
                     SelectObject(dc, f_txt);
                     text(dc, label, RECT { left: irp.left + sc(12), ..irp }, if *what == 2 { BAD } else { ink_text }, DT_LEFT);
                 }
@@ -2441,11 +2098,7 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
             MHEAD.with_borrow(|hd| {
                 if let Some((ic, glyph, title, sub)) = hd {
                     let tile = rp(14, 12, 48, 46);
-                    if glass_mode {
-                        fill_a(dc, tile, ink_acc, 42, sc(10));
-                    } else {
-                        fill(dc, tile, mix(pal().bg, pal().accent, 0.16), sc(10));
-                    }
+                    fill_a(dc, tile, ink_acc, 42, sc(10));
                     if !ic.is_null() {
                         draw_icon(dc, tile.left + sc(5), tile.top + sc(5), *ic, sc(24));
                     } else {
@@ -2457,11 +2110,7 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                     SelectObject(dc, f_small);
                     text(dc, sub, rp(60, 30, w - 14, 48), ink_dim, DT_LEFT);
                     let msep = rp(12, MHEAD_H + 4, w - 12, MHEAD_H + 5);
-                    if glass_mode {
-                        fill_a(dc, msep, ink_text, 24, 0);
-                    } else {
-                        fill(dc, msep, pal().line, 0);
-                    }
+                    fill_a(dc, msep, ink_text, 24, 0);
                 }
             });
             let rs = rects(k);
@@ -2472,14 +2121,10 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
                     let it = &items[i as usize];
                     if it.sep {
                         let sline = RECT { left: rcp.left + sc(6), top: rcp.top - sc(5), right: rcp.right - sc(6), bottom: rcp.top - sc(5) + 1 };
-                        if glass_mode {
-                            fill_a(dc, sline, ink_text, 24, 0);
-                        } else {
-                            fill(dc, sline, pal().line, 0);
-                        }
+                        fill_a(dc, sline, ink_text, 24, 0);
                     }
                     let col = if it.danger { BAD } else { ink_text };
-                    g(*a, rcp, pal().bg, if it.danger { mix(pal().bg, BAD, 0.22) } else { rgb(255, 255, 255) }, sc(8));
+                    highlight(*a, rcp, sc(8));
                     let mut lx = rcp.left + sc(14);
                     if !it.icon.is_null() {
                         draw_icon(dc, lx, (rcp.top + rcp.bottom) / 2 - sc(8), it.icon, sc(16));
@@ -2507,13 +2152,6 @@ unsafe fn render_fly_contents(dc: HDC, k: Kind, glass_mode: bool, pad: i32) {
 
 /// Render a Dock flyout on a synthetic wallpaper.
 pub(crate) unsafe fn dump_fly_bmp(kind_name: &str, dark: bool, out_path: &str) -> bool {
-    struct ForceGuard(bool);
-    impl Drop for ForceGuard {
-        fn drop(&mut self) {
-            FORCE_GLASS.set(self.0);
-        }
-    }
-    let _fg = ForceGuard(FORCE_GLASS.replace(true));
     let k = match kind_name {
         "performance" => Kind::Performance,
         "audio" => Kind::Audio,
@@ -2530,7 +2168,6 @@ pub(crate) unsafe fn dump_fly_bmp(kind_name: &str, dark: bool, out_path: &str) -
     let (win_w, win_h) = win_dims(k);
     FIN.set((100, 100));
     FLY_ALPHA.set(255);
-    FLY_DARK_BG.set(dark);
 
     let mut bg_full = vec![0u8; (win_w * win_h * 4) as usize];
     for y in 0..win_h {
@@ -2668,13 +2305,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let (x, _) = FIN.get();
                 let y = pop_y(h) - pad;
                 FIN.set((x, y));
-                if fly_glass() {
-                    capture_fly_backdrop(x, y, win_w, win_h);
-                    SetWindowPos(hw, null_mut(), x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
-                } else {
-                    SetWindowPos(hw, null_mut(), x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, win_w + 1, win_h + 1, rr(16), rr(16)), 1);
-                }
+                capture_fly_backdrop(x, y, win_w, win_h);
+                SetWindowPos(hw, null_mut(), x, y, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             InvalidateRect(hw, null(), 0);
         }
@@ -2897,13 +2529,10 @@ mod tests {
         assert_eq!(super::flip_layout("vs code"), "мы сщву");
     }
 
-
     #[test]
     fn apple_glass_keeps_light_surfaces_on_dark_and_light_desktops() {
-        assert!(!super::dark_surface(true, true));
-        assert!(!super::dark_surface(true, false));
-        assert!(super::dark_surface(false, true));
-        assert!(!super::dark_surface(false, false));
+        assert_eq!(super::fly_text(),super::rgb(20,24,34));
+        assert_eq!(super::fly_dim(),super::rgb(78,90,112));
     }
 
     #[test]
@@ -2950,10 +2579,10 @@ mod tile_tests {
 mod shell_tests {
     #[test]
     fn fly_shell_cache_key_changes_with_rev_and_dims() {
-        let base = super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), true, false, (100, 200), 1);
-        assert_eq!(base, super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), true, false, (100, 200), 1));
-        assert_ne!(base, super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), true, false, (100, 200), 2));
-        assert_ne!(base, super::fly_shell_cache_key(400, 540, 12, 376, 516, 22.0f32.to_bits(), false, false, (100, 200), 1));
-        assert_ne!(base, super::fly_shell_cache_key(624, 664, 12, 600, 640, 22.0f32.to_bits(), true, false, (100, 200), 1));
+        let base = super::fly_shell_cache_key(400, 540, 12, 22.0f32.to_bits(), (100, 200), 1);
+        assert_eq!(base, super::fly_shell_cache_key(400, 540, 12, 22.0f32.to_bits(), (100, 200), 1));
+        assert_ne!(base, super::fly_shell_cache_key(400, 540, 12, 22.0f32.to_bits(), (100, 200), 2));
+        assert_ne!(base, super::fly_shell_cache_key(400, 540, 12, 24.0f32.to_bits(), (100, 200), 1));
+        assert_ne!(base, super::fly_shell_cache_key(624, 664, 12, 22.0f32.to_bits(), (100, 200), 1));
     }
 }

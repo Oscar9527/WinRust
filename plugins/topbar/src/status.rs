@@ -341,7 +341,7 @@ pub(crate) unsafe fn read_wifi() {
 }
 
 /// What the network icon shows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 pub(crate) enum Link {
     Wifi(i32),      // on wifi with internet, signal 0..100
     NoInternet(i32), // on wifi, but no way out
@@ -440,11 +440,7 @@ pub(crate) unsafe fn chevron(dc: HDC, cx: i32, cy: i32, s: i32, deg: f32, c: u32
 /// The network icon of the bar and the panels, for the current state.
 pub(crate) unsafe fn net_icon(dc: HDC, cx: i32, cy: i32, s: i32, f_glyph: HFONT) {
     let on = crate::bar_ink();
-    let off = if (crate::clear() || (crate::glass() && crate::glass_dark_bg())) && crate::pargb_dc() {
-        crate::rgb(180, 190, 204)
-    } else {
-        mix(pal().dim, pal().bg, 0.45)
-    };
+    let off = mix(pal().dim, pal().bg, 0.45);
     match net() {
         Link::Wifi(q) => wifi_glyph(dc, cx, cy, s, arcs_lit(q), on, off, 0),
         Link::NoInternet(q) => wifi_glyph(dc, cx, cy, s, arcs_lit(q), mix(on, pal().bg, 0.3), off, 2),

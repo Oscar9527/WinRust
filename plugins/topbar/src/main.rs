@@ -26,7 +26,6 @@ mod click_guard;
 mod show_desktop;
 mod click_status;
 mod clip;
-mod dock_blur;
 mod native_glass;
 mod native_taskbar;
 mod overflow;
@@ -35,11 +34,13 @@ mod win_reveal;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
+mod glass_panel;
 use fly::performance_panel as monitor;
 mod quick;
 mod tray;
 mod tray_contrast;
 mod status;
+mod bar_readout;
 mod run;
 mod shot;
 mod lang;
@@ -69,8 +70,8 @@ use windows_sys::Win32::{
             GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
             GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily, GdipDeleteGraphics,
             GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage, GdipDrawArc, GdipDrawImageRectRect,
-            GdipDrawImageRectRectI, GdipDrawLine, GdipDrawString, GdipFillEllipse, GdipFillPath, GdipGetImageGraphicsContext,
-            GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipSetInterpolationMode, GdipSetPenEndCap, GdipSetPenStartCap,
+            GdipDrawImageRectRectI, GdipDrawLine, GdipDrawString, GdipFillEllipse, GdipFillPath,
+            GdipSetInterpolationMode, GdipSetPenEndCap, GdipSetPenStartCap,
             GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdipSetStringFormatAlign, GdipSetStringFormatFlags,
             GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdipStringFormatGetGenericTypographic,
             GdiplusStartup, GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpPen, GpSolidFill,
@@ -80,7 +81,6 @@ use windows_sys::Win32::{
         },
     },
     NetworkManagement::WiFi::*,
-    Storage::Xps::PrintWindow,
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
         Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
@@ -106,38 +106,17 @@ fn vert() -> bool {
 fn dock() -> bool {
     !vert()
 }
-/// macOS-style translucent frosted glass backdrop.
-pub(crate) fn glass() -> bool {
-    true
-}
-/// Floating dock hover wave magnification: exclusive to Style::Glass ("苹果毛玻璃").
+/// Only a horizontal Dock has room for the magnification wave.
 pub(crate) fn glass_magnify() -> bool {
-    glass() && dock()
-}
-/// Fully transparent backdrop (no dark fill or glass blur; icons/text float directly over wallpaper/windows).
-pub(crate) fn clear() -> bool {
-    false
-}
-/// True when the bar paints into a 32-bit pre-multiplied ARGB surface with analytical SDF anti-aliasing.
-pub(crate) fn pargb_bar() -> bool {
-    true
+    dock()
 }
 const PIXEL_FORMAT_32BPP_PARGB: i32 = (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI) as i32;
 
-fn glass_layers_alpha(opacity_pct: u8) -> (u8, u8) {
-    let frost = ((opacity_pct as u32 * 22) / 100).clamp(6, 48) as u8;
-    let capsule = ((opacity_pct as u32 * 242) / 100).clamp(110, 248) as u8;
-    (frost, capsule)
-}
 thread_local! {
-    static LAYERED_MODE: Cell<u8> = const { Cell::new(0) }; // 0 = LWA_ALPHA, 1 = UpdateLayeredWindow
+    static LAYERED_READY: Cell<bool> = const { Cell::new(false) };
     static PAINTING_BAR: Cell<bool> = const { Cell::new(false) };
     static LAST_ULW_OK: Cell<bool> = const { Cell::new(false) };
     pub(crate) static PARGB_OVERRIDE: Cell<bool> = const { Cell::new(false) };
-    static GLASS_DARK_BG: Cell<bool> = const { Cell::new(false) };
-    static GLASS_DARK_T: Cell<f32> = const { Cell::new(0.0) };
-    static GLASS_DARK_AT: Cell<u64> = const { Cell::new(0) };
-    static GLASS_LUMA_EMA: Cell<f64> = const { Cell::new(-1.0) };
 }
 pub(crate) struct PargbGuard(bool);
 impl PargbGuard {
@@ -151,50 +130,14 @@ impl Drop for PargbGuard {
         PARGB_OVERRIDE.set(self.0);
     }
 }
-pub(crate) fn glass_dark_bg() -> bool {
-    GLASS_DARK_BG.get()
-}
-fn step_glass_dark_t(target_dark: bool, now: u64) -> (f32, bool) {
-    let target = if target_dark { 1.0 } else { 0.0 };
-    let cur = GLASS_DARK_T.get();
-    if (cur - target).abs() <= 0.004 {
-        GLASS_DARK_T.set(target);
-        GLASS_DARK_AT.set(now);
-        return (target, false);
-    }
-    let prev = GLASS_DARK_AT.replace(now);
-    let dt = if prev == 0 { 16.0 } else { now.saturating_sub(prev).min(50) as f32 };
-    let step = dt / 160.0;
-    let next = if cur < target { (cur + step).min(target) } else { (cur - step).max(target) };
-    GLASS_DARK_T.set(next);
-    (next, (next - target).abs() > 0.004)
-}
 pub(crate) fn pargb_dc() -> bool {
-    PARGB_OVERRIDE.get() || (PAINTING_BAR.get() && pargb_bar())
+    PARGB_OVERRIDE.get() || PAINTING_BAR.get()
 }
 pub(crate) fn bar_ink() -> u32 {
-    if !PAINTING_BAR.get() {
-        return pal().text;
-    }
-    if clear() {
-        rgb(255, 255, 255)
-    } else if glass() {
-        mix(rgb(18, 22, 30), rgb(255, 255, 255), GLASS_DARK_T.get())
-    } else {
-        pal().text
-    }
+    if PAINTING_BAR.get() { rgb(18, 22, 30) } else { pal().text }
 }
 pub(crate) fn bar_dim() -> u32 {
-    if !PAINTING_BAR.get() {
-        return mix(pal().dim, pal().text, 0.35);
-    }
-    if clear() {
-        rgb(240, 244, 252)
-    } else if glass() {
-        mix(rgb(42, 48, 60), rgb(240, 244, 252), GLASS_DARK_T.get())
-    } else {
-        mix(pal().dim, pal().text, 0.35)
-    }
+    if PAINTING_BAR.get() { rgb(42, 48, 60) } else { mix(pal().dim, pal().text, 0.35) }
 }
 struct PaintBarGuard;
 impl Drop for PaintBarGuard {
@@ -202,46 +145,31 @@ impl Drop for PaintBarGuard {
         PAINTING_BAR.set(false);
     }
 }
-/// Switches the main bar cleanly between UpdateLayeredWindow (Glass/Clear per-pixel AA capsules) and LWA_ALPHA (other themes),
-/// and keeps the background live-glass capture thread in sync with Style::Glass.
+/// Configure the alpha foreground and its optional compositor surfaces.
 pub(crate) unsafe fn apply_bar_backdrop(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    let want: u8 = if pargb_bar() { 1 } else { 0 };
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if LAYERED_MODE.get() != want || (ex & WS_EX_LAYERED as isize) == 0 {
+    if !LAYERED_READY.get() || (ex & WS_EX_LAYERED as isize) == 0 {
         // Reset Win32's internal layered mode before switching between LWA_ALPHA and UpdateLayeredWindow.
         if (ex & WS_EX_LAYERED as isize) != 0 {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
-        LAYERED_MODE.set(want);
+        LAYERED_READY.set(true);
     }
-    if want == 0 {
-        apply_opacity(hwnd);
-    }
-    GLASS_LUMA_EMA.set(-1.0);
-    GLASS_DARK_AT.set(0);
-    native_glass::configure(glass() && dock() && native_glass::use_compositor());
-    sync_live_capture_state(hwnd, true);
+    native_glass::configure(dock() && native_glass::use_compositor());
 }
 /// Transparent click-through margin around the visual dock pill `(left, top, right, bottom)`.
 /// Holds soft 3D drop shadows without clipping and gives Style::Glass room for magnified icons to rise above the pill.
 fn dock_pad() -> (i32, i32, i32, i32) {
-    if !pargb_bar() || !dock() {
-        return (0, 0, 0, 0);
-    }
-    if glass_magnify() {
-        if at_top() {
-            (sc(64), sc(14), sc(64), sc(52))
-        } else {
-            (sc(64), sc(52), sc(64), sc(14))
-        }
-    } else if clear() {
-        (sc(2), sc(2), sc(2), sc(2))
+    if !dock() {
+        (0, 0, 0, 0)
+    } else if at_top() {
+        (sc(64), sc(14), sc(64), sc(52))
     } else {
-        (sc(10), sc(8), sc(10), sc(10))
+        (sc(64), sc(52), sc(64), sc(14))
     }
 }
 // Read only. The monitor work area already excludes native taskbars and appbars.
@@ -422,7 +350,6 @@ static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook t
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
 const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait in notif::FRESH
-const LIVE_BG_MSG: u32 = WM_APP + 21; // posted by background Magnification worker when new blurred strip is ready
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
@@ -472,8 +399,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, NoPerformance, NoCpuSensor, DesktopRetry }
-pub(crate) const OPTS: [(Opt, &str); 22] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, NoPerformance, NoCpuSensor, DesktopRetry, Metrics, SampleInterval, BlurMode }
+pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -496,6 +423,9 @@ pub(crate) const OPTS: [(Opt, &str); 22] = [
     (Opt::NoPerformance, "topbar-no-performance.txt"),
     (Opt::NoCpuSensor, "topbar-no-cpu-sensor.txt"),
     (Opt::DesktopRetry, "topbar-win-d-retry.txt"),
+    (Opt::Metrics, "topbar-metrics.txt"),
+    (Opt::SampleInterval, "topbar-sample-interval.txt"),
+    (Opt::BlurMode, "topbar-frost.txt"),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -1289,17 +1219,11 @@ fn work_clip((x, y, w, h): (i32, i32, i32, i32), (l, t, r, b): (i32, i32, i32, i
 }
 
 unsafe fn clip_to_work_area(hwnd: HWND, rect: (i32, i32, i32, i32)) {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, CombineRgn, RGN_AND};
+    use windows_sys::Win32::Graphics::Gdi::CreateRectRgn;
     let (l, t, r, b) = work_clip(rect, usable_screen());
     let region = CreateRectRgn(l, t, r, b);
     if region.is_null() { return; }
-    if dock() && !pargb_bar() {
-        let round = CreateRoundRectRgn(0, 0, rect.2 + 1, rect.3 + 1, bar_h(), bar_h());
-        if !round.is_null() {
-            CombineRgn(region, region, round, RGN_AND);
-            DeleteObject(round);
-        }
-    }
+
     if SetWindowRgn(hwnd, region, 1) == 0 { DeleteObject(region); }
 }
 
@@ -1316,14 +1240,12 @@ unsafe fn place(hwnd: HWND) {
         }
     }
     let (wx, wy, ww, wh) = bar_win_rect();
-    let (_, w) = bar_x_w();
     SetWindowPos(hwnd, null_mut(), wx, wy, ww, wh, SWP_NOACTIVATE | SWP_NOZORDER);
-    // In PARGB mode (Dock, Glass, Clear), UpdateLayeredWindow's per-pixel alpha gives an SDF anti-aliased pill without a Win32 region;
-    // otherwise disable Win11 8px corner rounding cleanly.
-    let corner: i32 = if dock() || pargb_bar() { 1 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: do not round / default
+    // The foreground mask owns the rounded outline. DWM only supplies the blur.
+    let corner: i32 = 1; // DWMWA_WINDOW_CORNER_PREFERENCE: do not round / default
     let _ = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
     if LEGACY_TASKBAR {
-        SetWindowRgn(hwnd, if dock() && !pargb_bar() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+        SetWindowRgn(hwnd, null_mut(), 1);
     } else {
         clip_to_work_area(hwnd, (wx, wy, ww, wh));
     }
@@ -1606,7 +1528,7 @@ unsafe fn lnk_target(lnk: &[u16]) -> String {
 
 /// Target pixel size for loading app/pin icons: loaded at high resolution on Style::Glass so 1.88x magnification stays crisp.
 fn icon_load_px() -> i32 {
-    if glass() { (icon_px() * 2).min(sc(72)) } else { icon_px() }
+    (icon_px() * 2).min(sc(72))
 }
 
 /// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
@@ -1617,15 +1539,11 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
     }
     let mut icon: HICON = null_mut();
     if !target.is_empty() {
-        if glass() {
-            ExtractIconExW(wide(target).as_ptr(), 0, &mut icon, null_mut(), 1);
-        } else {
-            ExtractIconExW(wide(target).as_ptr(), 0, null_mut(), &mut icon, 1);
-        }
+        ExtractIconExW(wide(target).as_ptr(), 0, &mut icon, null_mut(), 1);
     }
     if icon.is_null() {
         let mut sfi: SHFILEINFOW = zeroed();
-        let sz_flag = if glass() { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
+        let sz_flag = SHGFI_LARGEICON;
         SHGetFileInfoW(lnk.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | sz_flag);
         icon = sfi.hIcon;
     }
@@ -2373,14 +2291,6 @@ pub(crate) fn close_bar() {
 
 /// Draws the power buttons; `cell(start, len)` is the button's rectangle along the bar.
 unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
-    let pill = cell(l.power.0, l.power.1 - l.power.0);
-    if !glass() && !clear() {
-        if pargb_dc() {
-            fill_a(dc, pill, pal().hover, 150, sc(8));
-        } else {
-            fill(dc, pill, mix(pal().bg, pal().hover, 0.6), sc(8));
-        }
-    }
     let prev_f = SelectObject(dc, f_glyph);
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
@@ -2431,12 +2341,12 @@ unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell
         let slots = lead_keys().iter().filter(|&&x| x == k).count() as i32;
         if slots > 1 {
             let rc = cell(at, slots * (l.bw + l.gap) - l.gap);
-            if glass() && hot != k {
-                let (c, a) = if GLASS_DARK_BG.get() { (rgb(255, 255, 255), 38) } else { (rgb(18, 24, 38), 22) };
+            if hot != k {
+                let (c, a) = (rgb(18, 24, 38), 22);
                 fill_a(dc, rc, c, a, sc(16));
             }
             glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
-            let lead_dim = if clear() || glass() { bar_dim() } else { pal().dim };
+            let lead_dim = bar_dim();
             text(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, lead_dim, DT_CENTER);
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
@@ -2446,7 +2356,7 @@ unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell
         }
         let rc = cell(at, len);
         glow(dc, k, hot == k, rc, pal().bg, pal().hover, sc(8));
-        text(dc, glyph, rc, if hot == k || glass() { bar_ink() } else if clear() { bar_dim() } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+        text(dc, glyph, rc, bar_ink(), DT_CENTER);
     }
     SelectObject(dc, prev_f);
 }
@@ -2759,17 +2669,7 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
 
 unsafe fn fill_bar_state(dc: HDC, r: RECT, th: f32, ta: f32, tp: f32, from: u32, to: u32, active_bg: u32, rad: i32) {
     if pargb_dc() {
-        if clear() {
-            let c = if tp > 0.0 {
-                mix(rgb(255, 255, 255), pal().accent, 0.55 * tp)
-            } else if ta > th {
-                mix(rgb(255, 255, 255), pal().accent, 0.30)
-            } else {
-                rgb(255, 255, 255)
-            };
-            let a = ((th * 68.0).max(ta * 88.0).max(tp * 125.0)).round().clamp(0.0, 255.0) as u8;
-            fill_a(dc, r, c, a, rad);
-        } else if glass() {
+        {
             let c = if tp > 0.0 {
                 pal().accent
             } else if ta > th {
@@ -2778,10 +2678,6 @@ unsafe fn fill_bar_state(dc: HDC, r: RECT, th: f32, ta: f32, tp: f32, from: u32,
                 rgb(255, 255, 255)
             };
             let a = ((th * 86.0).max(ta * 108.0).max(tp * 145.0)).round().clamp(0.0, 255.0) as u8;
-            fill_a(dc, r, c, a, rad);
-        } else {
-            let c = mix(mix(mix(from, to, th), active_bg, ta), pal().accent, 0.5 * tp);
-            let a = ((th * 220.0).max(ta * 235.0).max(tp * 245.0)).round().clamp(0.0, 255.0) as u8;
             fill_a(dc, r, c, a, rad);
         }
     } else {
@@ -3051,9 +2947,6 @@ unsafe fn bar_anim(hwnd: HWND) {
 unsafe fn bar_step(hwnd: HWND) {
     // hides for a fullscreen game or video, or when DESK_HIDE is active (auto-hide or dock covered by foreground window)
     let target = if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) { 0.0 } else { 1.0 };
-    if target == 0.0 {
-        LIVE_CAP_PAUSED.store(true, Relaxed);
-    }
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
@@ -3063,11 +2956,6 @@ unsafe fn bar_step(hwnd: HWND) {
     if shown {
         monitor::sync(hwnd);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if glass() {
-            sync_live_capture_state(hwnd, true);
-        }
-    } else if target == 0.0 && LIVE_CAP.get().is_some() {
-        sync_live_capture_state(hwnd, false);
     }
     // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game
     let z_flag = if shown { 0 } else { SWP_NOZORDER };
@@ -3076,14 +2964,11 @@ unsafe fn bar_step(hwnd: HWND) {
         let mut r: RECT = zeroed();
         let got = GetWindowRect(hwnd, &mut r) != 0;
         let changed = !got || r.left != px || r.top != py || (r.right - r.left) != nw || (r.bottom - r.top) != nh;
-        let sized = !got || (r.right - r.left) != nw || (r.bottom - r.top) != nh;
         SetWindowPos(hwnd, HWND_TOPMOST, px, py, nw, nh, SWP_NOACTIVATE | z_flag);
         if changed && !LEGACY_TASKBAR {
             clip_to_work_area(hwnd, (px, py, nw, nh));
-        } else if sized && !pargb_bar() {
-            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, nw + 1, nh + 1, nh, nh), 1);
         }
-        if changed && pargb_bar() {
+        if changed {
             InvalidateRect(hwnd, null(), 0);
         }
         changed || shown || (p == 1.0 && target == 1.0)
@@ -3096,7 +2981,7 @@ unsafe fn bar_step(hwnd: HWND) {
         if changed && !LEGACY_TASKBAR { clip_to_work_area(hwnd, bar_win_rect()); }
         changed || shown || (p == 1.0 && target == 1.0)
     };
-    if pargb_bar() && p > 0.0 && ulw_sync && IsWindowVisible(hwnd) != 0 {
+    if p > 0.0 && ulw_sync && IsWindowVisible(hwnd) != 0 {
         paint_bar_core(hwnd, None);
         ValidateRect(hwnd, null());
     }
@@ -3106,9 +2991,6 @@ unsafe fn bar_step(hwnd: HWND) {
         if p == 0.0 {
             native_glass::hide();
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
-            sync_live_capture_state(hwnd, false);
-        } else if glass() {
-            sync_live_capture_state(hwnd, true);
         }
     }
 }
@@ -3495,7 +3377,7 @@ unsafe fn keep_in_place(hwnd: HWND) {
     let vis = IsWindowVisible(hwnd) != 0;
     let overlay = fly::any_open() || is_task_view_or_switcher_active();
     let buried = !overlay && is_bar_buried(hwnd);
-    let ulw_ok = !pargb_bar() || LAST_ULW_OK.get();
+    let ulw_ok = LAST_ULW_OK.get();
     if !bar_needs_recovery(vis, cur, want, buried, ulw_ok) {
         return;
     }
@@ -3508,10 +3390,8 @@ unsafe fn keep_in_place(hwnd: HWND) {
     if (buried || !vis) && !fullscreen_now(hwnd) && !is_task_view_or_switcher_active() {
         SetWindowPos(hwnd, HWND_TOPMOST, want.0, want.1, want.2, want.3, SWP_NOACTIVATE);
     }
-    if pargb_bar() {
-        paint_bar_core(hwnd, None);
-        ValidateRect(hwnd, null());
-    }
+    paint_bar_core(hwnd, None);
+    ValidateRect(hwnd, null());
 }
 
 thread_local! { static DRAG_OVER: Cell<i32> = const { Cell::new(NONE) }; }
@@ -4111,7 +3991,7 @@ unsafe fn draw_text_gp(dc: HDC, s: &str, r: RECT, c: u32, raw_flags: u32) -> boo
         let cg = (c >> 8) & 0xFF;
         let cb = (c >> 16) & 0xFF;
         let light_ink = (cr * 77 + cg * 150 + cb * 29) > (160 << 8);
-        let drop_shadow = !TEXT_NO_SHADOW.get() && light_ink && (clear() || glass());
+        let drop_shadow = !TEXT_NO_SHADOW.get() && light_ink;
         let rect = RectF {
             X: r.left as f32,
             Y: r.top as f32,
@@ -4163,7 +4043,7 @@ unsafe fn draw_text_glass_raw(dc: HDC, s: &str, r: RECT, c: u32, raw_flags: u32)
         let cg = ((c >> 8) & 0xFF) as u32;
         let cb = ((c >> 16) & 0xFF) as u32;
         let light_ink = (cr * 77 + cg * 150 + cb * 29) > (160 << 8);
-        let drop_shadow = !TEXT_NO_SHADOW.get() && light_ink && (clear() || glass());
+        let drop_shadow = !TEXT_NO_SHADOW.get() && light_ink;
         let stride = scratch.cap_w as usize;
         let rw_us = rw as usize;
         let rh_us = rh as usize;
@@ -4238,23 +4118,9 @@ pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     DrawTextW(dc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<CachedIcon> {
-    let (mut src_w, mut src_h) = (fallback_sz, fallback_sz);
-    let mut ii: ICONINFO = zeroed();
-    if GetIconInfo(ic, &mut ii) != 0 {
-        if !ii.hbmColor.is_null() {
-            let mut bm: BITMAP = zeroed();
-            if GetObjectW(ii.hbmColor as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
-                src_w = bm.bmWidth;
-                src_h = bm.bmHeight;
-            }
-            DeleteObject(ii.hbmColor as _);
-        }
-        if !ii.hbmMask.is_null() {
-            DeleteObject(ii.hbmMask as _);
-        }
-    }
-    let (tdc, bmp, old, bits) = create_pargb_dib(dc, src_w, src_h)?;
+/// Draw one icon and normalize legacy masks and non-premultiplied alpha.
+/// The destination is a cleared, top-down 32-bit DIB selected into tdc.
+unsafe fn raster_icon(tdc:HDC,bits:*mut u32,ic:HICON,src_w:i32,src_h:i32)->bool {
     let drawn = DrawIconEx(tdc, 0, 0, ic, src_w, src_h, 0, null_mut(), DI_NORMAL) != 0;
     GdiFlush();
     let pxs = std::slice::from_raw_parts_mut(bits, (src_w * src_h) as usize);
@@ -4280,7 +4146,7 @@ unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<Cach
                 };
             }
         }
-    } else if let Some((mdc, mbmp, mold, mbits)) = drawn.then(|| create_pargb_dib(dc, src_w, src_h)).flatten() {
+    } else if let Some((mdc, mbmp, mold, mbits)) = drawn.then(|| create_pargb_dib(tdc, src_w, src_h)).flatten() {
         let mpxs = std::slice::from_raw_parts_mut(mbits, (src_w * src_h) as usize);
         mpxs.fill(0x00FF_FFFF);
         DrawIconEx(mdc, 0, 0, ic, src_w, src_h, 0, null_mut(), DI_MASK);
@@ -4301,7 +4167,27 @@ unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<Cach
         DeleteObject(mbmp as _);
         DeleteDC(mdc);
     }
-    if !drawn || !pxs.iter().any(|p| p >> 24 != 0) {
+    drawn && pxs.iter().any(|p|p>>24!=0)
+}
+
+unsafe fn decode_icon_pargb(dc: HDC, ic: HICON, fallback_sz: i32) -> Option<CachedIcon> {
+    let (mut src_w, mut src_h) = (fallback_sz, fallback_sz);
+    let mut ii: ICONINFO = zeroed();
+    if GetIconInfo(ic, &mut ii) != 0 {
+        if !ii.hbmColor.is_null() {
+            let mut bm: BITMAP = zeroed();
+            if GetObjectW(ii.hbmColor as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
+                src_w = bm.bmWidth;
+                src_h = bm.bmHeight;
+            }
+            DeleteObject(ii.hbmColor as _);
+        }
+        if !ii.hbmMask.is_null() {
+            DeleteObject(ii.hbmMask as _);
+        }
+    }
+    let (tdc, bmp, old, bits) = create_pargb_dib(dc, src_w, src_h)?;
+    if !raster_icon(tdc,bits,ic,src_w,src_h) {
         SelectObject(tdc, old);
         DeleteObject(bmp as _);
         DeleteDC(tdc);
@@ -4418,7 +4304,7 @@ unsafe fn draw_icon_f(dc: HDC, x: f32, y: f32, ic: HICON, sz: f32) {
     if ic.is_null() || sz <= 0.0 {
         return;
     }
-    if !pargb_dc() || (!BUSY.get() && (sz - sz.round()).abs() < 0.01 && (x - x.round()).abs() < 0.01 && (y - y.round()).abs() < 0.01) {
+    if !pargb_dc() || ((sz - sz.round()).abs() < 0.01 && (x - x.round()).abs() < 0.01 && (y - y.round()).abs() < 0.01) {
         draw_icon(dc, x.round() as i32, y.round() as i32, ic, sz.round() as i32);
         return;
     }
@@ -4465,46 +4351,6 @@ unsafe fn draw_icon_f(dc: HDC, x: f32, y: f32, ic: HICON, sz: f32) {
     if fallback {
         draw_icon(dc, x.round() as i32, y.round() as i32, ic, sz_i);
     }
-}
-
-/// Downsamples a `sw x sh` 32bpp BGRA byte slice (with `stride` bytes per row) by 2x2 integer block averaging into `dst` (alpha pinned to 255).
-fn downsample_bgra_2x_bytes(src: &[u8], sw: usize, sh: usize, stride: usize, dst: &mut Vec<u8>) -> (usize, usize) {
-    if sw == 0 || sh == 0 || stride < sw * 4 || src.len() < (sh - 1) * stride + sw * 4 {
-        dst.clear();
-        return (0, 0);
-    }
-    let bw = (sw / 2).max(1);
-    let bh = (sh / 2).max(1);
-    dst.resize(bw * bh * 4, 0);
-    for y in 0..bh {
-        let sy0 = y * 2;
-        let sy1 = (sy0 + 1).min(sh - 1);
-        let row0 = sy0 * stride;
-        let row1 = sy1 * stride;
-        let drow = y * bw;
-        for x in 0..bw {
-            let sx0 = (x * 2) * 4;
-            let sx1 = ((x * 2 + 1).min(sw - 1)) * 4;
-            let b = (src[row0 + sx0] as u32 + src[row0 + sx1] as u32 + src[row1 + sx0] as u32 + src[row1 + sx1] as u32 + 2) >> 2;
-            let g = (src[row0 + sx0 + 1] as u32 + src[row0 + sx1 + 1] as u32 + src[row1 + sx0 + 1] as u32 + src[row1 + sx1 + 1] as u32 + 2) >> 2;
-            let r = (src[row0 + sx0 + 2] as u32 + src[row0 + sx1 + 2] as u32 + src[row1 + sx0 + 2] as u32 + src[row1 + sx1 + 2] as u32 + 2) >> 2;
-            let off = (drow + x) * 4;
-            dst[off] = b as u8;
-            dst[off + 1] = g as u8;
-            dst[off + 2] = r as u8;
-            dst[off + 3] = 255;
-        }
-    }
-    (bw, bh)
-}
-
-// The compositor already averages 2x2 screen pixels. Average once more before
-// filtering. Three boxes at 4px/texel keep the old ~11px Gaussian falloff.
-fn blur_live_strip(src: &[u8], w: usize, h: usize, small: &mut Vec<u8>, out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> (usize, usize) {
-    let (bw, bh) = downsample_bgra_2x_bytes(src, w, h, w * 4, small);
-    dock_blur::blur(small, bw, bh, out, tmp);
-    boost_vibrancy_bgra(out, 1.18, 0.0);
-    (bw, bh)
 }
 
 /// Three-pass separable sliding-window box blur writing into caller-owned `cur` and `tmp` scratch buffers.
@@ -4588,7 +4434,7 @@ pub(crate) fn box_blur_rgba_into(src: &[u8], w: usize, h: usize, radius: usize, 
     }
 }
 
-/// Three-pass separable sliding-window box blur (approximates Gaussian blur) on 4-byte BGRA pixels.
+#[cfg(test)]
 fn box_blur_rgba(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     if w == 0 || h == 0 || radius == 0 || src.len() != w * h * 4 {
         return src.to_vec();
@@ -4597,183 +4443,6 @@ fn box_blur_rgba(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
     let mut tmp = Vec::with_capacity(src.len());
     box_blur_rgba_into(src, w, h, radius, &mut cur, &mut tmp);
     cur
-}
-
-fn live_capture_rect(wx: i32, wy: i32, win_w: i32, win_h: i32, pill_y: i32, pill_h: i32, is_dock: bool, pad: i32, sw: i32, sh: i32) -> (i32, i32, i32, i32) {
-    let (top_y, h) = if is_dock { (wy + pill_y, pill_h) } else { (wy, win_h) };
-    let x0 = (wx - pad).max(0);
-    let y0 = (top_y - pad).max(0);
-    let x1 = (wx + win_w + pad).min(sw.max(1));
-    let y1 = (top_y + h + pad).min(sh.max(1));
-    (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
-}
-
-struct BackdropView<'a> {
-    pixels: &'a [u8],
-    bw: i32,
-    bh: i32,
-    origin_x: f32,
-    origin_y: f32,
-    scale_x: f32,
-    scale_y: f32,
-}
-
-#[inline]
-fn sample_glass_row(b: &BackdropView<'_>, u: f32, v: f32, dy: f32) -> [f32; 3] {
-    if b.bw <= 0 || b.bh <= 0 || b.pixels.len() < (b.bw * b.bh * 4) as usize {
-        return [238.0, 244.0, 252.0];
-    }
-    let width = b.bw as usize;
-    let u = u.clamp(0.0, (b.bw - 1) as f32);
-    let x = u as usize;
-    let next = (x + 1).min(width - 1);
-    let tx = u - x as f32;
-    let channel = |c: usize, y: f32| {
-        let y = y.clamp(0.0, (b.bh - 1) as f32);
-        let row = y as usize;
-        let ty = y - row as f32;
-        let lerp = |r: usize| {
-            let a = b.pixels[(r * width + x) * 4 + c] as f32;
-            let z = b.pixels[(r * width + next) * 4 + c] as f32;
-            a + (z - a) * tx
-        };
-        let top = lerp(row);
-        top + (lerp((row + 1).min(b.bh as usize - 1)) - top) * ty
-    };
-    [channel(2, v - dy), channel(1, v), channel(0, v + dy)]
-}
-
-pub(crate) struct WallRaw {
-    pub(crate) sw: i32,
-    pub(crate) sh: i32,
-    pub(crate) bw: i32,
-    pub(crate) bh: i32,
-    pub(crate) pixels: Vec<u8>,
-}
-
-pub(crate) static WALL_RAW: Mutex<Option<std::sync::Arc<WallRaw>>> = Mutex::new(None);
-
-pub(crate) fn fill_strip_from_wall(wall: Option<&WallRaw>, cx: i32, cy: i32, _cw: i32, _ch: i32, bw: usize, bh: usize, down: &mut Vec<u8>) {
-    down.resize(bw * bh * 4, 0);
-    let Some(w) = wall.filter(|w| w.bw > 0 && w.bh > 0 && w.sw > 0 && w.sh > 0 && w.pixels.len() >= (w.bw * w.bh * 4) as usize) else {
-        for px in down.chunks_exact_mut(4) {
-            px.copy_from_slice(&[246, 236, 228, 255]);
-        }
-        return;
-    };
-    let sx_scale = w.bw as f32 / w.sw as f32;
-    let sy_scale = w.bh as f32 / w.sh as f32;
-    for y in 0..bh {
-        let scr_y = cy as f32 + y as f32 * 2.0 + 1.0;
-        let wy = ((scr_y * sy_scale).round() as i32).clamp(0, w.bh - 1) as usize;
-        let srow = wy * w.bw as usize;
-        let drow = y * bw;
-        for x in 0..bw {
-            let scr_x = cx as f32 + x as f32 * 2.0 + 1.0;
-            let wx_i = ((scr_x * sx_scale).round() as i32).clamp(0, w.bw - 1) as usize;
-            let soff = (srow + wx_i) * 4;
-            let doff = (drow + x) * 4;
-            down[doff] = w.pixels[soff];
-            down[doff + 1] = w.pixels[soff + 1];
-            down[doff + 2] = w.pixels[soff + 2];
-            down[doff + 3] = 255;
-        }
-    }
-}
-
-const PRINT_SENTINEL: u32 = 0xFE5A_A55A;
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn composite_window_into_strip(win_pxs: &[u32], win_w: i32, win_h: i32, win_x: i32, win_y: i32, vis_rect: RECT, cx: i32, cy: i32, bw: usize, bh: usize, down: &mut [u8]) -> bool {
-    composite_window_into_strip_with_sentinel(win_pxs, win_w, win_h, win_x, win_y, vis_rect, cx, cy, bw, bh, down, 0)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn composite_window_into_strip_with_sentinel(
-    win_pxs: &[u32], win_w: i32, win_h: i32, win_x: i32, win_y: i32, vis_rect: RECT, cx: i32, cy: i32, bw: usize, bh: usize, down: &mut [u8], sentinel: u32,
-) -> bool {
-    if win_w <= 0 || win_h <= 0 || bw == 0 || bh == 0 || win_pxs.len() < (win_w * win_h) as usize || down.len() < bw * bh * 4 {
-        return false;
-    }
-    let ox0 = vis_rect.left.max(cx).max(win_x);
-    let oy0 = vis_rect.top.max(cy).max(win_y);
-    let ox1 = vis_rect.right.min(cx + bw as i32 * 2).min(win_x + win_w);
-    let oy1 = vis_rect.bottom.min(cy + bh as i32 * 2).min(win_y + win_h);
-    if ox1 <= ox0 || oy1 <= oy0 {
-        return false;
-    }
-    let mut any_drawn = false;
-    'scan: for sy in (oy0..oy1).step_by(4) {
-        let row = (sy - win_y) as usize * win_w as usize;
-        for sx in (ox0..ox1).step_by(4) {
-            if win_pxs[row + (sx - win_x) as usize] != sentinel {
-                any_drawn = true;
-                break 'scan;
-            }
-        }
-    }
-    if !any_drawn {
-        return false;
-    }
-    let dx0 = ((ox0 - cx) / 2).clamp(0, bw as i32 - 1) as usize;
-    let dx1 = ((ox1 - cx + 1) / 2).clamp(0, bw as i32) as usize;
-    let dy0 = ((oy0 - cy) / 2).clamp(0, bh as i32 - 1) as usize;
-    let dy1 = ((oy1 - cy + 1) / 2).clamp(0, bh as i32) as usize;
-    for dy in dy0..dy1 {
-        let sy_base = cy + dy as i32 * 2;
-        let ly0 = (sy_base.clamp(oy0, oy1 - 1) - win_y) as usize;
-        let ly1 = ((sy_base + 1).clamp(oy0, oy1 - 1) - win_y) as usize;
-        let r0 = ly0 * win_w as usize;
-        let r1 = ly1 * win_w as usize;
-        let drow = dy * bw;
-        for dx in dx0..dx1 {
-            let sx_base = cx + dx as i32 * 2;
-            let lx0 = (sx_base.clamp(ox0, ox1 - 1) - win_x) as usize;
-            let lx1 = ((sx_base + 1).clamp(ox0, ox1 - 1) - win_x) as usize;
-            let p00 = win_pxs[r0 + lx0];
-            let p10 = win_pxs[r0 + lx1];
-            let p01 = win_pxs[r1 + lx0];
-            let p11 = win_pxs[r1 + lx1];
-            let (b, g, r) = if sentinel != 0 && (p00 == sentinel || p10 == sentinel || p01 == sentinel || p11 == sentinel) {
-                let mut sb = 0u32;
-                let mut sg = 0u32;
-                let mut sr = 0u32;
-                let mut cnt = 0u32;
-                for p in [p00, p10, p01, p11] {
-                    if p != sentinel {
-                        sb += p & 0xFF;
-                        sg += (p >> 8) & 0xFF;
-                        sr += (p >> 16) & 0xFF;
-                        cnt += 1;
-                    }
-                }
-                if cnt == 0 {
-                    continue;
-                }
-                ((sb + cnt / 2) / cnt, (sg + cnt / 2) / cnt, (sr + cnt / 2) / cnt)
-            } else {
-                let b = ((p00 & 0xFF) + (p10 & 0xFF) + (p01 & 0xFF) + (p11 & 0xFF) + 2) >> 2;
-                let g = (((p00 >> 8) & 0xFF) + ((p10 >> 8) & 0xFF) + ((p01 >> 8) & 0xFF) + ((p11 >> 8) & 0xFF) + 2) >> 2;
-                let r = (((p00 >> 16) & 0xFF) + ((p10 >> 16) & 0xFF) + ((p01 >> 16) & 0xFF) + ((p11 >> 16) & 0xFF) + 2) >> 2;
-                (b, g, r)
-            };
-            let off = (drow + dx) * 4;
-            down[off] = b as u8;
-            down[off + 1] = g as u8;
-            down[off + 2] = r as u8;
-            down[off + 3] = 255;
-        }
-    }
-    true
-}
-
-struct OverlapCollect {
-    cx: i32,
-    cy: i32,
-    cw: i32,
-    ch: i32,
-    own_pid: u32,
-    out: Vec<(HWND, RECT, RECT)>,
 }
 
 fn is_shell_switcher_class(cls: &str) -> bool {
@@ -4818,465 +4487,6 @@ unsafe fn is_task_view_or_switcher_active() -> bool {
     SWITCHING.load(Relaxed)
         || (!SWWND.get().is_null() && IsWindowVisible(SWWND.get()) != 0)
         || is_task_view_or_switcher_window(GetForegroundWindow())
-}
-
-pub(crate) unsafe fn collect_overlapping_windows(cx: i32, cy: i32, cw: i32, ch: i32) -> Vec<(HWND, RECT, RECT)> {
-    unsafe extern "system" fn each(w: HWND, lp: LPARAM) -> i32 {
-        let st = &mut *(lp as *mut OverlapCollect);
-        if IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsHungAppWindow(w) != 0 {
-            return 1;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(w, &mut pid);
-        if pid == st.own_pid {
-            return 1;
-        }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(w, 14, &mut cloaked as *mut _ as *mut _, 4) == 0 && cloaked != 0 {
-            return 1;
-        }
-        let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
-        let mut is_opaque = (ex & WS_EX_LAYERED) == 0;
-        if (ex & WS_EX_LAYERED) != 0 {
-            if (ex & WS_EX_TRANSPARENT) != 0 {
-                return 1;
-            }
-            let (mut alpha, mut flags) = (255u8, 0u32);
-            if GetLayeredWindowAttributes(w, null_mut(), &mut alpha, &mut flags) != 0 {
-                if (flags & LWA_ALPHA) != 0 && alpha < 16 {
-                    return 1;
-                }
-                is_opaque = (flags & LWA_ALPHA) != 0 && alpha == 255 && (flags & LWA_COLORKEY) == 0;
-            }
-        }
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(w, cls.as_mut_ptr(), 64).max(0) as usize;
-        let cls_s = String::from_utf16_lossy(&cls[..n]);
-        if is_shell_switcher_class(&cls_s)
-            || matches!(
-                cls_s.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "ApplicationManager_ImmersiveShellWindow"
-                    | "NativeHWNDHost"
-                    | "EdgeUiInputTopWndClass"
-                    | "EdgeUiInputWndClass"
-                    | "TaskListThumbnailWnd"
-                    | "SysShadow"
-                    | "tooltips_class32"
-                    | "#32768"
-                    | "IME"
-                    | "MSCTFIME UI"
-            )
-            || is_task_view_or_switcher_window(w)
-        {
-            return 1;
-        }
-        let mut wr: RECT = zeroed();
-        if GetWindowRect(w, &mut wr) == 0 || wr.right <= wr.left || wr.bottom <= wr.top {
-            return 1;
-        }
-        let fr = frame(w);
-        if fr.right <= st.cx || fr.left >= st.cx + st.cw || fr.bottom <= st.cy || fr.top >= st.cy + st.ch {
-            return 1;
-        }
-        st.out.push((w, wr, fr));
-        if st.out.len() >= 4 || (is_opaque && fr.left <= st.cx && fr.top <= st.cy && fr.right >= st.cx + st.cw && fr.bottom >= st.cy + st.ch) {
-            return 0;
-        }
-        1
-    }
-    let mut state = OverlapCollect {
-        cx,
-        cy,
-        cw,
-        ch,
-        own_pid: std::process::id(),
-        out: Vec::with_capacity(4),
-    };
-    EnumWindows(Some(each), &mut state as *mut _ as LPARAM);
-    state.out.reverse();
-    state.out
-}
-
-struct PrintDib {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u32,
-    w: i32,
-    h: i32,
-}
-impl PrintDib {
-    const fn empty() -> Self {
-        Self { dc: null_mut(), bmp: null_mut(), old: null_mut(), bits: null_mut(), w: 0, h: 0 }
-    }
-    unsafe fn ensure(&mut self, w: i32, h: i32) -> Option<(HDC, *mut u32)> {
-        if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
-            return None;
-        }
-        if self.dc.is_null() || self.w != w || self.h != h {
-            *self = Self::empty();
-            let (dc, bmp, old, bits) = create_pargb_dib(null_mut(), w, h)?;
-            *self = Self { dc, bmp, old, bits, w, h };
-        }
-        Some((self.dc, self.bits))
-    }
-}
-impl Drop for PrintDib {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.dc.is_null() {
-                if !self.old.is_null() {
-                    SelectObject(self.dc, self.old);
-                }
-                if !self.bmp.is_null() {
-                    DeleteObject(self.bmp as _);
-                }
-                DeleteDC(self.dc);
-            }
-        }
-    }
-}
-
-struct ReadyBackdrop {
-    cap_x: i32,
-    cap_y: i32,
-    cap_w: i32,
-    cap_h: i32,
-    bw: i32,
-    bh: i32,
-    blur: Vec<u8>,
-    rev: u64,
-}
-struct LiveCapShared {
-    enabled: bool,
-    dock_hwnd: isize,
-    want_rect: (i32, i32, i32, i32),
-    nudge_seq: u64,
-    quit: bool,
-    ready: Option<Option<ReadyBackdrop>>,
-}
-
-static LIVE_CAP: std::sync::OnceLock<std::sync::Arc<(Mutex<LiveCapShared>, std::sync::Condvar)>> = std::sync::OnceLock::new();
-static LIVE_CAP_STARTED: AtomicBool = AtomicBool::new(false);
-static LIVE_CAP_PAUSED: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    static LIVE_READY: RefCell<Option<ReadyBackdrop>> = const { RefCell::new(None) };
-    static LAST_LIVE_RECT: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
-}
-
-fn live_cap_hub() -> &'static std::sync::Arc<(Mutex<LiveCapShared>, std::sync::Condvar)> {
-    LIVE_CAP.get_or_init(|| {
-        std::sync::Arc::new((
-            Mutex::new(LiveCapShared {
-                enabled: false,
-                dock_hwnd: 0,
-                want_rect: (0, 0, 0, 0),
-                nudge_seq: 0,
-                quit: false,
-                ready: None,
-            }),
-            std::sync::Condvar::new(),
-        ))
-    })
-}
-
-fn live_cap_wait_ms(has_overlap: bool, active: bool) -> u64 {
-    if active {
-        45
-    } else if has_overlap {
-        360
-    } else {
-        500
-    }
-}
-
-pub(crate) fn blend_bgra_ema(prev: &mut Vec<u8>, next: &[u8], alpha_num: u32, alpha_den: u32) {
-    if prev.len() != next.len() || alpha_den == 0 || alpha_num >= alpha_den {
-        prev.clear();
-        prev.extend_from_slice(next);
-        return;
-    }
-    let inv = alpha_den - alpha_num;
-    let half = alpha_den / 2;
-    for (p, &n) in prev.iter_mut().zip(next.iter()) {
-        *p = (((*p as u32 * inv) + (n as u32 * alpha_num) + half) / alpha_den) as u8;
-    }
-}
-
-unsafe fn run_live_capture_worker() {
-    let hub = live_cap_hub();
-    let mut print_dib = PrintDib::empty();
-    let mut spare = PrintDib::empty();
-    let mut small = Vec::new();
-    let mut previous = Vec::new();
-    let mut down = Vec::new();
-    let mut tmp = Vec::new();
-    let mut last_blur: Vec<u8> = Vec::new();
-    let mut smooth_blur: Vec<u8> = Vec::new();
-    let mut was_live = false;
-    let mut has_overlap = false;
-    let mut empty_streak: u8 = 0;
-    let mut settle_ticks: u8 = 0;
-    let mut output_size = (0, 0);
-    let mut active_until: u64 = 0;
-    let mut last_rect = (0, 0, 0, 0);
-    let mut rev = 0u64;
-    let mut last_seq = 0u64;
-
-    loop {
-        let (dock_hwnd, rect) = {
-            let (lock, cv) = &**hub;
-            let mut g = lock.lock().unwrap();
-            loop {
-                if g.quit {
-                    return;
-                }
-                if g.enabled && g.want_rect.2 > 0 && g.want_rect.3 > 0 {
-                    if g.nudge_seq != last_seq {
-                        // Coalesce rapid bursts (window show/cloak/focus transitions) for 16ms so DWM isn't hammered.
-                        let (ng, _res) = cv.wait_timeout(g, std::time::Duration::from_millis(16)).unwrap();
-                        g = ng;
-                        if g.quit {
-                            return;
-                        }
-                        if g.enabled && g.want_rect.2 > 0 && g.want_rect.3 > 0 {
-                            last_seq = g.nudge_seq;
-                            break (g.dock_hwnd, g.want_rect);
-                        }
-                        continue;
-                    }
-                    // Confirm disappearance quickly even after a long idle period.
-                    let active = now_ms() < active_until || settle_ticks > 0 || (was_live && empty_streak == 1);
-                    let wait_ms = live_cap_wait_ms(has_overlap, active);
-                    let (ng, _res) = cv.wait_timeout(g, std::time::Duration::from_millis(wait_ms)).unwrap();
-                    g = ng;
-                    if g.quit {
-                        return;
-                    }
-                    if g.enabled && g.want_rect.2 > 0 && g.want_rect.3 > 0 {
-                        last_seq = g.nudge_seq;
-                        break (g.dock_hwnd, g.want_rect);
-                    }
-                } else {
-                    previous.clear();
-                    settle_ticks = 0;
-                    print_dib = PrintDib::empty();
-                    spare = PrintDib::empty();
-                    g = cv.wait(g).unwrap();
-                }
-            }
-        };
-        if LIVE_CAP_PAUSED.load(Relaxed) {
-            continue;
-        }
-        let (cx, cy, cw, ch) = rect;
-        let windows = collect_overlapping_windows(cx, cy, cw, ch);
-        has_overlap = !windows.is_empty();
-        if has_overlap {
-            empty_streak = 0;
-        } else {
-            empty_streak = empty_streak.saturating_add(1);
-            if empty_streak == 2 {
-                print_dib = PrintDib::empty();
-                spare = PrintDib::empty();
-            }
-            if empty_streak >= 2 && was_live {
-                was_live = false;
-                settle_ticks = 0;
-                smooth_blur.clear();
-                last_blur.clear();
-                active_until = now_ms().saturating_add(180);
-                last_rect = (0, 0, 0, 0);
-                previous.clear();
-                {
-                    let (lock, _) = &**hub;
-                    let mut g = lock.lock().unwrap();
-                    if g.quit || !g.enabled {
-                        continue;
-                    }
-                    g.ready = Some(None);
-                }
-                if dock_hwnd != 0 {
-                    PostMessageW(dock_hwnd as HWND, LIVE_BG_MSG, 0, 0);
-                }
-            }
-            continue;
-        }
-        let mut composited = false;
-        let bw = (cw / 2).max(1) as usize;
-        let bh = (ch / 2).max(1) as usize;
-        let wall = WALL_RAW.lock().unwrap().clone();
-        fill_strip_from_wall(wall.as_deref(), cx, cy, cw, ch, bw, bh, &mut down);
-        for (w, wr, fr) in windows {
-            if LIVE_CAP_PAUSED.load(Relaxed) {
-                break;
-            }
-            let ww = wr.right - wr.left;
-            let wh = wr.bottom - wr.top;
-            // Two overlapping windows of different sizes used to allocate and
-            // destroy full-size DIBs on every poll. Bound the spare to 16 MiB.
-            if (print_dib.w, print_dib.h) != (ww, wh) && print_dib.w * print_dib.h <= 4096 * 1024 {
-                std::mem::swap(&mut print_dib, &mut spare);
-            }
-            let Some((dc, bits)) = print_dib.ensure(ww, wh) else {
-                continue;
-            };
-            let y0 = (fr.top.max(cy) - wr.top).clamp(0, wh);
-            let y1 = (fr.bottom.min(cy + ch) - wr.top).clamp(y0, wh);
-            if y1 > y0 {
-                std::slice::from_raw_parts_mut(bits.add((y0 * ww) as usize), ((y1 - y0) * ww) as usize).fill(PRINT_SENTINEL);
-            }
-            if PrintWindow(w, dc, 2) == 0 {
-                continue;
-            }
-            let win_pxs = std::slice::from_raw_parts(bits, (ww * wh) as usize);
-            if composite_window_into_strip_with_sentinel(win_pxs, ww, wh, wr.left, wr.top, fr, cx, cy, bw, bh, &mut down, PRINT_SENTINEL) {
-                composited = true;
-            }
-        }
-        if LIVE_CAP_PAUSED.load(Relaxed) || !composited {
-            // Transient PrintWindow failure while overlapping: keep the previous LIVE_READY intact instead of flashing wallpaper.
-            continue;
-        }
-        // Compare the complete strip. A sparse hash can miss narrow moving
-        // edges indefinitely. Swap buffers on change instead of copying.
-        if was_live && last_rect == rect && down == previous {
-            if settle_ticks == 0 || smooth_blur.len() != last_blur.len() {
-                continue;
-            }
-            if settle_ticks == 1 {
-                smooth_blur.copy_from_slice(&last_blur);
-            } else {
-                blend_bgra_ema(&mut smooth_blur, &last_blur, 6, 10);
-            }
-            settle_ticks -= 1;
-        } else {
-            active_until = now_ms().saturating_add(300);
-            output_size = blur_live_strip(&down, bw, bh, &mut small, &mut last_blur, &mut tmp);
-            std::mem::swap(&mut previous, &mut down);
-            if !was_live || last_rect != rect || smooth_blur.len() != last_blur.len() {
-                smooth_blur.clear();
-                smooth_blur.extend_from_slice(&last_blur);
-                settle_ticks = 0;
-            } else {
-                blend_bgra_ema(&mut smooth_blur, &last_blur, 6, 10);
-                settle_ticks = 2;
-            }
-            was_live = true;
-            last_rect = rect;
-        }
-        rev = rev.wrapping_add(1).max(1);
-        let rb = ReadyBackdrop {
-            cap_x: cx,
-            cap_y: cy,
-            cap_w: cw,
-            cap_h: ch,
-            bw: output_size.0 as i32,
-            bh: output_size.1 as i32,
-            blur: smooth_blur.clone(),
-            rev,
-        };
-        {
-            let (lock, _) = &**hub;
-            let mut g = lock.lock().unwrap();
-            if g.quit || !g.enabled || g.want_rect != rect || g.dock_hwnd != dock_hwnd {
-                previous.clear();
-                continue;
-            }
-            g.ready = Some(Some(rb));
-        }
-        if dock_hwnd != 0 {
-            PostMessageW(dock_hwnd as HWND, LIVE_BG_MSG, 0, 0);
-        }
-    }
-}
-
-fn ensure_live_capture_thread() {
-    if !LIVE_CAP_STARTED.swap(true, Relaxed) {
-        let _ = live_cap_hub();
-        thread::spawn(|| unsafe { run_live_capture_worker() });
-    }
-}
-
-unsafe fn update_live_capture_rect(hwnd: HWND, rect: (i32, i32, i32, i32), enabled: bool, nudge: bool) {
-    LAST_LIVE_RECT.set(rect);
-    let hub = live_cap_hub();
-    let (lock, cv) = &**hub;
-    let should_notify = {
-        let mut g = lock.lock().unwrap();
-        let changed = g.enabled != enabled || g.want_rect != rect || g.dock_hwnd != hwnd as isize;
-        if changed {
-            g.ready = None;
-        }
-        g.enabled = enabled;
-        g.dock_hwnd = hwnd as isize;
-        g.want_rect = rect;
-        if changed || nudge {
-            g.nudge_seq = g.nudge_seq.wrapping_add(1);
-            true
-        } else {
-            false
-        }
-    };
-    if should_notify {
-        cv.notify_one();
-    }
-    if enabled {
-        ensure_live_capture_thread();
-    }
-}
-
-unsafe fn sync_live_capture_state(hwnd: HWND, nudge: bool) {
-    if !glass() || native_glass::active() || (dock() && !vert() && native_glass::lightweight()) {
-        LIVE_CAP_PAUSED.store(true, Relaxed);
-        LIVE_READY.with_borrow_mut(|r| *r = None);
-        LAST_LIVE_RECT.set((0, 0, 0, 0));
-        if LIVE_CAP.get().is_some() {
-            update_live_capture_rect(hwnd, (0, 0, 0, 0), false, false);
-        }
-        return;
-    }
-    let paused = FULLSCREEN.load(Relaxed)
-        || DESK_HIDE.load(Relaxed)
-        || is_task_view_or_switcher_active()
-        || IsWindowVisible(hwnd) == 0;
-    LIVE_CAP_PAUSED.store(paused, Relaxed);
-    let enabled = !hwnd.is_null() && !paused;
-    let mut rect = (0, 0, 0, 0);
-    if enabled {
-        let mut wr: RECT = zeroed();
-        if GetWindowRect(hwnd, &mut wr) != 0 {
-            let win_w = (wr.right - wr.left).max(1);
-            let win_h = (wr.bottom - wr.top).max(1);
-            let (_, pt, _, pb) = dock_pad();
-            let is_dock = dock() && !vert();
-            let pill_h = if is_dock { (win_h - pt - pb).max(1) } else { win_h };
-            let pill_y = if is_dock { pt } else { 0 };
-            let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1));
-            let pad = if is_dock { sc(14) } else { 0 };
-            rect = live_capture_rect(wr.left, wr.top, win_w, win_h, pill_y, pill_h, is_dock, pad, sw, sh);
-        }
-    }
-    update_live_capture_rect(hwnd, rect, enabled && rect.2 > 0 && rect.3 > 0, nudge);
-}
-
-struct BlurWall {
-    checked_ms: u64,
-    generation: u64,
-    stamp: (Option<PathBuf>, Option<std::time::SystemTime>),
-    sw: i32,
-    sh: i32,
-    bw: i32,
-    bh: i32,
-    pixels: Vec<u8>,
-}
-thread_local! {
-    static BLUR_WALL: RefCell<Option<BlurWall>> = const { RefCell::new(None) };
 }
 
 /// Exact analytical signed-distance field to a rounded rectangle `[rx..rx+rw] x [ry..ry+rh]` with corner radius `rad`.
@@ -5326,95 +4536,6 @@ pub(crate) fn boost_vibrancy_bgra(pixels: &mut [u8], sat: f32, lift: f32) {
     }
 }
 
-/// Bilinear sample of `[r, g, b]` in `0.0..=255.0` from a 4-byte BGRA buffer.
-#[inline]
-pub(crate) fn sample_bgra_bilinear(pixels: &[u8], bw: i32, bh: i32, u: f32, v: f32) -> [f32; 3] {
-    if bw <= 0 || bh <= 0 || pixels.len() < (bw * bh * 4) as usize {
-        return [238.0, 244.0, 252.0];
-    }
-    let fu = u.clamp(0.0, (bw - 1) as f32);
-    let fv = v.clamp(0.0, (bh - 1) as f32);
-    let x0 = fu.floor() as i32;
-    let y0 = fv.floor() as i32;
-    let x1 = (x0 + 1).min(bw - 1);
-    let y1 = (y0 + 1).min(bh - 1);
-    let tx = fu - x0 as f32;
-    let ty = fv - y0 as f32;
-    let row0 = y0 * bw;
-    let row1 = y1 * bw;
-    let i00 = ((row0 + x0) * 4) as usize;
-    let i10 = ((row0 + x1) * 4) as usize;
-    let i01 = ((row1 + x0) * 4) as usize;
-    let i11 = ((row1 + x1) * 4) as usize;
-    let w00 = (1.0 - tx) * (1.0 - ty);
-    let w10 = tx * (1.0 - ty);
-    let w01 = (1.0 - tx) * ty;
-    let w11 = tx * ty;
-    let ch = |o: usize| {
-        pixels[i00 + o] as f32 * w00
-            + pixels[i10 + o] as f32 * w10
-            + pixels[i01 + o] as f32 * w01
-            + pixels[i11 + o] as f32 * w11
-    };
-    [ch(2), ch(1), ch(0)]
-}
-
-pub(crate) unsafe fn with_blurred_wallpaper<R>(sw: i32, sh: i32, f: impl FnOnce(&[u8], i32, i32) -> R) -> Option<R> {
-    BLUR_WALL.with_borrow_mut(|slot| {
-        let now = now_ms();
-        if let Some(w) = slot.as_mut().filter(|w| (w.sw, w.sh) == (sw, sh)) {
-            if now.saturating_sub(w.checked_ms) < 1000 {
-                return (!w.pixels.is_empty()).then(|| f(&w.pixels, w.bw, w.bh));
-            }
-            w.checked_ms = now;
-        }
-        let stamp = winrust_common::wallpaper::stamp();
-        if !slot.as_ref().is_some_and(|w| w.stamp == stamp && (w.sw, w.sh) == (sw, sh)) {
-            let generation = key_of((&stamp, sw, sh));
-            let mut wall_raw = None;
-            let bw = (sw / 2).max(1);
-            let bh = (sh / 2).max(1);
-            let mut pixels: Vec<u8> = Vec::new();
-            if let Some(path) = winrust_common::wallpaper::source_path() {
-                let mut img: *mut GpImage = null_mut();
-                if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) == 0 && !img.is_null() {
-                    let (mut iw, mut ih) = (0u32, 0u32);
-                    GdipGetImageWidth(img, &mut iw);
-                    GdipGetImageHeight(img, &mut ih);
-                    if iw > 0 && ih > 0 {
-                        let (rw, rh) = (iw as f32 / sw.max(1) as f32, ih as f32 / sh.max(1) as f32);
-                        let (cw, ch) = if rw > rh {
-                            ((sw.max(1) as f32 * rh).round().max(1.0) as i32, ih as i32)
-                        } else {
-                            (iw as i32, (sh.max(1) as f32 * rw).round().max(1.0) as i32)
-                        };
-                        let (sx, sy) = (((iw as i32 - cw) / 2).max(0), ((ih as i32 - ch) / 2).max(0));
-                        let mut raw = vec![0u8; (bw * bh * 4) as usize];
-                        let mut src_bmp: *mut GpBitmap = null_mut();
-                        if GdipCreateBitmapFromScan0(bw, bh, bw * 4, PIXEL_FORMAT_32BPP_PARGB, raw.as_mut_ptr(), &mut src_bmp) == 0 && !src_bmp.is_null() {
-                            let mut g: *mut GpGraphics = null_mut();
-                            if GdipGetImageGraphicsContext(src_bmp as *mut GpImage, &mut g) == 0 && !g.is_null() {
-                                GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
-                                GdipDrawImageRectRectI(g, img, 0, 0, bw, bh, sx, sy, cw, ch, UnitPixel, null(), 0, null_mut());
-                                GdipDeleteGraphics(g);
-                            }
-                            GdipDisposeImage(src_bmp as *mut GpImage);
-                            pixels = box_blur_rgba(&raw, bw as usize, bh as usize, 5);
-                            wall_raw = Some(std::sync::Arc::new(WallRaw { sw, sh, bw, bh, pixels: raw }));
-                            boost_vibrancy_bgra(&mut pixels, 1.18, 0.0);
-                        }
-                    }
-                    GdipDisposeImage(img);
-                }
-            }
-            *WALL_RAW.lock().unwrap() = wall_raw;
-            *slot = Some(BlurWall { checked_ms: now, generation, stamp, sw, sh, bw, bh, pixels });
-        }
-        let w = slot.as_ref()?;
-        (!w.pixels.is_empty()).then(|| f(&w.pixels, w.bw, w.bh))
-    })
-}
-
 #[inline]
 pub(crate) fn pack_pargb(r: f32, g: f32, b: f32, a: f32) -> u32 {
     let alpha = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
@@ -5431,42 +4552,20 @@ pub(crate) fn colorref_rgb(c: u32) -> [f32; 3] {
     [(c & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, ((c >> 16) & 0xFF) as f32]
 }
 
-fn glass_dark_from_luma(avg: f64, prev_dark: bool) -> bool {
-    if prev_dark { avg < 162.0 } else { avg < 128.0 }
-}
-
 struct GlassBgCache {
     key: u64,
     pixels: Vec<u32>,
-    dark_bg: bool,
 }
 thread_local! {
-    static GLASS_BG_CACHE: RefCell<GlassBgCache> = const { RefCell::new(GlassBgCache { key: 0, pixels: Vec::new(), dark_bg: false }) };
+    static GLASS_BG_CACHE: RefCell<GlassBgCache> = const { RefCell::new(GlassBgCache { key: 0, pixels: Vec::new() }) };
 }
 
-fn bg_cache_key(win_w: i32, win_h: i32, pill_x: i32, pill_y: i32, pill_w: i32, pill_h: i32, wx: i32, wy: i32, backdrop_gen: u64) -> u64 {
-    let p = pal();
-    key_of((
-        [
-            win_w,
-            win_h,
-            pill_x,
-            pill_y,
-            pill_w,
-            pill_h,
-            if glass() { wx } else { 0 },
-            if glass() { wy } else { 0 },
-        ],
-        (
-            style().name(),
-            i18n::style::bar_opacity(),
-            dock() && !vert(),
-            vert(),
-            i18n::style::side() == i18n::style::Side::Left,
-            [p.bg, p.text, p.line],
-            backdrop_gen,
-        ),
-    ))
+// The cache and the rasterizer must retain exactly the same shadow falloff.
+fn shadow_sigma() -> f32 { sc(5).max(2) as f32 }
+fn shadow_extent() -> f32 { 3.6 * shadow_sigma() + 1.0 }
+
+fn bg_cache_key(size: [i32; 6], native: bool, docked: bool) -> u64 {
+    key_of((size, native, docked, sc(2), shadow_sigma().to_bits(), i18n::style::bar_opacity(), pal().bg))
 }
 
 // The DWM backdrop is live. Only the tint, rim and shadow have identical
@@ -5474,15 +4573,14 @@ fn bg_cache_key(win_w: i32, win_h: i32, pill_x: i32, pill_y: i32, pill_w: i32, p
 // column so magnification can resize the pill without rebuilding its pixels.
 fn paint_static_layer(pxs: &mut [u32], width: i32, height: i32, x: i32, y: i32, w: i32, h: i32, docked: bool, native: bool) {
     let cap = (h + 1) / 2;
-    let pad = (3.6 * (sc(4) as f32).max(2.0) + 1.0).ceil() as i32;
+    let pad = shadow_extent().ceil() as i32;
     let left = x + cap;
     let right = x + w - cap;
     let compact = docked && left >= 0 && left < right && right <= width && width > 2 * (cap + pad) + 1;
     let (stride, origin, span) = if compact {
         (2 * (cap + pad) + 1, pad, 2 * cap + 1)
     } else { (width, x, w) };
-    let key = bg_cache_key(stride, height, origin, y, span, h, 0, 0,
-        key_of(("static", native, docked, sc(2), sc(4))));
+    let key = bg_cache_key([stride, height, origin, y, span, h], native, docked);
     GLASS_BG_CACHE.with_borrow_mut(|cache| {
         let len = stride as usize * height as usize;
         if cache.key != key || cache.pixels.len() != len {
@@ -5493,7 +4591,6 @@ fn paint_static_layer(pxs: &mut [u32], width: i32, height: i32, x: i32, y: i32, 
             }
             raster_static_layer(&mut cache.pixels, stride, height, origin, y, span, h, docked, native);
             cache.key = key;
-            cache.dark_bg = false;
         }
         if !compact {
             pxs.copy_from_slice(&cache.pixels);
@@ -5529,13 +4626,13 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
     let (rx, ry, rw, rh) = (x as f32, y as f32, w as f32, h as f32);
     pxs.fill(0);
     let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
-    let opacity = if native { 0.25 + 0.22 * opacity } else if is_dock && glass() { 0.80 * opacity } else { opacity };
-    let bg_top = if native { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.42)) } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
+    let opacity = if native { 0.25 + 0.22 * opacity } else if is_dock { 0.87 * opacity } else { opacity };
+    let bg_top = if native { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.42)) } else { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.36)) };
     let bg_bot = colorref_rgb(pal().bg);
-    let line_rgb = if native { [255.0f32; 3] } else { colorref_rgb(pal().line) };
+    let line_rgb = [255.0f32; 3];
     let sh_off_y = sc(2) as f32;
-    let sh_sigma = (sc(4) as f32).max(2.0);
-    let sh_r = 3.6 * sh_sigma + 1.0;
+    let sh_sigma = shadow_sigma();
+    let sh_r = shadow_extent();
     let (x0, x1, y0, y1) = if is_dock {
         let x0 = ((rx - sh_r).floor() as i32).clamp(0, win_w);
         let x1 = ((rx + rw + sh_r).ceil() as i32).clamp(x0, win_w);
@@ -5560,11 +4657,11 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
             let (d, nx, ny) = sdf_capsule(px_c, py, rx, ry, rw, rh);
             let cov = glass_coverage(d, nx, ny);
             let sh_a = if d <= -sh_off_y {
-                0.34
+                0.22
             } else {
                 let (d_sh, _, _) = sdf_capsule(px_c, py - sh_off_y, rx, ry, rw, rh);
                 let sh_d = d_sh.max(0.0) / sh_sigma;
-                if sh_d < 3.6 { 0.34 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
+                if sh_d < 3.6 { 0.22 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
             };
             if cov <= 0.0 && sh_a <= 0.002 {
                 continue;
@@ -5595,326 +4692,10 @@ unsafe fn paint_pargb_bg(bits: *mut u32, win_w: i32, win_h: i32, pill_x: i32, pi
         return;
     }
     let pxs = std::slice::from_raw_parts_mut(bits, (win_w * win_h) as usize);
-    let is_dock = dock() && !vert();
-    let (rx, ry, rw, rh) = (pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32);
-
-    if clear() {
-        if !is_dock {
-            pxs.fill(0x0100_0000);
-            return;
-        }
-        let key = bg_cache_key(win_w, win_h, pill_x, pill_y, pill_w, pill_h, wx, wy, 0);
-        let hit = GLASS_BG_CACHE.with_borrow(|c| {
-            if c.key == key && c.pixels.len() == pxs.len() {
-                pxs.copy_from_slice(&c.pixels);
-                true
-            } else {
-                false
-            }
-        });
-        if hit {
-            return;
-        }
-        pxs.fill(0);
-        let x0 = (rx.floor() as i32 - 1).clamp(0, win_w);
-        let x1 = ((rx + rw).ceil() as i32 + 1).clamp(x0, win_w);
-        let y0 = (ry.floor() as i32 - 1).clamp(0, win_h);
-        let y1 = ((ry + rh).ceil() as i32 + 1).clamp(y0, win_h);
-        for y in y0..y1 {
-            let py = y as f32 + 0.5;
-            let row = (y * win_w) as usize;
-            for x in x0..x1 {
-                let (d, _, _) = sdf_capsule(x as f32 + 0.5, py, rx, ry, rw, rh);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.05 {
-                    pxs[row + x as usize] = 0x0100_0000;
-                }
-            }
-        }
-        GLASS_BG_CACHE.with_borrow_mut(|c| {
-            c.key = key;
-            c.dark_bg = false;
-            c.pixels.clear();
-            c.pixels.extend_from_slice(pxs);
-        });
-        return;
-    }
-
-    // A single cached translucent foreground. Do not fall through to
-    // PrintWindow capture when compositor blur is deliberately disabled.
-    if glass() && is_dock && native_glass::lightweight() {
-        GLASS_DARK_BG.set(false);
-        GLASS_DARK_T.set(0.0);
-        paint_static_layer(pxs, win_w, win_h, pill_x, pill_y, pill_w, pill_h, true, false);
-        return;
-    }
-    let native = native_glass::active() && glass() && is_dock;
-    if native {
-        let bar = BAR.load(Relaxed) as HWND;
-        if native_glass::place_behind(bar, wx + pill_x, wy + pill_y, pill_w, pill_h) {
-            GLASS_DARK_BG.set(false);
-            GLASS_DARK_T.set(0.0);
-        } else {
-            sync_live_capture_state(bar, true);
-        }
-    }
-    let native = native && native_glass::active();
-    if !glass() || native {
-        paint_static_layer(pxs, win_w, win_h, pill_x, pill_y, pill_w, pill_h, is_dock, native);
-        return;
-    }
-
-    // Style::Glass — real-time blurred desktop/window backdrop with Liquid Glass edge refraction
-    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1));
-    let (frost_alpha, capsule_alpha) = glass_layers_alpha(i18n::style::bar_opacity());
-    let frost_top = frost_alpha as f32 / 255.0;
-    let frost_bot = frost_top * 0.35;
-    let base_cap = capsule_alpha as f32 / 255.0;
-    let refract_w = (rh * 0.28).clamp(6.0, 14.0);
-    let refract_shift = sc(9) as f32;
-    let sh_off_y = sc(3) as f32;
-    let sh_sigma = (sc(5) as f32).max(2.5);
-    let fallback_bg = colorref_rgb(pal().bg);
-
-    let _ = with_blurred_wallpaper(sw, sh, |_, _, _| ());
-    let wall_gen = BLUR_WALL.with_borrow(|slot| slot.as_ref().map_or(0, |w| w.generation));
-    let pad = if is_dock { sc(14) } else { 0 };
-    let want_rect = live_capture_rect(wx, wy, win_w, win_h, pill_y, pill_h, is_dock, pad, sw, sh);
-    let bar = BAR.load(Relaxed) as HWND;
-    if !bar.is_null() && LAST_LIVE_RECT.get() != want_rect {
-        let enabled = !FULLSCREEN.load(Relaxed) && IsWindowVisible(bar) != 0;
-        update_live_capture_rect(bar, want_rect, enabled, false);
-    }
-    let live_rev = LIVE_READY.with_borrow(|r| r.as_ref().filter(|rb| !rb.blur.is_empty()).map_or(0, |rb| rb.rev));
-    if live_rev == 0 && BLUR_WALL.with_borrow(|slot| slot.as_ref().is_none_or(|w| w.pixels.is_empty())) {
-        // Until a usable frame arrives, show the actual desktop through the
-        // capsule. An opaque fallback colour looks like a frozen grey bar.
-        GLASS_DARK_BG.set(false);
-        GLASS_DARK_T.set(0.0);
-        paint_static_layer(pxs, win_w, win_h, pill_x, pill_y, pill_w, pill_h, is_dock, false);
-        return;
-    }
-    let backdrop_gen = if live_rev != 0 { key_of(("live", live_rev)) } else { wall_gen };
-    let key = bg_cache_key(win_w, win_h, pill_x, pill_y, pill_w, pill_h, wx, wy, backdrop_gen);
-    let hit = GLASS_BG_CACHE.with_borrow(|c| {
-        if c.key == key && c.pixels.len() == pxs.len() {
-            pxs.copy_from_slice(&c.pixels);
-            if GLASS_DARK_AT.get() == 0 {
-                GLASS_DARK_BG.set(c.dark_bg);
-                GLASS_DARK_T.set(if c.dark_bg { 1.0 } else { 0.0 });
-                GLASS_DARK_AT.set(now_ms());
-            } else if c.dark_bg != GLASS_DARK_BG.get() {
-                GLASS_DARK_BG.set(c.dark_bg);
-                GLASS_DARK_AT.set(now_ms());
-            }
-            true
-        } else {
-            false
-        }
-    });
-    if hit {
-        return;
-    }
-    pxs.fill(0);
-    if live_rev != 0 {
-        LIVE_READY.with_borrow(|slot| {
-            let view = slot.as_ref().filter(|rb| !rb.blur.is_empty()).map(|rb| BackdropView {
-                pixels: &rb.blur,
-                bw: rb.bw,
-                bh: rb.bh,
-                // Align pixel centers, including odd capture sizes.
-                origin_x: rb.cap_x as f32 + 0.5 * rb.cap_w as f32 / rb.bw as f32,
-                origin_y: rb.cap_y as f32 + 0.5 * rb.cap_h as f32 / rb.bh as f32,
-                scale_x: rb.bw as f32 / rb.cap_w.max(1) as f32,
-                scale_y: rb.bh as f32 / rb.cap_h.max(1) as f32,
-            });
-            paint_glass_pixels(pxs, view.as_ref(), win_w, win_h, is_dock, rx, ry, rw, rh, wx, wy, frost_top, frost_bot, base_cap, refract_w, refract_shift, sh_off_y, sh_sigma, fallback_bg);
-        });
-    } else {
-        BLUR_WALL.with_borrow(|slot| {
-            let view = slot.as_ref().filter(|w| !w.pixels.is_empty()).map(|w| BackdropView {
-                pixels: &w.pixels,
-                bw: w.bw,
-                bh: w.bh,
-                origin_x: 0.5 * sw as f32 / w.bw as f32,
-                origin_y: 0.5 * sh as f32 / w.bh as f32,
-                scale_x: w.bw as f32 / sw as f32,
-                scale_y: w.bh as f32 / sh as f32,
-            });
-            paint_glass_pixels(pxs, view.as_ref(), win_w, win_h, is_dock, rx, ry, rw, rh, wx, wy, frost_top, frost_bot, base_cap, refract_w, refract_shift, sh_off_y, sh_sigma, fallback_bg);
-        });
-    }
-    GLASS_BG_CACHE.with_borrow_mut(|c| {
-        c.key = key;
-        c.dark_bg = GLASS_DARK_BG.get();
-        c.pixels.clear();
-        c.pixels.extend_from_slice(pxs);
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_glass_pixels(
-    pxs: &mut [u32], backdrop: Option<&BackdropView<'_>>, win_w: i32, win_h: i32, is_dock: bool, rx: f32, ry: f32, rw: f32, rh: f32, wx: i32, wy: i32,
-    frost_top: f32, frost_bot: f32, base_cap: f32, refract_w: f32, refract_shift: f32, sh_off_y: f32, sh_sigma: f32, fallback_bg: [f32; 3],
-) {
-    let line = [255.0f32; 3];
-    let is_vert = vert();
-    let is_left = i18n::style::side() == i18n::style::Side::Left;
-    let is_top = at_top();
-    let glass_rad = 0.5 * rw.min(rh);
-    let mut luma_sum = 0.0f64;
-    let mut luma_cnt = 0u64;
-    let sh_r = 3.6 * sh_sigma + 1.0;
-    let (x0, x1, y0, y1) = if is_dock {
-        let x0 = ((rx - sh_r).floor() as i32).clamp(0, win_w);
-        let x1 = ((rx + rw + sh_r).ceil() as i32).clamp(x0, win_w);
-        let y0 = ((ry - sh_r).floor() as i32).clamp(0, win_h);
-        let y1 = ((ry + rh + sh_off_y + sh_r).ceil() as i32).clamp(y0, win_h);
-        (x0, x1, y0, y1)
-    } else {
-        (0, win_w, 0, win_h)
-    };
-
-    for y in y0..y1 {
-        let py = y as f32 + 0.5;
-        let vt = if is_dock { ((py - ry) / rh).clamp(0.0, 1.0) } else { (py / win_h as f32).clamp(0.0, 1.0) };
-        let frost_w = frost_top * (1.0 - vt) + frost_bot * vt;
-        let sheen = (1.0 - vt / 0.32).clamp(0.0, 1.0);
-        let sheen_add = 18.0 * sheen * sheen;
-        let row = (y * win_w) as usize;
-        // The straight span of the capsule has identical distance, normal and
-        // shadow along a scanline. Only the two end caps need the full SDF.
-        let geometry = |px_c: f32| {
-            let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, glass_rad);
-            let cov = glass_coverage(d, nx, ny);
-            let sh_a = if d <= -sh_off_y {
-                0.36
-            } else {
-                let (d_sh, _, _) = sdf_rounded_rect(px_c, py - sh_off_y, rx, ry, rw, rh, glass_rad);
-                let sh_d = d_sh.max(0.0) / sh_sigma;
-                if sh_d < 3.6 { 0.36 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
-            };
-            (d, nx, ny, cov, sh_a * (1.0 - cov))
-        };
-        let center = if is_dock { geometry(rx + rw * 0.5) } else { (-10.0, 0.0, 0.0, 1.0, 0.0) };
-        for x in x0..x1 {
-            let px_c = x as f32 + 0.5;
-            let straight = is_dock && px_c >= rx + glass_rad && px_c <= rx + rw - glass_rad;
-            let (d, nx, ny, cov, sh_a) = if straight || !is_dock { center } else { geometry(px_c) };
-            if cov <= 0.0 && sh_a <= 0.002 {
-                continue;
-            }
-            if cov <= 0.0 {
-                pxs[row + x as usize] = pack_pargb(0.0, 0.0, 0.0, sh_a);
-                continue;
-            }
-            let scr_x = wx as f32 + px_c;
-            let scr_y = wy as f32 + py;
-            let (bg, edge_lift) = if let Some(b) = backdrop {
-                if is_dock && d > -refract_w && d < 0.0 {
-                    let edge_t = (1.0 - (-d / refract_w)).clamp(0.0, 1.0);
-                    let bend = edge_t * edge_t;
-                    let shift = bend * refract_shift;
-                    let disp = bend * 0.9;
-                    let sx = scr_x - nx * shift;
-                    let sy = scr_y - ny * shift;
-                    if straight {
-                        // Only vertical displacement here. Reuse horizontal weights and
-                        // read one channel per displaced coordinate instead of three.
-                        let u = (sx - b.origin_x) * b.scale_x;
-                        let v = (sy - b.origin_y) * b.scale_y;
-                        (sample_glass_row(b, u, v, ny * disp * b.scale_y), bend * 18.0)
-                    } else {
-                        let cr = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx - nx * disp - b.origin_x) * b.scale_x, (sy - ny * disp - b.origin_y) * b.scale_y)[0];
-                        let cg = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx - b.origin_x) * b.scale_x, (sy - b.origin_y) * b.scale_y)[1];
-                        let cb = sample_bgra_bilinear(b.pixels, b.bw, b.bh, (sx + nx * disp - b.origin_x) * b.scale_x, (sy + ny * disp - b.origin_y) * b.scale_y)[2];
-                        ([cr, cg, cb], bend * 18.0)
-                    }
-                } else {
-                    let u = (scr_x - b.origin_x) * b.scale_x;
-                    let v = (scr_y - b.origin_y) * b.scale_y;
-                    (sample_bgra_bilinear(b.pixels, b.bw, b.bh, u, v), 0.0)
-                }
-            } else {
-                (fallback_bg, 0.0)
-            };
-            if cov > 0.5 {
-                luma_sum += 0.2126 * bg[0] as f64 + 0.7152 * bg[1] as f64 + 0.0722 * bg[2] as f64;
-                luma_cnt += 1;
-            }
-            let hash = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) & 0xFF;
-            let grain = (hash as f32 / 255.0 - 0.5) * 2.0;
-            let mut r = bg[0] + (252.0 - bg[0]) * frost_w + sheen_add + edge_lift + grain;
-            let mut g = bg[1] + (253.0 - bg[1]) * frost_w + sheen_add + edge_lift + grain;
-            let mut b = bg[2] + (255.0 - bg[2]) * frost_w + sheen_add + edge_lift + grain;
-
-            let rim_spec = if is_dock {
-                let rim_band = (1.0 - (d + 0.85).abs() / 1.35).clamp(0.0, 1.0);
-                if rim_band > 0.0 {
-                    let ny_top = (-ny).max(0.0);
-                    let nx_abs = nx.abs();
-                    let ny_bot = ny.max(0.0);
-                    let dir_w = (0.28
-                        + ny_top * ny_top.sqrt().sqrt() * 0.72
-                        + nx_abs * nx_abs.sqrt() * 0.48
-                        + ny_bot * ny_bot.sqrt() * 0.36)
-                        .min(1.0);
-                    let spec = rim_band * dir_w;
-                    r += (line[0] - r) * (spec * 0.90);
-                    g += (line[1] - g) * (spec * 0.90);
-                    b += (line[2] - b) * (spec * 0.90);
-                    if d > -0.85 {
-                        let outer_dark = (1.0 - d.abs() / 0.85).clamp(0.0, 1.0) * 0.22;
-                        r += (16.0 - r) * outer_dark;
-                        g += (22.0 - g) * outer_dark;
-                        b += (34.0 - b) * outer_dark;
-                    }
-                    spec
-                } else {
-                    0.0
-                }
-            } else {
-                let rim_dist = if is_vert {
-                    if is_left { (win_w - 1 - x) as f32 } else { x as f32 }
-                } else if is_top {
-                    (win_h - 1 - y) as f32
-                } else {
-                    y as f32
-                };
-                let rim = (1.0 - rim_dist / 1.4).clamp(0.0, 1.0) * 0.72;
-                r += (line[0] - r) * rim;
-                g += (line[1] - g) * rim;
-                b += (line[2] - b) * rim;
-                rim
-            };
-
-            let fg_a = base_cap.max(rim_spec * 0.92) * cov;
-            let out_a = fg_a + sh_a * (1.0 - fg_a);
-            pxs[row + x as usize] = if out_a <= 0.002 {
-                0
-            } else {
-                let s = fg_a / out_a;
-                pack_pargb(r * s, g * s, b * s, out_a)
-            };
-        }
-    }
-    let dark = if luma_cnt > 0 {
-        let avg = luma_sum / luma_cnt as f64;
-        let prev_ema = GLASS_LUMA_EMA.get();
-        let ema = if prev_ema < 0.0 { avg } else { prev_ema * 0.65 + avg * 0.35 };
-        GLASS_LUMA_EMA.set(ema);
-        glass_dark_from_luma(ema, GLASS_DARK_BG.get())
-    } else {
-        false
-    };
-    if GLASS_DARK_AT.get() == 0 {
-        GLASS_DARK_BG.set(dark);
-        GLASS_DARK_T.set(if dark { 1.0 } else { 0.0 });
-        GLASS_DARK_AT.set(now_instant_ms() as u64);
-    } else if dark != GLASS_DARK_BG.get() {
-        GLASS_DARK_BG.set(dark);
-        GLASS_DARK_AT.set(now_instant_ms() as u64);
-    }
+    let is_dock = dock();
+    let native = is_dock && native_glass::active()
+        && native_glass::place_behind(BAR.load(Relaxed) as HWND, wx + pill_x, wy + pill_y, pill_w, pill_h);
+    paint_static_layer(pxs, win_w, win_h, pill_x, pill_y, pill_w, pill_h, is_dock, native);
 }
 
 unsafe fn icon_of(h: HWND) -> HICON {
@@ -5965,10 +4746,7 @@ unsafe fn sync_dock_size(hwnd: HWND) {
         SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE | SWP_NOZORDER);
         if !LEGACY_TASKBAR {
             clip_to_work_area(hwnd, (nx, ny, nw, nh));
-        } else if !pargb_bar() {
-            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, nw + 1, nh + 1, nh, nh), 1);
         }
-        sync_live_capture_state(hwnd, true);
         InvalidateRect(hwnd, null(), 0);
     }
 }
@@ -6154,7 +4932,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 // the running-app pill stands on the edge facing the screen's border
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let pl = sc(6) + (sc(12) as f32 * ta) as i32;
-                let col = if act || att { pal().accent } else if min { mix(bar_dim(), pal().bg, 0.45) } else if clear() || glass() { bar_dim() } else { pal().dim };
+                let col = if act || att { pal().accent } else if min { mix(bar_dim(), pal().bg, 0.45) } else { bar_dim() };
                 let px = if left { sc(1) } else { cr.right - sc(4) };
                 fill(dc, RECT { left: px, top: mid - pl / 2, right: px + sc(3), bottom: mid + pl / 2 }, col, sc(3));
             }
@@ -6162,7 +4940,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     });
 
     if pargb_dc() {
-        let (c, a) = if clear() { (rgb(255, 255, 255), 95) } else if glass() { (rgb(24, 28, 36), 42) } else { (pal().line, 180) };
+        let (c, a) = (rgb(24, 28, 36), 42);
         fill_a(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, c, a, 0);
     } else {
         fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
@@ -6211,7 +4989,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         let (bx, by) = (cx - bw / 2 - sc(1), y1 + sc(SYS_VOL));
         fill(dc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, col, sc(4));
         if pargb_dc() {
-            let (ic, ia) = if clear() { (rgb(255, 255, 255), 45) } else if glass() { (rgb(242, 245, 250), 200) } else { (mix(pal().bg, pal().hover, tg), 220) };
+            let (ic, ia) = (rgb(242, 245, 250), 200);
             fill_a(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, ic, ia, sc(3));
         } else {
             fill(dc, RECT { left: bx + sc(1), top: by + sc(1), right: bx + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
@@ -6234,7 +5012,6 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 }
 
 thread_local! {
-    static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
     static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
 }
 
@@ -6243,49 +5020,6 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     v.hash(&mut h);
     h.finish() | 1 // never 0, the "empty" key
-}
-
-/// The bar's background for this size, side and style, redrawn only when one of them changes.
-unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
-    let h = cr.bottom;
-    let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
-    let (mut dc, mut bmp, k) = BG.get();
-    if k == key && !dc.is_null() {
-        return dc;
-    }
-    if dc.is_null() {
-        dc = CreateCompatibleDC(wdc);
-    }
-    if !bmp.is_null() {
-        DeleteObject(bmp);
-    }
-    bmp = CreateCompatibleBitmap(wdc, cr.right, h);
-    SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
-    BG.set((dc, bmp, key));
-    // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
-    let lit = mix(pal().bg, pal().text, 0.045);
-    if vert() {
-        fill(dc, cr, pal().bg, 0);
-    } else {
-        for y in 0..h {
-            fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
-        }
-    }
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
-    if vert() {
-        // the hairline faces the windows
-        let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
-        fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
-    }
-    let edge = if at_top() { h - 1 } else { 0 }; // the hairline faces the windows
-    if !vert() {
-        fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
-    }
-    if !at_top() && !vert() {
-        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
-    }
-    dc
 }
 
 fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
@@ -6346,7 +5080,7 @@ unsafe fn commit_pargb_frame(hwnd: HWND, dc: HDC, wr: RECT, w: i32, h: i32) -> b
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
-        LAYERED_MODE.set(1);
+        LAYERED_READY.set(true);
         ok = UpdateLayeredWindow(hwnd, null_mut(), &mut dst, &mut sz, dc, &mut src, 0, &blend, ULW_ALPHA) != 0;
     }
     LAST_ULW_OK.set(ok);
@@ -6364,9 +5098,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     if PAINTING_BAR.get() {
         return;
     }
-    if paint_dc.is_none() && !pargb_bar() {
-        return;
-    }
+
     PAINTING_BAR.set(true);
     let _paint_bar_guard = PaintBarGuard;
     let _sdc_guard = ScreenDcGuard(if paint_dc.is_none() { GetDC(null_mut()) } else { null_mut() });
@@ -6391,9 +5123,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     GetWindowRect(hwnd, &mut wr);
     let h = cr.bottom;
     if cr.right <= 0 || h <= 0 {
-        if pargb_bar() {
-            LAST_ULW_OK.set(false);
-        }
+        LAST_ULW_OK.set(false);
         return;
     }
     let (pl, pt, pr, pb) = dock_pad();
@@ -6445,26 +5175,14 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
 
     let left_dx = -wave.left_exp.round() as i32;
     let right_dx = wave.right_exp.round() as i32;
-    let (dc, bmp, old, persistent) = if pargb_bar() {
+    let dc = {
         let Some((d, bits)) = CANVAS_DIB.with_borrow_mut(|c| c.ensure(wdc, cr.right, h)) else {
             LAST_ULW_OK.set(false);
             return;
         };
         let pill_x = pl + left_dx;
         let pill_w = pw - left_dx + right_dx;
-        if glass() {
-            let (_, dark_anim) = step_glass_dark_t(GLASS_DARK_BG.get(), now_ms());
-            if dark_anim {
-                BUSY.set(true);
-            }
-        }
         paint_pargb_bg(bits, cr.right, h, pill_x, pt, pill_w, ph, wr.left, wr.top);
-        if glass() {
-            let target_t = if GLASS_DARK_BG.get() { 1.0 } else { 0.0 };
-            if (GLASS_DARK_T.get() - target_t).abs() > 0.004 {
-                BUSY.set(true);
-            }
-        }
         let mut gp: *mut GpGraphics = null_mut();
         if GdipCreateFromHDC(d, &mut gp) == 0 && !gp.is_null() {
             GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
@@ -6478,13 +5196,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
             GdipSetInterpolationMode(gp, interp);
             FRAME_GP.set((d, gp));
         }
-        (d, null_mut(), null_mut(), true)
-    } else {
-        let (d, b) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
-        let o = SelectObject(d, b);
-        // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-        BitBlt(d, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
-        (d, b, o, false)
+        d
     };
     let _frame_gp_guard = FrameGpGuard;
     SetBkMode(dc, TRANSPARENT as i32);
@@ -6587,7 +5299,13 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                 if glass_magnify() && mag_s > 0.001 {
                     let y = mid as f32 - 0.5 * isz_f - sc(2) as f32 + y_shift_f;
                     let (icon_y, size) = icon_space.fit(draw_cx_f, y, isz_f, base_isz);
-                    draw_icon_f(dc, draw_cx_f - 0.5 * size, icon_y, ic, size);
+                    if (size-base_isz).abs()<0.025 && (lift_f+y_shift_f).abs()<0.01 {
+                        // Icons outside the wave retain their cached full-quality bitmap.
+                        let side=base_isz.round() as i32;
+                        draw_icon(dc,draw_cx-side/2,icon_y.round() as i32,ic,side);
+                    } else {
+                        draw_icon_f(dc, draw_cx_f - 0.5 * size, icon_y, ic, size);
+                    }
                 } else {
                     let isz = isz_f.round() as i32;
                     let y = mid - isz / 2 - sc(2) + y_shift_f.round() as i32;
@@ -6601,13 +5319,13 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                     // macOS Dock indicator dot centered beneath the icon
                     let ds = sc(4);
                     let dot_y = oy + ph - sc(5);
-                    let dot_col = if GLASS_DARK_BG.get() { rgb(255, 255, 255) } else { rgb(28, 32, 42) };
+                    let dot_col = rgb(28, 32, 42);
                     let dot_a = if act || att { 235 } else if min { 115 } else { 195 };
                     fill_a(dc, RECT { left: draw_cx - ds / 2, top: dot_y, right: draw_cx + ds / 2, bottom: dot_y + ds }, dot_col, dot_a, ds);
                 } else {
                     let pw_ind = (sc(6) + (sc(12) as f32 * ta) as i32).min((l.bw - sc(4)).max(sc(4))); // the running-app pill stretches when its window is active
                     let py = bot - sc(4);
-                    let col = if act || att { pal().accent } else if min { mix(bar_dim(), pal().bg, 0.45) } else if clear() || glass() { bar_dim() } else { pal().dim };
+                    let col = if act || att { pal().accent } else if min { mix(bar_dim(), pal().bg, 0.45) } else { bar_dim() };
                     fill(dc, RECT { left: draw_cx - pw_ind / 2, top: py, right: draw_cx + pw_ind / 2, bottom: py + sc(3) }, col, sc(3));
                     if b.wins.len() > 1 {
                         // a second, shorter pill: more than one window behind this button
@@ -6620,13 +5338,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
 
     // a hairline between the app buttons and the tray side
     if pargb_dc() {
-        let (c, a) = if clear() {
-            (rgb(255, 255, 255), 95)
-        } else if glass() {
-            if GLASS_DARK_BG.get() { (rgb(255, 255, 255), 55) } else { (rgb(24, 28, 36), 42) }
-        } else {
-            (pal().line, 180)
-        };
+        let (c, a) = (rgb(24, 28, 36), 42);
         fill_a(dc, RECT { left: ox + l.apps.0 + right_dx - sc(5), top: mid - sc(9), right: ox + l.apps.0 + right_dx - sc(5) + 1, bottom: mid + sc(9) }, c, a, 0);
     } else {
         fill(dc, RECT { left: ox + l.apps.0 + right_dx - sc(5), top: mid - sc(9), right: ox + l.apps.0 + right_dx - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
@@ -6668,58 +5380,17 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     if tg > 0.01 || pg > 0.0 {
         fill_bar_state(dc, grp, tg, 0.0, pg, pal().bg, pal().hover, pal().hover, sc(8));
     }
-    let x_wifi = sys_x + sc(SYS_LANG);
-    SelectObject(dc, f_txt);
-    text(dc, &lang_name(), rcell(sys_x, sc(SYS_LANG)), bar_ink(), DT_CENTER);
-    net_icon(dc, ox + x_wifi + right_dx + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
-    SelectObject(dc, f_glyph);
-    let (vol, muted) = VOL.get();
-    let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
-    let xv = x_wifi + sc(SYS_WIFI);
-    text(dc, vg, rcell(xv, sc(SYS_VOL)), if muted { BAD } else { bar_ink() }, DT_CENTER);
-    let (pct, ac) = BAT.get();
-    if pct >= 0 {
-        let bat_local = xv + sc(SYS_VOL);
-        let x = ox + bat_local + right_dx;
-        let col = if ac { GOOD } else if pct <= 15 { BAD } else { bar_ink() };
-        let (bw, bh) = (icon_sc(SYS_BAT_W), icon_sc(11));
-        let by = mid - bh / 2;
-        fill(dc, RECT { left: x, top: by, right: x + bw, bottom: by + bh }, col, sc(4)); // outline
-        if pargb_dc() {
-            let (ic, ia) = if clear() { (rgb(255, 255, 255), 45) } else if glass() { (rgb(242, 245, 250), 200) } else { (mix(pal().bg, pal().hover, tg), 220) };
-            fill_a(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, ic, ia, sc(3));
-        } else {
-            fill(dc, RECT { left: x + sc(1), top: by + sc(1), right: x + bw - sc(1), bottom: by + bh - sc(1) }, mix(pal().bg, pal().hover, tg), sc(3));
-        }
-        let fw = ((bw - sc(4)) * pct / 100).max(sc(1));
-        fill(dc, RECT { left: x + sc(2), top: by + sc(2), right: x + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
-        fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
-        SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), rcell(bat_local + bw + sc(8), sc(SYS_BAT_PCT)), bar_ink(), DT_LEFT);
-    }
+    bar_readout::system(dc,tb);
 
     // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
     let cb = rcell(l.clock.0, l.clock.1 - l.clock.0);
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
-    let (tm, dt) = &*clock_texts();
-    SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, bar_ink(), DT_CENTER);
-    SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, bar_dim(), DT_CENTER);
+    bar_readout::clock(dc,cb);
     }
 
     drop(_frame_gp_guard);
-    if pargb_bar() {
-        commit_pargb_frame(hwnd, dc, wr, cr.right, h);
-    } else {
-        BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
-    }
+    commit_pargb_frame(hwnd, dc, wr, cr.right, h);
     SelectObject(dc, of);
-    if !persistent {
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
-    }
     if BUSY.get() {
         SetTimer(hwnd, 4, 10, None); // next animation frame (~64Hz+ under 15.6ms timer tick)
     } else {
@@ -7786,18 +6457,12 @@ unsafe fn recover_after_display_reset(hwnd: HWND) {
         SCALE.set(GetDeviceCaps(sdc, LOGPIXELSX as i32) as f32 / 96.0);
         ReleaseDC(null_mut(), sdc);
     }
-    GLASS_BG_CACHE.with_borrow_mut(|c| *c = GlassBgCache { key: 0, pixels: Vec::new(), dark_bg: false });
-    GLASS_LUMA_EMA.set(-1.0);
-    GLASS_DARK_AT.set(0);
-    LIVE_READY.with_borrow_mut(|r| *r = None);
-    LAST_LIVE_RECT.set((0, 0, 0, 0));
+    GLASS_BG_CACHE.with_borrow_mut(|c| *c = GlassBgCache { key: 0, pixels: Vec::new() });
     place(hwnd);
     if !FULLSCREEN.load(Relaxed) && !DESK_HIDE.load(Relaxed) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if pargb_bar() {
-            paint_bar_core(hwnd, None);
-            ValidateRect(hwnd, null());
-        }
+        paint_bar_core(hwnd, None);
+        ValidateRect(hwnd, null());
     }
 }
 
@@ -7939,18 +6604,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
-        LIVE_BG_MSG => {
-            if native_glass::active() {
-                return 0;
-            }
-            if let Some(hub) = LIVE_CAP.get() {
-                if let Some(opt_rb) = hub.0.lock().unwrap().ready.take() {
-                    LIVE_READY.with_borrow_mut(|slot| *slot = opt_rb);
-                    InvalidateRect(hwnd, null(), 0);
-                }
-            }
-        }
         performance::UPDATED => monitor::updated(hwnd),
+        WM_TIMER if wp == launcher::CACHE_TIMER => launcher::expire_cache(hwnd),
         WM_TIMER if monitor::is_timer(wp) => monitor::timer(hwnd, wp),
         WM_INPUT => {
             show_desktop::input(hwnd, lp);
@@ -7967,9 +6622,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             hide_taskbar_if_shown();
             refresh_windows();
             repaint_if_changed(hwnd, false);
-            if glass() {
-                sync_live_capture_state(hwnd, !is_task_view_or_switcher_active());
-            }
         }
         WM_TIMER => {
             hide_taskbar_if_shown();
@@ -8182,21 +6834,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DISPLAYCHANGE | 0x031E => recover_after_display_reset(hwnd),
         0x0218 if wp == 7 || wp == 18 => recover_after_display_reset(hwnd),
-        WM_SETTINGCHANGE if wp == SPI_SETDESKWALLPAPER as usize => {
-            BLUR_WALL.with_borrow_mut(|slot| *slot = None);
-            if glass() {
-                InvalidateRect(hwnd, null(), 0);
-                sync_live_capture_state(hwnd, true);
-            }
-        }
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && (!LEGACY_TASKBAR || may_fix_drift()) { place(hwnd); }
         }
-        WM_SETTINGCHANGE if glass() && dock() => {
+        WM_SETTINGCHANGE if dock() => {
             let was_native = native_glass::active();
-            native_glass::configure(native_glass::use_compositor());
+            native_glass::configure(dock() && native_glass::use_compositor());
             if was_native != native_glass::active() {
-                sync_live_capture_state(hwnd, true);
                 InvalidateRect(hwnd, null(), 0);
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -8210,21 +6854,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             overflow::finish(hwnd);
             native_taskbar::restore(std::process::id());
             native_glass::reset();
-            if let Some(hub) = LIVE_CAP.get() {
-                {
-                    let mut g = hub.0.lock().unwrap();
-                    g.quit = true;
-                    g.enabled = false;
-                }
-                hub.1.notify_all();
-            }
             CANVAS_DIB.with_borrow_mut(|c| *c = CanvasDib::empty());
             TEXT_SCRATCH.with_borrow_mut(|s| *s = TextScratch::empty());
             ICON_CACHE.with_borrow_mut(|m| m.clear());
             volhud::destroy();
             thumbs::clear_icon_cache();
-            LIVE_READY.with_borrow_mut(|r| *r = None);
-            GLASS_BG_CACHE.with_borrow_mut(|c| *c = GlassBgCache { key: 0, pixels: Vec::new(), dark_bg: false });
+            GLASS_BG_CACHE.with_borrow_mut(|c| *c = GlassBgCache { key: 0, pixels: Vec::new() });
             if LEGACY_TASKBAR {
                 let mut ab: APPBARDATA = zeroed();
                 ab.cbSize = size_of::<APPBARDATA>() as u32;
@@ -8811,12 +7446,17 @@ mod tests {
     }
 
     #[test]
-    fn glass_layers_alpha_clamps_and_scales() {
-        assert_eq!(super::glass_layers_alpha(100), (22, 242));
-        assert_eq!(super::glass_layers_alpha(0), (6, 110));
-        assert_eq!(super::glass_layers_alpha(255), (48, 248));
-        let (f40, c40) = super::glass_layers_alpha(40);
-        assert!(f40 >= 6 && f40 < 22 && c40 >= 110 && c40 < 242);
+    fn alpha_only_fallback_covers_the_body_and_preserves_transparent_padding() {
+        let (w,h)=(300,90);
+        for native in [false,true] {
+            let mut pixels=vec![0;w*h];
+            super::raster_static_layer(&mut pixels,w as i32,h as i32,20,15,260,54,true,native);
+            assert_eq!(pixels[0]>>24,0);
+            let center=pixels[42*w+150]>>24;
+            assert!((20..255).contains(&center));
+            assert_eq!(pixels[42*w+54],pixels[42*w+215]);
+            assert!(pixels[17*w+21]>>24<center);
+        }
     }
 
     #[test]
@@ -9314,67 +7954,6 @@ mod sdf_glass_magnify_tests {
     }
 
     #[test]
-    fn downsample_bgra_2x_bytes_averages_2x2_blocks() {
-        // 3x3 odd image with stride 16 (4-byte padding per row) and arbitrary alpha bytes.
-        let mut src = vec![0u8; 3 * 16];
-        let mut put = |x: usize, y: usize, b: u8, g: u8, r: u8, a: u8| {
-            let o = y * 16 + x * 4;
-            src[o..o + 4].copy_from_slice(&[b, g, r, a]);
-        };
-        put(0, 0, 30, 20, 10, 0);
-        put(1, 0, 50, 40, 30, 128);
-        put(2, 0, 200, 100, 50, 99);
-        put(0, 1, 70, 60, 50, 200);
-        put(1, 1, 90, 80, 70, 255);
-        put(2, 1, 200, 100, 50, 1);
-        put(0, 2, 80, 40, 0, 50);
-        put(1, 2, 80, 40, 0, 50);
-        put(2, 2, 20, 60, 120, 77);
-        let mut dst = Vec::new();
-        let (bw, bh) = super::downsample_bgra_2x_bytes(&src, 3, 3, 16, &mut dst);
-        assert_eq!((bw, bh), (1, 1));
-        assert_eq!(dst, vec![60, 50, 40, 255]);
-    }
-
-    #[test]
-    fn straight_edge_refraction_matches_three_bilinear_samples() {
-        let pixels: Vec<u8> = (0..9 * 5 * 4).map(|n| (n * 73) as u8).collect();
-        let b = super::BackdropView {
-            pixels: &pixels, bw: 9, bh: 5, origin_x: 0.0, origin_y: 0.0, scale_x: 0.25, scale_y: 0.25,
-        };
-        for (u, v, dy) in [(-1.0, 0.1, -0.3), (4.25, 2.6, 0.2), (8.5, 4.0, 0.4)] {
-            let got = super::sample_glass_row(&b, u, v, dy);
-            for (c, y) in [v - dy, v, v + dy].into_iter().enumerate() {
-                let expected = super::sample_bgra_bilinear(&pixels, 9, 5, u, y)[c];
-                assert!((got[c] - expected).abs() < 0.001);
-            }
-        }
-    }
-
-    #[test]
-    fn live_blur_keeps_the_screen_space_soft_edge() {
-        // A black-to-white step. Compare the reconstructed profile at screen
-        // pixel centers, including the tails, against the half-size filter.
-        let (w, h) = (96, 24);
-        let mut strip = vec![255; w * h * 4];
-        for row in strip.chunks_exact_mut(w * 4) {
-            for px in row[..w * 2].chunks_exact_mut(4) {
-                px[..3].fill(0);
-            }
-        }
-        let reference = super::box_blur_rgba(&strip, w, h, 5);
-        let (mut small, mut out, mut tmp) = (vec![], vec![], vec![]);
-        let size = super::blur_live_strip(&strip, w, h, &mut small, &mut out, &mut tmp);
-        assert_eq!(size, (48, 12));
-        for x in 0..192 {
-            let px = x as f32 + 0.5;
-            let old = super::sample_bgra_bilinear(&reference, 96, 24, px * 0.5 - 0.5, 6.0)[0];
-            let new = super::sample_bgra_bilinear(&out, 48, 12, px * 0.25 - 0.5, 3.0)[0];
-            assert!((old - new).abs() <= 6.0, "x={x}, old={old}, new={new}");
-        }
-    }
-
-    #[test]
     fn box_blur_rgba_into_matches_box_blur_rgba() {
         let mut src = vec![0u8; 24 * 10 * 4];
         for (i, b) in src.iter_mut().enumerate() {
@@ -9452,114 +8031,6 @@ mod sdf_glass_magnify_tests {
     }
 
     #[test]
-    fn glass_dark_from_luma_uses_hysteresis() {
-        assert!(super::glass_dark_from_luma(127.0, false));
-        assert!(!super::glass_dark_from_luma(128.0, false));
-        assert!(!super::glass_dark_from_luma(150.0, false));
-        assert!(super::glass_dark_from_luma(150.0, true));
-        assert!(super::glass_dark_from_luma(161.9, true));
-        assert!(!super::glass_dark_from_luma(162.0, true));
-    }
-
-    #[test]
-    fn paint_glass_pixels_samples_live_strip_and_skips_padding() {
-        // Window is 260x100 with generous transparent padding around pill [40..220] x [30..78].
-        let (win_w, win_h) = (260, 100);
-        let mut pxs = vec![0u32; (win_w * win_h) as usize];
-        // Bright backdrop strip anchored at screen (500, 900)
-        let light_strip = vec![240u8; 40 * 20 * 4];
-        let light_view = super::BackdropView {
-            pixels: &light_strip,
-            bw: 40,
-            bh: 20,
-            origin_x: 500.0,
-            origin_y: 900.0,
-            scale_x: 40.0 / 280.0,
-            scale_y: 20.0 / 80.0,
-        };
-        super::GLASS_LUMA_EMA.set(-1.0);
-        super::GLASS_DARK_BG.set(false);
-        super::paint_glass_pixels(&mut pxs, Some(&light_view), win_w, win_h, true, 40.0, 30.0, 180.0, 48.0, 500, 880, 0.08, 0.03, 0.9, 10.0, 8.0, 3.0, 5.0, [228.0, 236.0, 246.0]);
-        assert!(!super::glass_dark_from_luma(240.0, false));
-        assert!(!super::GLASS_DARK_BG.get());
-        // Top padding row (y = 2) and side margin (x = 5) remain untouched 0
-        assert_eq!(pxs[2 * win_w as usize + 100], 0);
-        assert_eq!(pxs[50 * win_w as usize + 5], 0);
-        // Center of pill has non-zero alpha and bright RGB
-        let mid = pxs[54 * win_w as usize + 130];
-        assert!((mid >> 24) > 200);
-
-        // Dark backdrop strip switches GLASS_DARK_BG to true (reset EMA so single-frame test sees dark strip cleanly)
-        let mut dark_strip = vec![0u8; 40 * 20 * 4];
-        for px in dark_strip.chunks_exact_mut(4) {
-            px.copy_from_slice(&[35, 25, 20, 255]);
-        }
-        let dark_view = super::BackdropView {
-            pixels: &dark_strip,
-            ..light_view
-        };
-        pxs.fill(0);
-        super::GLASS_LUMA_EMA.set(-1.0);
-        super::paint_glass_pixels(&mut pxs, Some(&dark_view), win_w, win_h, true, 40.0, 30.0, 180.0, 48.0, 500, 880, 0.08, 0.03, 0.9, 10.0, 8.0, 3.0, 5.0, [228.0, 236.0, 246.0]);
-        assert!(super::GLASS_DARK_BG.get());
-    }
-
-    #[test]
-    fn step_glass_dark_t_interpolates_smoothly() {
-        super::GLASS_DARK_T.set(0.0);
-        super::GLASS_DARK_AT.set(1000);
-        let (t1, anim1) = super::step_glass_dark_t(true, 1040);
-        assert!(anim1 && t1 > 0.24 && t1 < 0.26, "t1={t1}");
-        let (t2, anim2) = super::step_glass_dark_t(true, 1250);
-        assert!(anim2 && t2 > 0.55 && t2 < 0.58, "t2={t2}");
-        let (t3, anim3) = super::step_glass_dark_t(true, 1400);
-        assert!((t3 <= 1.0) && t3 > t2);
-        if anim3 {
-            let (t4, anim4) = super::step_glass_dark_t(true, 1600);
-            assert!(!anim4 && (t4 - 1.0).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn live_cap_wait_ms_paces_active_overlap_and_idle() {
-        assert_eq!(super::live_cap_wait_ms(true, true), 45);
-        assert_eq!(super::live_cap_wait_ms(false, true), 45);
-        assert_eq!(super::live_cap_wait_ms(true, false), 360);
-        assert_eq!(super::live_cap_wait_ms(false, false), 500);
-    }
-
-    #[test]
-    fn sentinel_accepts_pure_black_window_and_skips_untouched_strip() {
-        use windows_sys::Win32::Foundation::RECT;
-        let vis = RECT { left: 0, top: 0, right: 16, bottom: 8 };
-        let mut down = vec![123u8; 8 * 4 * 4];
-        let untouched = vec![super::PRINT_SENTINEL; 16 * 8];
-        assert!(!super::composite_window_into_strip_with_sentinel(&untouched, 16, 8, 0, 0, vis, 0, 0, 8, 4, &mut down, super::PRINT_SENTINEL));
-        assert_eq!(&down[0..4], &[123, 123, 123, 123]);
-
-        // Pure black RGB(0,0,0) must NOT be misclassified as blank under PRINT_SENTINEL
-        let pure_black = vec![0xFF00_0000u32; 16 * 8];
-        assert!(super::composite_window_into_strip_with_sentinel(&pure_black, 16, 8, 0, 0, vis, 0, 0, 8, 4, &mut down, super::PRINT_SENTINEL));
-        assert_eq!(&down[0..4], &[0, 0, 0, 255]);
-        let zero_black = vec![0u32; 16 * 8];
-        assert!(super::composite_window_into_strip_with_sentinel(&zero_black, 16, 8, 0, 0, vis, 0, 0, 8, 4, &mut down, super::PRINT_SENTINEL));
-        assert_eq!(&down[0..4], &[0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn blend_bgra_ema_smooths_and_converges() {
-        let mut prev = vec![0u8, 100, 200, 255];
-        let next = vec![100u8, 200, 0, 255];
-        super::blend_bgra_ema(&mut prev, &next, 6, 10);
-        assert_eq!(prev, vec![60, 160, 80, 255]);
-        super::blend_bgra_ema(&mut prev, &next, 6, 10);
-        assert_eq!(prev, vec![84, 184, 32, 255]);
-        let diff_size = vec![10u8, 20];
-        super::blend_bgra_ema(&mut prev, &diff_size, 6, 10);
-        assert_eq!(prev, diff_size);
-    }
-
-    #[test]
     fn pointer_over_bar_respects_dock_horizontal_bounds() {
         use super::pointer_over_bar;
         // Bottom floating dock at x=[460..1460], h=48, gap=6 on 1920x1080 screen
@@ -9571,97 +8042,6 @@ mod sdf_glass_magnify_tests {
         assert!(!pointer_over_bar(2050, 1079, 1920, 1080, false, false, false, true, 460, 1000, 48, 6, 0.0));
         // Full-width bottom bar holds across width while visible
         assert!(pointer_over_bar(100, 1050, 1920, 1080, false, false, false, false, 0, 1920, 40, 0, 1.0));
-    }
-
-    #[test]
-    fn print_window_composites_overlapping_window_over_wall_and_skips_blank() {
-        use std::mem::zeroed;
-        use std::ptr::null_mut;
-        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-        use windows_sys::Win32::Graphics::Gdi::*;
-        use windows_sys::Win32::Storage::Xps::PrintWindow;
-        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        unsafe extern "system" fn pw_test_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-            match msg {
-                WM_ERASEBKGND | 0x0318 /* WM_PRINTCLIENT */ => {
-                    let mut cr: RECT = zeroed();
-                    GetClientRect(h, &mut cr);
-                    let br = CreateSolidBrush(0x00CC_8833);
-                    FillRect(wp as HDC, &cr, br);
-                    DeleteObject(br as _);
-                    1
-                }
-                WM_PAINT => {
-                    let mut ps: PAINTSTRUCT = zeroed();
-                    let hdc = BeginPaint(h, &mut ps);
-                    let mut cr: RECT = zeroed();
-                    GetClientRect(h, &mut cr);
-                    let br = CreateSolidBrush(0x00CC_8833);
-                    FillRect(hdc, &cr, br);
-                    DeleteObject(br as _);
-                    EndPaint(h, &ps);
-                    0
-                }
-                _ => DefWindowProcW(h, msg, wp, lp),
-            }
-        }
-        unsafe {
-            let hi = GetModuleHandleW(std::ptr::null());
-            let cls = super::wide("topbar_pw_test");
-            let br = CreateSolidBrush(0x00CC_8833); // COLORREF: R=0x33(51), G=0x88(136), B=0xCC(204)
-            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(pw_test_proc), hInstance: hi, hbrBackground: br, lpszClassName: cls.as_ptr(), ..zeroed() });
-            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls.as_ptr(), std::ptr::null(), WS_POPUP, 140, 140, 80, 60, null_mut(), null_mut(), hi, null_mut());
-            assert!(!hwnd.is_null());
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            UpdateWindow(hwnd);
-            let wdc = GetDC(hwnd);
-            let fr = RECT { left: 0, top: 0, right: 80, bottom: 60 };
-            FillRect(wdc, &fr, br);
-            ReleaseDC(hwnd, wdc);
-
-            let mut dib = super::PrintDib::empty();
-            let (dc, bits) = dib.ensure(80, 60).expect("PrintDib");
-            let mut ok = PrintWindow(hwnd, dc, 2);
-            if ok == 0 || (*bits.add(30 * 80 + 40) & 0x00FF_FFFF) == 0 {
-                // Locked / non-composited desktop session yields opaque black from DWM PW_RENDERFULLCONTENT; fall back to WM_PRINT.
-                ok = PrintWindow(hwnd, dc, 0);
-            }
-            assert_ne!(ok, 0, "PrintWindow failed");
-            let win_pxs = std::slice::from_raw_parts(bits, 80 * 60);
-
-            // Blue-ish wallpaper base covering a wider strip (100..260 x 140..200) -> 80x30 half-res
-            let mut wall_px = vec![0u8; 80 * 30 * 4];
-            for px in wall_px.chunks_exact_mut(4) {
-                px.copy_from_slice(&[20, 220, 40, 255]); // green wallpaper [B=20, G=220, R=40]
-            }
-            let wall = super::WallRaw { sw: 160, sh: 60, bw: 80, bh: 30, pixels: wall_px };
-            // Strip anchored at (100, 140) 160x60; shift wall mapping check with direct fill_strip_from_wall
-            let mut down = Vec::new();
-            super::fill_strip_from_wall(Some(&wall), 100, 140, 160, 60, 80, 30, &mut down);
-            let vis = RECT { left: 140, top: 140, right: 220, bottom: 200 };
-            let did = super::composite_window_into_strip(win_pxs, 80, 60, 140, 140, vis, 100, 140, 80, 30, &mut down);
-            assert!(did);
-
-            // Left wing outside window (x=110 -> dx=5) stays wallpaper green; center inside window (x=180 -> dx=40) gets PrintWindow cyan [204,136,51]
-            let wing_off = (15 * 80 + 5) * 4;
-            let mid_off = (15 * 80 + 40) * 4;
-            let wing = &down[wing_off..wing_off + 4];
-            let mid = &down[mid_off..mid_off + 4];
-            println!("PrintWindow composite wing={wing:?}, mid={mid:?}");
-            assert_eq!(wing, &[20, 220, 40, 255]);
-            assert_eq!(mid, &[204, 136, 51, 255]);
-
-            // All-zero failed PrintWindow buffer must be skipped and preserve wallpaper
-            let blank = vec![0u32; 80 * 60];
-            super::fill_strip_from_wall(Some(&wall), 100, 140, 160, 60, 80, 30, &mut down);
-            assert!(!super::composite_window_into_strip(&blank, 80, 60, 140, 140, vis, 100, 140, 80, 30, &mut down));
-            assert_eq!(&down[mid_off..mid_off + 4], &[20, 220, 40, 255]);
-
-            DestroyWindow(hwnd);
-            UnregisterClassW(cls.as_ptr(), hi);
-            DeleteObject(br as _);
-        }
     }
 
     #[test]

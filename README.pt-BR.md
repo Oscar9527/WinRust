@@ -1,12 +1,12 @@
-# WinRust Dock · versão estável v1.0.22 · candidata v1.2.0
+# WinRust Dock · versão estável v1.0.22 · candidata v1.2.1
 
 Pressione Win para abrir o menu do WinRust no centro da tela. Digite o nome de um aplicativo para pesquisar ou clique com o botão direito para fixar ou desafixar. F5 atualiza a lista. O Dock e o menu usam um único tema claro de vidro fosco. Win+S abre a pesquisa do Windows.
 
-**Win+D (candidata 1.2.0)**. Se nenhuma janela mudar, o Dock tenta mostrar a área de trabalho mais uma vez. A detecção de Win+D em segundo plano vem ativada no Windows 11 e pode ser ativada nas configurações do Windows 10. O Dock não registra o texto digitado.
+**Win+D (candidata 1.2.1)**. Se nenhuma janela mudar, o Dock tenta mostrar a área de trabalho mais uma vez. A detecção de Win+D em segundo plano vem ativada no Windows 11 e pode ser ativada nas configurações do Windows 10. O Dock não registra o texto digitado.
 
 Windows 10 / 11 · x64
 
-**Desempenho**. O Dock principal exibe o uso de CPU, GPU e memória e as temperaturas disponíveis a cada 2 segundos. Clique nos valores para ver o último minuto e na GPU para trocar de placa. Desative pelo botão direito e reative nas opções de botões da barra. Um traço indica dados indisponíveis. A medição da temperatura da CPU começa automaticamente. Em **Sensores**, é possível parar ou tentar novamente. Os widgets separados de CPU e RAM foram removidos. Somente o leitor pede autorização de administrador para carregar o driver assinado HAWK. Ele para quando você desativa o monitor ou sai do Dock.
+**Desempenho**. Em **Configurações do Dock → Desempenho**, escolha uso, temperatura e potência da CPU e da GPU, uso e quantidade de memória em uso e potência de descarga da bateria. Atualize a cada 1, 2 ou 5 segundos. Clique nas leituras para ver o histórico de um minuto ou na linha da GPU para trocar de placa. Um traço indica dados indisponíveis. As potências medem componentes diferentes e não devem ser somadas. O sensor da CPU pode pedir autorização de administrador para carregar o driver HAWK assinado. A potência da GPU exige um driver compatível da NVIDIA ou AMD.
 
 Dock independente para abrir aplicativos e alternar janelas. O Explorer continua gerenciando a área de trabalho. Ao sair do Dock, a barra de tarefas volta a aparecer. Para mostrar as duas barras, use “Posição e tamanho”. O instalador remove a instalação anterior do Dock e ativa o início automático. A versão portátil preserva a configuração de inicialização.
 

@@ -24,7 +24,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::FILE_SHARE_READ,
     System::{
         Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
+            UnmapViewOfFile,
         },
         SystemInformation::GetTickCount,
         Threading::{CreateEventW, GetExitCodeProcess, INFINITE, SetEvent, WaitForSingleObject},
@@ -53,7 +54,7 @@ pub(crate) fn bundled() -> bool {
 }
 
 // Local to one logon session. The helper accepts only sample/stop. See
-// tools/cpu-sensor/CpuSensor.cs for the other end of this 16-byte layout.
+// tools/cpu-sensor/CpuSensor.cs for the other end of this 24-byte layout.
 struct Channel {
     _mapping: OwnedHandle,
     event: OwnedHandle,
@@ -81,19 +82,15 @@ impl Channel {
                 ptr::null(),
                 PAGE_READWRITE,
                 0,
-                16,
+                24,
                 wide(&name).as_ptr(),
             ))?;
             let event = unique_handle(CreateEventW(ptr::null(), 0, 0, wide(&format!("{name}.tick")).as_ptr()))?;
-            let view = MapViewOfFile(mapping.as_raw_handle(), FILE_MAP_WRITE, 0, 0, 16);
+            let view = MapViewOfFile(mapping.as_raw_handle(), FILE_MAP_WRITE, 0, 0, 24);
             if view.Value.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let channel = Self {
-                _mapping: mapping,
-                event,
-                view,
-            };
+            let channel = Self { _mapping: mapping, event, view };
             channel.enabled().store(1, Ordering::Release);
             channel.request();
             Ok(channel)
@@ -113,6 +110,9 @@ impl Channel {
     fn sample(&self) -> u64 {
         unsafe { (*self.view.Value.byte_add(8).cast::<AtomicU64>()).load(Ordering::Acquire) }
     }
+    fn power_sample(&self) -> u64 {
+        unsafe { (*self.view.Value.byte_add(16).cast::<AtomicU64>()).load(Ordering::Acquire) }
+    }
 }
 
 impl Drop for Channel {
@@ -126,10 +126,18 @@ impl Drop for Channel {
 }
 
 fn decode(sample: u64, now: u32) -> Option<f32> {
+    decode_range(sample, now, 100..=12500)
+}
+
+fn decode_range(sample: u64, now: u32, range: std::ops::RangeInclusive<u32>) -> Option<f32> {
     let timestamp = (sample >> 32) as u32;
     let value = sample as u32;
-    (now.wrapping_sub(timestamp) < super::STALE.as_millis() as u32 && (100..=12500).contains(&value))
+    (now.wrapping_sub(timestamp) < super::max_age().as_millis() as u32 && range.contains(&value))
         .then_some(value as f32 / 100.0)
+}
+
+fn decode_power(sample: u64, now: u32) -> Option<f32> {
+    decode_range(sample, now, 1..=200000)
 }
 
 struct Reader {
@@ -162,31 +170,38 @@ impl State {
         }
     }
 
-    fn update(&mut self) -> Option<f32> {
-        let reader = self.reader.as_ref()?;
+    fn update(&mut self) -> (Option<f32>, Option<f32>) {
+        let Some(reader) = self.reader.as_ref() else { return (None, None) };
         match reader.finished.try_recv() {
             Err(mpsc::TryRecvError::Empty) => (),
             result => {
                 self.status = result.unwrap_or(Status::Failed);
                 self.reader = None;
-                return None;
+                return (None, None);
             }
         }
         let sample = reader.channel.sample();
-        let value = decode(sample, unsafe { GetTickCount() });
-        self.status = if value.is_some() {
+        let power_sample = reader.channel.power_sample();
+        let now = unsafe { GetTickCount() };
+        let value = decode(sample, now);
+        let power = decode_power(power_sample, now);
+        self.status = if value.is_some() || power.is_some() {
             Status::Active
-        } else if sample == 0 && reader.started.elapsed() < Duration::from_secs(30) {
+        } else if sample == 0 && power_sample == 0 && reader.started.elapsed() < Duration::from_secs(30) {
             Status::Starting
         } else {
             Status::NoSensor
         };
-        value
+        (value, power)
     }
 }
 
 pub(crate) fn reading() -> Option<f32> {
-    STATE.with_borrow_mut(State::update)
+    STATE.with_borrow_mut(|state| state.update().0)
+}
+
+pub(crate) fn power_watts() -> Option<f32> {
+    STATE.with_borrow_mut(|state| state.update().1)
 }
 
 pub(crate) fn status() -> Status {
@@ -242,17 +257,11 @@ fn start() -> io::Result<Reader> {
     let id = session_id()?;
     let channel = Channel::new(&id)?;
     let (tx, finished) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("CPU sensor launcher".into())
-        .spawn(move || {
-            let status = launch(&id).unwrap_or(Status::Failed);
-            let _ = tx.send(status);
-        })?;
-    Ok(Reader {
-        channel,
-        finished,
-        started: Instant::now(),
-    })
+    std::thread::Builder::new().name("CPU sensor launcher".into()).spawn(move || {
+        let status = launch(&id).unwrap_or(Status::Failed);
+        let _ = tx.send(status);
+    })?;
+    Ok(Reader { channel, finished, started: Instant::now() })
 }
 
 fn session_id() -> io::Result<String> {
@@ -342,9 +351,42 @@ mod tests {
             assert_eq!(decode(packet(5, value), 5), None);
         }
         assert_eq!(decode(packet(u32::MAX - 500, 4310), 200), Some(43.1));
-        assert_eq!(decode(packet(u32::MAX - 500, 4310), 5600), None);
-        assert_eq!(decode(packet(500, 4321), 6500), None);
-        assert_eq!(decode(packet(500, 4321), 6499), Some(43.21));
+        let ttl = super::super::max_age().as_millis() as u32;
+        assert_eq!(decode(packet(u32::MAX - 500, 4310), ttl), None);
+        assert_eq!(decode(packet(500, 4321), 500 + ttl), None);
+        assert_eq!(decode(packet(500, 4321), 499 + ttl), Some(43.21));
+    }
+
+    #[test]
+    fn power_is_independently_bounded_and_expires() {
+        assert_eq!(decode_power(packet(1, 6525), 3), Some(65.25));
+        assert_eq!(decode_power(packet(1, 200000), 3), Some(2000.0));
+        for value in [0, 200001, u32::MAX] {
+            assert_eq!(decode_power(packet(5, value), 5), None);
+        }
+        assert_eq!(decode_power(packet(u32::MAX - 500, 1), 200), Some(0.01));
+        assert_eq!(decode_power(packet(500, 6525), 500 + super::super::max_age().as_millis() as u32), None);
+    }
+
+    #[test]
+    fn power_and_temperature_have_independent_freshness() {
+        let (_tx, finished) = mpsc::channel();
+        let channel = Channel::new(&session_id().unwrap()).unwrap();
+        let power = unsafe { &*channel.view.Value.byte_add(16).cast::<AtomicU64>() };
+        let now = unsafe { GetTickCount() };
+        power.store(packet(now, 6525), Ordering::Release);
+        STATE.set(State {
+            reader: Some(Reader { channel, finished, started: Instant::now() }),
+            status: Status::Starting,
+        });
+        assert_eq!(reading(), None);
+        assert_eq!(power_watts(), Some(65.25));
+        assert_eq!(status(), Status::Active);
+        let stale = now.wrapping_sub(super::super::max_age().as_millis() as u32 + 100);
+        power.store(packet(stale, 6525), Ordering::Release);
+        assert_eq!(power_watts(), None);
+        assert_eq!(status(), Status::NoSensor);
+        stop();
     }
 
     #[test]
@@ -354,17 +396,10 @@ mod tests {
         let data = unsafe { &*channel.view.Value.byte_add(8).cast::<AtomicU64>() };
         data.store(packet(unsafe { GetTickCount() }, 5525), Ordering::Release);
         STATE.set(State {
-            reader: Some(Reader {
-                channel,
-                finished,
-                started: Instant::now(),
-            }),
+            reader: Some(Reader { channel, finished, started: Instant::now() }),
             status: Status::Starting,
         });
-        let view = super::super::View {
-            cpu_temp: Some(38.0),
-            ..Default::default()
-        };
+        let view = super::super::View { cpu_temp: Some(38.0), ..Default::default() };
         assert_eq!(view.temperature(), Some(55.25));
         assert_eq!(status(), Status::Active);
         let stale = unsafe { GetTickCount() }.wrapping_sub(6100);
@@ -381,13 +416,7 @@ mod tests {
         let mut state = State::default();
         let (tx, finished) = mpsc::channel();
         let channel = Channel::new(&session_id().unwrap()).unwrap();
-        state.begin(true, || {
-            Ok(Reader {
-                channel,
-                finished,
-                started: Instant::now(),
-            })
-        });
+        state.begin(true, || Ok(Reader { channel, finished, started: Instant::now() }));
         assert_eq!(state.status, Status::Starting);
         state.begin(true, || panic!("duplicate startup"));
         tx.send(Status::Cancelled).unwrap();
@@ -417,11 +446,7 @@ mod tests {
             let (tx, finished) = mpsc::channel();
             let channel = Channel::new(&session_id().unwrap()).unwrap();
             STATE.set(State {
-                reader: Some(Reader {
-                    channel,
-                    finished,
-                    started: Instant::now(),
-                }),
+                reader: Some(Reader { channel, finished, started: Instant::now() }),
                 status: Status::Starting,
             });
             assert_eq!(status(), Status::Starting);
@@ -468,11 +493,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(result.success());
-        let mut child = Command::new(&exe)
-            .arg(std::process::id().to_string())
-            .arg(&id)
-            .spawn()
-            .unwrap();
+        let mut child = Command::new(&exe).arg(std::process::id().to_string()).arg(&id).spawn().unwrap();
         let wait_for_sample = |previous| {
             let end = Instant::now() + Duration::from_secs(5);
             while channel.sample() == previous && Instant::now() < end {
@@ -481,10 +502,12 @@ mod tests {
             channel.sample()
         };
         let first = wait_for_sample(0);
+        let first_power = channel.power_sample();
         std::thread::sleep(Duration::from_millis(2200));
         let paused = channel.sample();
         channel.request();
         let next = wait_for_sample(first);
+        let next_power = channel.power_sample();
         drop(channel);
         let end = Instant::now() + Duration::from_secs(5);
         while child.try_wait().unwrap().is_none() && Instant::now() < end {
@@ -501,5 +524,7 @@ mod tests {
         assert_eq!(first, paused, "unrequested poll while hidden");
         assert_ne!(next, first);
         assert_eq!(decode(next, unsafe { GetTickCount() }), Some(51.75));
+        assert_ne!(first_power, next_power);
+        assert_eq!(decode_power(next_power, unsafe { GetTickCount() }), Some(65.25));
     }
 }

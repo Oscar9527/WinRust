@@ -67,17 +67,10 @@ impl HudDib {
     }
 }
 
-struct HudBackdrop {
-    bw: i32,
-    bh: i32,
-    blur: Vec<u8>,
-}
-
 thread_local! {
     static VOLHUD_HW: Cell<HWND> = const { Cell::new(null_mut()) };
     static VOL_DIB: RefCell<HudDib> = const { RefCell::new(HudDib::empty()) };
-    static VOL_BG: RefCell<Option<HudBackdrop>> = const { RefCell::new(None) };
-    static VOL_DARK: Cell<bool> = const { Cell::new(true) };
+    static VOL_BG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static VOL_VAL: Cell<i32> = const { Cell::new(0) };
     static VOL_MUTED: Cell<bool> = const { Cell::new(false) };
     static VOL_PHASE: Cell<Phase> = const { Cell::new(Phase::Hidden) };
@@ -117,212 +110,10 @@ unsafe fn current_hud_rect() -> (i32, i32, i32, i32, i32, i32) {
     (x, y, w, h, inner, pad)
 }
 
-fn colorref_luma(c: u32) -> f64 {
-    let [r, g, b] = colorref_rgb(c);
-    0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64
-}
-
-unsafe fn capture_hud_backdrop(fx: i32, fy: i32, fw: i32, fh: i32) {
-    if !(glass() || clear()) || fw <= 0 || fh <= 0 {
-        VOL_BG.with_borrow_mut(|b| *b = None);
-        VOL_DARK.set(colorref_luma(pal().bg) < 128.0);
-        return;
-    }
-    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1));
-    let _ = with_blurred_wallpaper(sw, sh, |_, _, _| ());
-    let bw = (fw / 2).max(1) as usize;
-    let bh = (fh / 2).max(1) as usize;
-    let mut down = Vec::new();
-    {
-        let wall = WALL_RAW.lock().unwrap().clone();
-        fill_strip_from_wall(wall.as_deref(), fx, fy, fw, fh, bw, bh, &mut down);
-    }
-    if glass() {
-        let windows = collect_overlapping_windows(fx, fy, fw, fh);
-        let mut pdc: HDC = null_mut();
-        let mut pbmp: HBITMAP = null_mut();
-        let mut pold: HGDIOBJ = null_mut();
-        let (mut pw_w, mut pw_h) = (0, 0);
-        let mut pbits: *mut u32 = null_mut();
-        for (w, wr, fr) in windows.into_iter().take(3) {
-            let ww = wr.right - wr.left;
-            let wh = wr.bottom - wr.top;
-            if ww <= 0 || wh <= 0 || ww > 8192 || wh > 8192 {
-                continue;
-            }
-            if pdc.is_null() || pw_w != ww || pw_h != wh {
-                if !pdc.is_null() {
-                    SelectObject(pdc, pold);
-                    DeleteObject(pbmp as _);
-                    DeleteDC(pdc);
-                    pdc = null_mut();
-                }
-                if let Some((dc, bmp, old, bits)) = create_pargb_dib(null_mut(), ww, wh) {
-                    pdc = dc;
-                    pbmp = bmp;
-                    pold = old;
-                    pbits = bits;
-                    pw_w = ww;
-                    pw_h = wh;
-                } else {
-                    continue;
-                }
-            }
-            let y0 = (fr.top.max(fy) - wr.top).clamp(0, wh);
-            let y1 = (fr.bottom.min(fy + fh) - wr.top).clamp(y0, wh);
-            if y1 > y0 {
-                std::ptr::write_bytes(pbits.add((y0 * ww) as usize), 0, ((y1 - y0) * ww) as usize);
-            }
-            if windows_sys::Win32::Storage::Xps::PrintWindow(w, pdc, 2) == 0 {
-                continue;
-            }
-            let win_pxs = std::slice::from_raw_parts(pbits, (ww * wh) as usize);
-            let _ = composite_window_into_strip(win_pxs, ww, wh, wr.left, wr.top, fr, fx, fy, bw, bh, &mut down);
-        }
-        if !pdc.is_null() {
-            SelectObject(pdc, pold);
-            DeleteObject(pbmp as _);
-            DeleteDC(pdc);
-        }
-    }
-    let mut blur = Vec::new();
-    let mut tmp = Vec::new();
-    box_blur_rgba_into(&down, bw, bh, 14, &mut blur, &mut tmp);
-    boost_vibrancy_bgra(&mut blur, 1.35, 0.0);
-    let mut luma_sum = 0.0f64;
-    let mut luma_cnt = 0usize;
-    for px in blur.chunks_exact(4).step_by(2) {
-        luma_sum += 0.2126 * px[2] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[0] as f64;
-        luma_cnt += 1;
-    }
-    let avg_luma = if luma_cnt > 0 { luma_sum / luma_cnt as f64 } else { 200.0 };
-    VOL_DARK.set(avg_luma < 148.0);
-    VOL_BG.with_borrow_mut(|slot| {
-        *slot = Some(HudBackdrop { bw: bw as i32, bh: bh as i32, blur });
-    });
-}
-
-unsafe fn paint_hud_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32, inner: i32, glass_mode: bool, dark: bool) {
-    if bits.is_null() || win_w <= 0 || win_h <= 0 {
-        return;
-    }
-    let pxs = std::slice::from_raw_parts_mut(bits, (win_w * win_h) as usize);
-    pxs.fill(0);
-    let (rx, ry, rw, rh) = (pad as f32, pad as f32, inner as f32, inner as f32);
-    let rad = sc(HUD_RAD) as f32;
-    let sh_off_y = sc(6) as f32;
-    let sh_sigma = (sc(8) as f32).max(2.5);
-    let sh_peak = if dark { 0.42 } else { 0.24 };
-    let body_alpha = if glass_mode {
-        if dark { 0.80 } else { 0.84 }
-    } else {
-        0.92
-    };
-    let refract_w = (sc(12) as f32).min(rad * 0.65);
-    let refract_shift = sc(5) as f32;
-    let fallback_bg = if glass_mode {
-        if dark { [24.0f32, 32.0, 44.0] } else { [240.0f32, 245.0, 252.0] }
-    } else {
-        colorref_rgb(pal().bg)
-    };
-    let solid_line = colorref_rgb(pal().line);
-
-    VOL_BG.with_borrow(|bg_slot| {
-        let bg = if glass_mode { bg_slot.as_ref().filter(|b| !b.blur.is_empty()) } else { None };
-        for y in 0..win_h {
-            let py = y as f32 + 0.5;
-            let vt = ((py - ry) / rh).clamp(0.0, 1.0);
-            let frost_w = if dark {
-                0.28 * (1.0 - vt) + 0.38 * vt
-            } else {
-                0.42 * (1.0 - vt) + 0.50 * vt
-            };
-            let sheen = (1.0 - vt / 0.30).clamp(0.0, 1.0);
-            let sheen_add = if dark { 15.0 * sheen * sheen } else { 10.0 * sheen * sheen };
-            let row = (y * win_w) as usize;
-            for x in 0..win_w {
-                let px_c = x as f32 + 0.5;
-                let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let sh_a = if d <= -sh_off_y {
-                    sh_peak
-                } else {
-                    let (d_sh, _, _) = sdf_rounded_rect(px_c, py - sh_off_y, rx, ry, rw, rh, rad);
-                    let sh_d = d_sh.max(0.0) / sh_sigma;
-                    if sh_d < 3.6 { sh_peak * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
-                };
-                if cov <= 0.0 && sh_a <= 0.002 {
-                    continue;
-                }
-                if cov <= 0.0 {
-                    pxs[row + x as usize] = pack_pargb(0.0, 0.0, 0.0, sh_a);
-                    continue;
-                }
-                let (mut r, mut g, mut bl) = if let Some(b) = bg {
-                    let sx_scale = b.bw as f32 / win_w.max(1) as f32;
-                    let sy_scale = b.bh as f32 / win_h.max(1) as f32;
-                    let (sample, edge_lift) = if d > -refract_w && d < 0.0 {
-                        let edge_t = (1.0 - (-d / refract_w)).clamp(0.0, 1.0);
-                        let bend = edge_t * edge_t;
-                        let shift = bend * refract_shift;
-                        let disp = bend * 0.9;
-                        let sx = px_c - nx * shift;
-                        let sy = py - ny * shift;
-                        let sr = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx - nx * disp) * sx_scale, (sy - ny * disp) * sy_scale)[0];
-                        let sg = sample_bgra_bilinear(&b.blur, b.bw, b.bh, sx * sx_scale, sy * sy_scale)[1];
-                        let sb = sample_bgra_bilinear(&b.blur, b.bw, b.bh, (sx + nx * disp) * sx_scale, (sy + ny * disp) * sy_scale)[2];
-                        ([sr, sg, sb], bend * if dark { 14.0 } else { 10.0 })
-                    } else {
-                        (sample_bgra_bilinear(&b.blur, b.bw, b.bh, px_c * sx_scale, py * sy_scale), 0.0)
-                    };
-                    let hash = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) & 0xFF;
-                    let grain = (hash as f32 / 255.0 - 0.5) * 1.8;
-                    let base_tint = if dark { [22.0f32, 30.0, 42.0] } else { [246.0f32, 249.0, 254.0] };
-                    (
-                        sample[0] * (1.0 - frost_w) + base_tint[0] * frost_w + sheen_add + edge_lift + grain,
-                        sample[1] * (1.0 - frost_w) + base_tint[1] * frost_w + sheen_add + edge_lift + grain,
-                        sample[2] * (1.0 - frost_w) + base_tint[2] * frost_w + sheen_add + edge_lift + grain,
-                    )
-                } else if glass_mode {
-                    (fallback_bg[0] + sheen_add, fallback_bg[1] + sheen_add, fallback_bg[2] + sheen_add)
-                } else {
-                    (fallback_bg[0] + sheen_add * 0.4, fallback_bg[1] + sheen_add * 0.4, fallback_bg[2] + sheen_add * 0.4)
-                };
-                let rim_band = (1.0 - (d + 0.85).abs() / 1.35).clamp(0.0, 1.0);
-                if rim_band > 0.0 {
-                    if glass_mode {
-                        let ny_top = (-ny).max(0.0);
-                        let nx_abs = nx.abs();
-                        let ny_bot = ny.max(0.0);
-                        let dir_w = (0.28 + ny_top * ny_top.sqrt().sqrt() * 0.72 + nx_abs * nx_abs.sqrt() * 0.48 + ny_bot * ny_bot.sqrt() * 0.36).min(1.0);
-                        let spec = rim_band * dir_w * if dark { 0.42 } else { 0.78 };
-                        r += (255.0 - r) * spec;
-                        g += (255.0 - g) * spec;
-                        bl += (255.0 - bl) * spec;
-                        if d > -0.85 {
-                            let outer_dark = (1.0 - d.abs() / 0.85).clamp(0.0, 1.0) * if dark { 0.28 } else { 0.14 };
-                            r += (16.0 - r) * outer_dark;
-                            g += (22.0 - g) * outer_dark;
-                            bl += (34.0 - bl) * outer_dark;
-                        }
-                    } else {
-                        let edge = rim_band * 0.65;
-                        r += (solid_line[0] - r) * edge;
-                        g += (solid_line[1] - g) * edge;
-                        bl += (solid_line[2] - bl) * edge;
-                    }
-                }
-                let fg_a = body_alpha * cov;
-                let out_a = fg_a + sh_a * (1.0 - fg_a);
-                pxs[row + x as usize] = if out_a <= 0.002 {
-                    0
-                } else {
-                    let s = fg_a / out_a;
-                    pack_pargb(r * s, g * s, bl * s, out_a)
-                };
-            }
-        }
-    });
+fn set_backdrop(x:i32,y:i32,w:i32,h:i32,image:Option<glass_panel::Backdrop>) {
+    let mut pixels=vec![0;w as usize*h as usize];
+    glass_panel::render(&mut pixels,w,h,sc(HUD_PAD),sc(HUD_RAD) as f32,(x,y),image.as_ref());
+    VOL_BG.set(pixels);
 }
 
 fn colorref_to_argb(c: u32, alpha: u8) -> u32 {
@@ -429,15 +220,18 @@ unsafe fn draw_apple_speaker(gp: *mut GpGraphics, cx: f32, cy: f32, s: f32, ink_
     }
 }
 
-unsafe fn render_hud_dib(vol: i32, muted: bool, force_glass: bool) -> bool {
+unsafe fn render_hud_dib(vol: i32, muted: bool) -> bool {
     let (_, _, win_w, win_h, inner, pad) = current_hud_rect();
     let ok = VOL_DIB.with_borrow_mut(|dib| {
         if !dib.ensure(win_w, win_h) {
             return false;
         }
-        let glass_mode = force_glass || glass() || clear();
-        let dark = VOL_DARK.get();
-        paint_hud_shell(dib.bits, win_w, win_h, pad, inner, glass_mode, dark);
+        let pixels=std::slice::from_raw_parts_mut(dib.bits,win_w as usize*win_h as usize);
+        GdiFlush();
+        VOL_BG.with_borrow(|cached| {
+            if pixels.len()==cached.len() {pixels.copy_from_slice(cached);}
+            else {glass_panel::render(pixels,win_w,win_h,pad,sc(HUD_RAD) as f32,(0,0),None);}
+        });
 
         let dc = dib.dc;
         let mut gp: *mut GpGraphics = null_mut();
@@ -452,19 +246,9 @@ unsafe fn render_hud_dib(vol: i32, muted: bool, force_glass: bool) -> bool {
         let _pargb_guard = PargbGuard::enter();
         let _no_sh = TextNoShadowGuard::enter();
 
-        let (ink, dim_ink, accent_seg, track_bg, track_lit, track_dim) = if glass_mode {
-            if dark {
-                (rgb(250, 252, 255), rgb(198, 210, 228), rgb(255, 255, 255), 0x3600_0000u32, 0xF5FF_FFFFu32, 0x38FF_FFFFu32)
-            } else {
-                (rgb(22, 28, 40), rgb(72, 84, 106), rgb(24, 30, 44), 0x1E00_0000u32, 0xEC18_1E2Cu32, 0x2618_1E2Cu32)
-            }
-        } else if dark {
-            (pal().text, pal().dim, pal().text, 0x4200_0000u32, 0xF0FF_FFFFu32, 0x36FF_FFFFu32)
-        } else {
-            (pal().text, pal().dim, pal().text, 0x2000_0000u32, 0xEB18_1E2Cu32, 0x2618_1E2Cu32)
-        };
-        let _ = accent_seg;
-        let halo_argb = if dark { 0xEC1B_2432 } else { 0xF0E6_ECF4 };
+        let (ink,dim_ink)=(rgb(22,28,40),rgb(72,84,106));
+        let (track_bg,track_lit,track_dim)=(0x1E00_0000u32,0xEC18_1E2Cu32,0x2618_1E2Cu32);
+        let halo_argb=0xF0E6_ECF4;
 
         // 1. Apple speaker vector icon in the upper center
         let s = (sc(100) as f32 / 100.0).max(0.8);
@@ -585,6 +369,8 @@ unsafe fn step(hw: HWND) {
                 VOL_PHASE.set(Phase::Hidden);
                 VOL_ALPHA.set(0);
                 ShowWindow(hw, SW_HIDE);
+                VOL_BG.set(Vec::new());
+                VOL_DIB.with_borrow_mut(|dib| dib.release());
             } else {
                 let (x, y, _, _, _, _) = current_hud_rect();
                 commit_hud_frame(hw, x, y, a);
@@ -650,9 +436,9 @@ pub(crate) unsafe fn show(vol: i32, muted: bool) {
 
     let (x, y, win_w, win_h, _, _) = current_hud_rect();
     if was_hidden {
-        capture_hud_backdrop(x, y, win_w, win_h);
+        set_backdrop(x,y,win_w,win_h,glass_panel::capture(x,y,win_w,win_h));
     }
-    if !render_hud_dib(vol, muted, false) {
+    if !render_hud_dib(vol, muted) {
         return;
     }
 
@@ -680,6 +466,8 @@ pub(crate) unsafe fn hide() {
     KillTimer(hw, TIMER_ANIM);
     VOL_PHASE.set(Phase::Hidden);
     VOL_ALPHA.set(0);
+    VOL_BG.set(Vec::new());
+    VOL_DIB.with_borrow_mut(|dib|dib.release());
     if IsWindowVisible(hw) != 0 {
         ShowWindow(hw, SW_HIDE);
     }
@@ -693,7 +481,7 @@ pub(crate) unsafe fn destroy() {
         DestroyWindow(hw);
     }
     VOL_DIB.with_borrow_mut(|dib| dib.release());
-    VOL_BG.with_borrow_mut(|bg| *bg = None);
+    VOL_BG.set(Vec::new());
 }
 
 /// Renders the volume HUD over a synthetic dark/light wallpaper and dumps a 24-bit BMP for visual inspection.
@@ -731,12 +519,9 @@ pub(crate) unsafe fn dump_hud_bmp(vol: i32, muted: bool, dark: bool, out_path: &
     let mut blur = Vec::new();
     let mut tmp = Vec::new();
     box_blur_rgba_into(&down, bw, bh, 12, &mut blur, &mut tmp);
-    VOL_DARK.set(dark);
-    VOL_BG.with_borrow_mut(|slot| {
-        *slot = Some(HudBackdrop { bw: bw as i32, bh: bh as i32, blur });
-    });
+    set_backdrop(0,0,win_w,win_h,Some(glass_panel::Backdrop{cap_x:0,cap_y:0,cap_w:win_w,cap_h:win_h,bw:bw as i32,bh:bh as i32,blur}));
 
-    if !render_hud_dib(vol, muted, true) {
+    if !render_hud_dib(vol, muted) {
         return false;
     }
 

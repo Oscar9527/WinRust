@@ -3,6 +3,10 @@
 //! Keys: Up/Down move, Left/Right pick in a row of choices, Enter/Space switch, Tab goes between the two sides, Esc closes.
 use super::*;
 use std::rc::Rc;
+#[path = "settings/monitor.rs"]
+mod readouts;
+mod scroll;
+const MONITOR_TAB: usize = 2;
 
 const CLASS: &str = "WinRustBarSettings"; // fg_covers() never takes it for a fullscreen app
 const SIDE_W: i32 = 220; // the section list, logical px
@@ -24,6 +28,7 @@ enum Kind {
     Radio(bool),
     Toggle(bool),
     Choice(Vec<String>, Option<usize>), // chips at the right end, the current one lit
+    Metrics(Vec<String>, u32),
     Slider(i32, i32, i32),            // min, max, cur
     Action,
     Danger,
@@ -90,6 +95,7 @@ thread_local! {
     static WIN: Cell<HWND> = const { Cell::new(null_mut()) };
     static SEC: Cell<usize> = const { Cell::new(0) };
     static FOCUS: Cell<Option<usize>> = const { Cell::new(None) }; // the keyboard's row in the content
+    static CHIP: Cell<usize> = const { Cell::new(0) };
     static IN_SIDE: Cell<bool> = const { Cell::new(true) }; // the keyboard is in the section list
     static KEYS: Cell<bool> = const { Cell::new(false) }; // the last input was a key: the focus ring shows
     static HOVER: Cell<Option<Hit>> = const { Cell::new(None) };
@@ -108,12 +114,13 @@ fn title() -> &'static str {
 }
 
 /// Glyph, name and description of each settings section.
-fn sections() -> [(&'static str, &'static str, &'static str); 5] {
+fn sections() -> [(&'static str, &'static str, &'static str); 6] {
     [
-        ("\u{E740}", t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小"), t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "位于屏幕哪一边，以及大小")),
-        ("\u{E8A9}", t!("Кнопки на панели", "Dock buttons", ja: "バーのボタン", pt: "Botões na barra", zh: "Dock 按钮"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些")),
-        ("\u{E7F4}", t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知"), t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "窗口、显示器和通知的行为")),
-        ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言")),
+        ("\u{E740}", t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "外观与布局"), t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "调整 Dock 的位置、大小和毛玻璃效果")),
+        ("\u{E8A9}", t!("Кнопки на панели", "Dock buttons", ja: "バーのボタン", pt: "Botões na barra", zh: "按钮与动效"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "选择常用按钮和鼠标悬停时的动效")),
+        ("\u{E9D9}", performance::title(), t!("Выберите показания для панели", "Choose the readings shown on your Dock", ja:"Dock の表示項目を選択",pt:"Escolha os indicadores do Dock",zh:"选择底栏显示的指标，单击读数可查看近一分钟的趋势")),
+        ("\u{E7F4}", t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知"), t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "管理窗口切换、多显示器和通知")),
+        ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "选择 Dock 和开始菜单使用的语言")),
         ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置"), t!("Вернуть настройки дока по умолчанию", "Restore Dock preferences to their defaults", ja: "Dock の設定を既定値に戻す", pt: "Restaurar as preferências do Dock", zh: "将 Dock 设置恢复默认值")),
     ]
 }
@@ -150,15 +157,9 @@ pub(crate) unsafe fn relook(moved: bool) {
     InvalidateRect(bar, null(), 0);
 }
 
-/// Bar transparency (the window is layered; 100 % = opaque).
+/// Secondary bars use a fixed alpha cap. The main Dock has a per-pixel mask.
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
-    let pct = if clear() {
-        i18n::style::bar_opacity().min(65)
-    } else if glass() {
-        i18n::style::bar_opacity().min(80)
-    } else {
-        i18n::style::bar_opacity()
-    };
+    let pct = i18n::style::bar_opacity().min(80);
     SetLayeredWindowAttributes(hwnd, 0, (255 * pct as u32 / 100) as u8, LWA_ALPHA);
 }
 
@@ -214,31 +215,43 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     flip(Opt::ShowWindowsBar);
                     relook(true);
                 }),
-                choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置"), &sides, st::side(), |s| {
+                choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "Dock 位置"), &sides, st::side(), |s| {
                     st::set_side(s);
                     relook(true);
                 }),
-                choice(t!("Выравнивание дока", "Dock alignment", ja: "ドックの配置", pt: "Alinhamento do dock", zh: "Dock 水平位置"), &dock_aligns, crate::opt(Opt::DockAlign), |v| {
+                choice(t!("Выравнивание дока", "Dock alignment", ja: "ドックの配置", pt: "Alinhamento do dock", zh: "水平对齐"), &dock_aligns, crate::opt(Opt::DockAlign), |v| {
                     crate::set_opt(Opt::DockAlign, v);
                     relook(true);
                 }).when(dock()),
-                choice(t!("Отступ дока от края", "Dock edge distance", ja: "ドックの端からの余白", pt: "Distância da borda", zh: "Dock 边缘距离"), &dock_gaps, crate::opt(Opt::DockGap), |v| {
+                choice(t!("Отступ дока от края", "Dock edge distance", ja: "ドックの端からの余白", pt: "Distância da borda", zh: "距屏幕边缘"), &dock_gaps, crate::opt(Opt::DockGap), |v| {
                     crate::set_opt(Opt::DockGap, v);
                     relook(true);
                 }).when(dock()),
-                choice(t!("Автоматически скрывать панель", "Auto-hide taskbar", ja: "タスクバーを自動的に隠す", pt: "Ocultar barra automaticamente", zh: "自动隐藏任务栏"), &autohide_modes, st::autohide_mode(), |m| {
+                choice(t!("Автоматически скрывать панель", "Auto-hide taskbar", ja: "タスクバーを自動的に隠す", pt: "Ocultar barra automaticamente", zh: "自动隐藏 Dock"), &autohide_modes, st::autohide_mode(), |m| {
                     st::set_autohide_mode(m); // the reserved strip comes or goes with it
                     relook(true);
                 }),
-                choice(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "启用隐藏时，延迟"), &delays, match crate::opt(Opt::HideDelay) { 0 => 2000, v => v }, |ms| {
+                choice(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "隐藏延迟"), &delays, match crate::opt(Opt::HideDelay) { 0 => 2000, v => v }, |ms| {
                     crate::set_opt(Opt::HideDelay, if ms == 2000 { 0 } else { ms })
                 }).when(st::autohide_mode() != st::AutoHide::Off),
-                choice(t!("Непрозрачность дока", "Dock opacity", ja: "Dock の不透明度", pt: "Opacidade do Dock", zh: "Dock 不透明度"), &[100u8, 85, 70, 55, 40].map(|v| (v, pct(v))), st::bar_opacity(), |v| {
+                choice(t!("Размытие", "Dock blur", ja:"ぼかし",pt:"Desfoque",zh:"背景模糊"), &[
+                    (0u32, t!("Авто","Auto",ja:"自動",pt:"Auto",zh:"自动").to_string()),
+                    (1, t!("В реальном времени","Real time",ja:"リアルタイム",pt:"Tempo real",zh:"实时毛玻璃").to_string()),
+                    (2, t!("Экономный","Lightweight",ja:"省負荷",pt:"Leve",zh:"轻量透明").to_string()),
+                ], match crate::opt(Opt::BlurMode) { value @ 1..=2=>value,_=>0 }, |mode| {
+                    crate::set_opt(Opt::BlurMode,mode);
+                    relook(false);
+                }).when(dock()),
+                Row::new(t!("Проверить прозрачность Windows","Windows transparency",ja:"Windows の透明効果",pt:"Transparência do Windows",zh:"Windows 透明效果"),Kind::Action,|_| {
+                    open(&wide("ms-settings:colors"));
+                }).hint(t!("Лёгкий режим","Using lightweight mode",ja:"省負荷モードを使用中",pt:"Modo leve ativo",zh:"实时模糊不可用，当前使用轻量透明"))
+                  .when(dock() && crate::opt(Opt::BlurMode)==1 && !native_glass::active()),
+                choice(t!("Непрозрачность дока", "Dock opacity", ja: "Dock の不透明度", pt: "Opacidade do Dock", zh: "背景不透明度"), &[100u8, 85, 70, 55, 40].map(|v| (v, pct(v))), st::bar_opacity(), |v| {
                     st::set_bar_opacity(v);
                     relook(false);
                 }),
                 head(t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小")),
-                choice(t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏"), &sizes, st::bar_size(), |n| {
+                choice(t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "Dock 大小"), &sizes, st::bar_size(), |n| {
                     st::set_bar_size(n);
                     relook(true);
                 }),
@@ -272,10 +285,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 relook(true);
             };
             vec![
-                head(t!("Меню «Пуск» WinRust", "WinRust Start menu", ja: "WinRust スタート メニュー", pt: "Menu Iniciar do WinRust", zh: "开始菜单")),
+                head(t!("Меню «Пуск» WinRust", "WinRust Start menu", ja: "WinRust スタート メニュー", pt: "Menu Iniciar do WinRust", zh: "开始菜单与交互")),
                 toggle(t!("Показывать кнопку Windows", "Show Start button", ja: "Windows ボタンを表示", pt: "Mostrar botão do Windows", zh: "显示开始按钮"), crate::opt(Opt::ShowStart) != 0, tb(|| { flip(Opt::ShowStart); LAST_WAVE.set(None); second::invalidate(); })),
-                toggle(t!("Увеличение значков Dock", "Magnify glass Dock icons", ja: "Dock アイコンを拡大", pt: "Ampliar ícones do Dock", zh: "玻璃 Dock 图标放大"), crate::opt(Opt::NoMagnify) == 0, tb(|| { flip(Opt::NoMagnify); LAST_WAVE.set(None); second::invalidate(); })).when(glass() && dock()),
-                head(t!("Какие видны", "Which are shown", ja: "表示するボタン", pt: "Quais aparecem", zh: "显示哪些")),
+                toggle(t!("Увеличение значков Dock", "Magnify glass Dock icons", ja: "Dock アイコンを拡大", pt: "Ampliar ícones do Dock", zh: "悬停放大图标"), crate::opt(Opt::NoMagnify) == 0, tb(|| { flip(Opt::NoMagnify); LAST_WAVE.set(None); second::invalidate(); })).when(glass_magnify()),
+                head(t!("Какие видны", "Which are shown", ja: "表示するボタン", pt: "Quais aparecem", zh: "快捷按钮")),
                 toggle(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索"), crate::opt(Opt::NoSearch) == 0, tb(|| {
                     flip(Opt::NoSearch);
                     if opt(Opt::NoSearch) != 0 { set_opt(Opt::SearchPill, 0); }
@@ -287,16 +300,15 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 })).when(!vert()),
                 toggle(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图"), crate::opt(Opt::NoTaskView) == 0, tb(|| flip(Opt::NoTaskView))),
                 toggle(t!("Кнопки перезагрузки и выключения", "Restart and shut down buttons", ja: "再起動とシャットダウンのボタン", pt: "Botões de reiniciar e desligar", zh: "重启和关机按钮"), crate::power_shown(), tb(|| crate::set_power_shown(!crate::power_shown()))),
-                toggle(performance::title(), opt(Opt::NoPerformance) == 0, tb(|| flip(Opt::NoPerformance))).hint(t!("CPU, GPU и память", "CPU, GPU and memory on the bar", ja: "CPU・GPU・メモリをバーに表示", pt: "CPU, GPU e memória na barra", zh: "在栏内显示 CPU、GPU 和内存，点击展开详情")),
-                toggle(t!("Автозапуск датчика CPU", "Start CPU temperature automatically", ja: "CPU 温度の自動測定", pt: "Iniciar temperatura da CPU", zh: "自动监测 CPU 温度"), opt(Opt::NoCpuSensor) == 0, tb(|| flip(Opt::NoCpuSensor)))
-                    .hint(t!("Может потребоваться разрешение", "May request administrator approval", ja: "管理者の許可が必要な場合があります", pt: "Pode pedir autorização", zh: "随性能监视器启动，可能需要管理员授权"))
-                    .when(performance::cpu_sensor::bundled() && opt(Opt::NoPerformance) == 0),
+                Row::new(performance::title(), Kind::Action, |_| monitor_settings())
+                    .hint(t!("Настроить показания","Choose readings",ja:"表示項目の設定",pt:"Escolher indicadores",zh:"自定义监控项目")),
                 toggle(t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘"), crate::opt(Opt::Keyboard) != 0, tb(|| flip(Opt::Keyboard))),
                 // this window stays one right click on the bar away
-                toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开")),
+                toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "也可右键 Dock 打开设置")),
             ]
         }
-        2 => {
+        MONITOR_TAB => readouts::rows(),
+        3 => {
             let mut rows = Vec::new();
             if !LEGACY_TASKBAR {
                 rows.push(head(t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de trabalho", zh: "桌面")));
@@ -347,9 +359,9 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             }
             rows
         }
-        3 => {
+        4 => {
             use i18n::Lang::*;
-            let mut v = vec![head(t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言"))];
+            let mut v = vec![head(t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "选择 Dock 和开始菜单使用的语言"))];
             v.extend([En, Ru, Ja, Pt, Zh, Cs].into_iter().map(|l| {
                 radio(l.name(), l == lang!(), move || {
                     i18n::set_lang(l);
@@ -412,6 +424,15 @@ fn keep_visible(now: i32, i: usize, h: i32) -> i32 {
 }
 
 /// Opens the window, or brings the open one to the front.
+pub(crate) unsafe fn monitor_settings() {
+    bar_settings();
+    let h=WIN.get();
+    if !h.is_null() {
+        IN_SIDE.set(true);
+        goto(h, MONITOR_TAB);
+    }
+}
+
 pub(crate) unsafe fn bar_settings() {
     let w = WIN.get();
     if !w.is_null() && IsWindow(w) != 0 {
@@ -463,6 +484,9 @@ unsafe fn content_h(h: HWND) -> i32 {
 unsafe fn goto(h: HWND, s: usize) {
     if s != SEC.get() {
         (SEC.set(s), FOCUS.set(None), SCROLL.set(0), ARMED.set(false));
+        CHIP.set(0);
+        HOVER.set(None);
+        HITS.with_borrow_mut(Vec::clear);
     }
     InvalidateRect(h, null(), 0);
 }
@@ -471,7 +495,7 @@ unsafe fn goto(h: HWND, s: usize) {
 fn activation_value(kind: &Kind, selected: Option<usize>) -> Option<usize> {
     match (kind, selected) {
         (Kind::Choice(options, current), None) if !options.is_empty() => Some(current.map_or(0, |v| (v + 1) % options.len())),
-        (Kind::Choice(..) | Kind::Slider(..), value) => value,
+        (Kind::Choice(..) | Kind::Slider(..) | Kind::Metrics(..), value) => value,
         _ => Some(0),
     }
 }
@@ -506,7 +530,7 @@ unsafe fn key(h: HWND, vk: u16) {
     let rs = rows(SEC.get());
     let live: Vec<bool> = rs.iter().map(Row::live).collect();
     let n = sections().len();
-    FOCUS.set(FOCUS.get().filter(|&i| i < live.len())); // a deleted template took its row away
+    FOCUS.set(FOCUS.get().filter(|&i| live.get(i).copied().unwrap_or(false)));
     KEYS.set(true);
     match vk {
         VK_ESCAPE => {
@@ -523,8 +547,12 @@ unsafe fn key(h: HWND, vk: u16) {
                 _ => step(&live, FOCUS.get(), vk == VK_DOWN),
             };
             FOCUS.set(to);
+            CHIP.set(0);
         }
         VK_LEFT | VK_RIGHT if !IN_SIDE.get() => match FOCUS.get().and_then(|i| rs.get(i).map(|r| (i, &r.kind))) {
+            Some((_, Kind::Metrics(o, _))) => {
+                CHIP.set(if vk == VK_LEFT { CHIP.get().saturating_sub(1) } else { (CHIP.get()+1).min(o.len().saturating_sub(1)) });
+            }
             Some((i, Kind::Choice(o, cur))) => {
                 let c = cur.unwrap_or(0);
                 let to = if vk == VK_LEFT { c.saturating_sub(1) } else { (c + 1).min(o.len() - 1) };
@@ -544,7 +572,8 @@ unsafe fn key(h: HWND, vk: u16) {
         },
         VK_RETURN | VK_SPACE if !IN_SIDE.get() => {
             if let Some(i) = FOCUS.get() {
-                activate(h, i, None);
+                let selected = matches!(rs[i].kind, Kind::Metrics(..)).then_some(CHIP.get());
+                activate(h, i, selected);
             }
         }
         _ => return,
@@ -576,11 +605,11 @@ unsafe fn paint(h: HWND) {
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let p = pal();
-    let (card, side, line) = (card(), mix(p.bg, p.text, 0.025), mix(p.bg, p.text, 0.08));
-    let hover_c = mix(card, p.text, 0.06);
+    let (card, side, line) = (card(), rgb(234, 241, 250), rgb(219, 228, 239));
+    let hover_c = mix(card, p.accent, 0.045);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_body, f_title, f_small, f_head, f_glyph) = (font(&face, 14, 400), font(&face, 24, 600), font(&face, 12, 400), font(&face, 13, 600), font(&gface, 15, 400));
+    let (f_body, f_title, f_small, f_head, f_glyph) = (font(&face, 14, 400), font(&face, 21, 600), font(&face, 12, 400), font(&face, 13, 600), font(&gface, 15, 400));
     let of = SelectObject(dc, f_body);
     let hov = HOVER.get();
     let keys = KEYS.get();
@@ -594,13 +623,13 @@ unsafe fn paint(h: HWND) {
     fill(dc, RECT { right: sc(SIDE_W), ..cr }, side, 0);
     fill(dc, RECT { left: sc(SIDE_W), right: sc(SIDE_W) + 1, ..cr }, line, 0);
 
-    // A compact header anchors the navigation to the Dock identity.
-    let mark = RECT { left: sc(16), top: sc(15), right: sc(46), bottom: sc(45) };
-    fill(dc, mark, p.accent, rr(9));
-    SelectObject(dc, f_head);
-    text(dc, "W", mark, on_accent(), DT_CENTER);
-    text(dc, "WinRust Dock", RECT { left: sc(56), top: sc(15), right: sc(SIDE_W - 12), bottom: sc(45) }, p.text, DT_LEFT);
-    fill(dc, RECT { left: sc(16), top: sc(53), right: sc(SIDE_W - 16), bottom: sc(53) + 1 }, line, 0);
+    // The same resource supplies the window, shortcuts and navigation header.
+    let icon=LoadImageW(GetModuleHandleW(null()),1 as _,IMAGE_ICON,sc(34),sc(34),LR_SHARED) as HICON;
+    DrawIconEx(dc,sc(16),sc(12),icon,sc(34),sc(34),0,null_mut(),DI_NORMAL);
+    SelectObject(dc,f_head);
+    text(dc,"WinRust Dock",RECT{left:sc(59),top:sc(10),right:sc(SIDE_W-8),bottom:sc(32)},p.text,DT_LEFT);
+    SelectObject(dc,f_small);
+    text(dc,env!("CARGO_PKG_VERSION"),RECT{left:sc(59),top:sc(30),right:sc(SIDE_W-8),bottom:sc(48)},p.dim,DT_LEFT);
 
     // the section list
     let secs = sections();
@@ -608,10 +637,7 @@ unsafe fn paint(h: HWND) {
         let r = RECT { left: sc(10), top: sc(NAV_TOP + NAV_H * i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
         let sel = i == SEC.get();
         if sel || hov == Some(Hit::Side(i)) {
-            fill(dc, r, if sel { mix(side, p.accent, 0.10) } else { mix(side, p.text, 0.05) }, rr(16));
-        }
-        if sel {
-            fill(dc, RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) }, p.accent, sc(3));
+            fill(dc, r, if sel { card } else { mix(side, p.accent, 0.06) }, rr(16));
         }
         if sel && keys && IN_SIDE.get() {
             fill(dc, RECT { top: r.bottom - sc(2), ..r }, p.accent, 0);
@@ -629,9 +655,10 @@ unsafe fn paint(h: HWND) {
     SelectObject(dc, f_title);
     text(dc, name, RECT { left: cl, top: sc(14), right: crt, bottom: sc(48) }, p.text, DT_LEFT);
     SelectObject(dc, f_small);
-    text(dc, sub, RECT { left: cl, top: sc(46), right: crt, bottom: sc(66) }, p.dim, DT_LEFT);
+    text(dc, sub, RECT { left: cl, top: sc(44), right: crt, bottom: sc(65) }, p.dim, DT_LEFT);
     let rs = rows(SEC.get());
-    let scroll = SCROLL.get().min(max_scroll(rs.len(), (ch as f32 / SCALE.get()) as i32));
+    let limit=max_scroll(rs.len(),(ch as f32/SCALE.get()) as i32);
+    let scroll=SCROLL.get().clamp(0,limit);
     SCROLL.set(scroll);
     let saved = SaveDC(dc);
     IntersectClipRect(dc, sc(SIDE_W) + 1, sc(TOP - 8), cw, ch);
@@ -647,7 +674,7 @@ unsafe fn paint(h: HWND) {
         while i < rs.len() && rs[i].live() {
             i += 1;
         }
-        fill(dc, RECT { left: cl, top: y_of(s), right: crt, bottom: y_of(i) }, card, rr(16));
+        fill(dc, RECT { left: cl, top: y_of(s), right: crt, bottom: y_of(i) }, card, rr(22));
     }
     for (i, r) in rs.iter().enumerate() {
         let rc = RECT { left: cl, top: y_of(i), right: crt, bottom: y_of(i + 1) };
@@ -688,35 +715,60 @@ unsafe fn paint(h: HWND) {
             Kind::Toggle(on) => {
                 let (w, th) = (sc(40), sc(22));
                 let tr = RECT { left: rx - w, top: cy - th / 2, right: rx, bottom: cy - th / 2 + th };
-                fill(dc, tr, if *on { p.accent } else { mix(card, p.text, 0.2) }, th);
+                fill(dc, tr, if *on { p.accent } else { rgb(188,198,211) }, th);
                 let k = th - sc(6);
                 let kx = if *on { tr.right - k - sc(3) } else { tr.left + sc(3) };
-                fill(dc, RECT { left: kx, top: tr.top + sc(3), right: kx + k, bottom: tr.top + sc(3) + k }, if *on { on_accent() } else { p.text }, k);
+                fill(dc, RECT { left: kx, top: tr.top + sc(3), right: kx + k, bottom: tr.top + sc(3) + k }, on_accent(), k);
                 rx -= w + sc(14);
             }
-            Kind::Choice(opts, cur) => {
+            Kind::Choice(opts, _) | Kind::Metrics(opts, _) => {
                 SelectObject(dc, f_small);
-                let mut ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
+                let multi=matches!(r.kind,Kind::Metrics(..));
+                let mut ws:Vec<i32>=opts.iter().map(|o|(text_size(dc,f_small,o).0+sc(if multi{34}else{22})).max(sc(if multi{67}else{48}))).collect();
                 // Keep the full choice group in the content pane, including
                 // translated labels, extra installed fonts and small displays.
-                let gaps = sc(4) * (ws.len() as i32 - 1).max(0);
+                let gap=sc(if multi {6} else {2});
+                let gaps = gap * (ws.len() as i32 - 1).max(0);
                 let budget = (rx - lx - sc(96) - gaps).max(ws.len() as i32);
                 let natural = ws.iter().sum::<i32>();
                 if natural > budget {
                     for w in &mut ws { *w = (*w * budget / natural).max(1); }
                 }
                 let mut x = rx - ws.iter().sum::<i32>() - gaps;
-                let pill = sc(28);
+                let pill = sc(if multi {28} else {25});
+                if !multi {
+                    fill(dc,RECT{left:x-sc(2),top:cy-pill/2-sc(2),right:rx+sc(2),bottom:cy-pill/2+pill+sc(2)},rgb(235,239,245),rr(16));
+                }
                 for (k, o) in opts.iter().enumerate() {
                     let pr = RECT { left: x, top: cy - pill / 2, right: x + ws[k], bottom: cy - pill / 2 + pill };
-                    let on = *cur == Some(k);
-                    let bg = if on { p.accent } else if hov == Some(Hit::Chip(i, k)) { mix(card, p.text, 0.12) } else { mix(card, p.text, 0.06) };
-                    fill(dc, pr, bg, rr(14));
-                    text(dc, o, pr, if on { on_accent() } else { p.text }, DT_CENTER);
+                    let on = match &r.kind {
+                        Kind::Metrics(_, mask) => mask & (1 << k) != 0,
+                        Kind::Choice(_, cur) => *cur == Some(k),
+                        _ => false,
+                    };
+                    let hot=hov==Some(Hit::Chip(i,k));
+                    let color=if on {rgb(0,86,195)} else {rgb(57,70,91)};
+                    let mut label=pr;
+                    if multi {
+                        fill(dc,pr,if on {rgb(212,232,255)} else if hot {rgb(223,232,245)} else {rgb(239,243,248)},rr(14));
+                        if on && ws[k] >= sc(58) {
+                            SelectObject(dc,f_glyph);
+                            text(dc,"\u{E73E}",RECT{left:pr.left+sc(5),right:pr.left+sc(24),..pr},color,DT_CENTER);
+                            SelectObject(dc,f_small);
+                            label.left+=sc(16);
+                        }
+                    } else if on || hot {
+                        if on {fill(dc,RECT{bottom:pr.bottom+sc(1),..pr},rgb(211,220,232),rr(13));}
+                        fill(dc,pr,if on {card} else {rgb(222,230,241)},rr(13));
+                    }
+                    text(dc,o,label,color,DT_CENTER);
+                    if focused && matches!(r.kind, Kind::Metrics(..)) && CHIP.get()==k {
+                        fill(dc, RECT {top:pr.bottom+sc(2),bottom:pr.bottom+sc(4),..pr},p.accent,0);
+                    }
                     hits.push((pr, Hit::Chip(i, k)));
-                    x += ws[k] + sc(4);
+                    x += ws[k] + gap;
                 }
-                rx -= ws.iter().sum::<i32>() + sc(4) * opts.len() as i32 + sc(12);
+                rx -= ws.iter().sum::<i32>() + gaps + sc(12);
             }
             Kind::Slider(min, max, cur) => {
                 SelectObject(dc, f_small);
@@ -759,6 +811,7 @@ unsafe fn paint(h: HWND) {
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
     }
     RestoreDC(dc, saved);
+    scroll::paint(dc,cw,ch,limit,scroll);
     let top = sc(TOP - 8); // rows scrolled under the title take no clicks
     hits.retain_mut(|(r, h)| {
         if matches!(h, Hit::Side(_)) {
@@ -795,6 +848,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             mm.ptMinTrackSize = POINT { x: sc(620), y: sc(420) };
         }
         WM_MOUSEMOVE => {
+            if scroll::drag(h,y) {return 0;}
             if let Some((row_i, tl, tr)) = DRAG_SLIDER.get() {
                 if let Some(Row { kind: Kind::Slider(min, max, _), .. }) = rows(SEC.get()).into_iter().nth(row_i) {
                     let v = slider_value_at(x, tl, tr, min, max);
@@ -816,6 +870,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_LBUTTONDOWN => {
             KEYS.set(false);
+            if scroll::down(h,x,y) {return 0;}
             match hit(x, y) {
                 Some(Hit::Side(s)) => {
                     IN_SIDE.set(true);
@@ -823,10 +878,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 Some(Hit::Row(i)) => {
                     (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    CHIP.set(0);
                     activate(h, i, None);
                 }
                 Some(Hit::Chip(i, k)) => {
                     (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    CHIP.set(k);
                     activate(h, i, Some(k));
                 }
                 Some(Hit::Slider(i, tl, tr)) => {
@@ -842,11 +899,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
         }
         WM_LBUTTONUP => {
-            if DRAG_SLIDER.take().is_some() {
+            if DRAG_SLIDER.take().is_some() || scroll::end(h) {
                 ReleaseCapture();
             }
         }
         WM_CAPTURECHANGED => {
+            scroll::end(h);
             DRAG_SLIDER.set(None);
         }
         WM_MOUSEWHEEL => {
@@ -857,6 +915,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         WM_KEYDOWN => key(h, wp as u16),
         WM_DESTROY => {
+            scroll::clear();
+            DRAG_SLIDER.set(None);
             WIN.set(null_mut());
             HITS.set(Vec::new());
         }
@@ -921,14 +981,14 @@ mod tests {
         if let Some(profile) = std::env::var_os(CHILD) {
             assert_eq!(std::env::var_os("APPDATA").unwrap(), profile);
             assert_eq!(BAR.load(Relaxed), 0);
-            assert!(glass() && dock());
+            assert!(glass_magnify());
             for (index, (option, name)) in OPTS.iter().enumerate() {
                 assert_eq!(*option as usize, index, "{name}");
                 assert_eq!(opt(*option), u32::from(matches!(option, Opt::ShowStart)));
             }
             // Exercise the actual row callbacks. Rebuild rows after each
             // action, exactly as a settings repaint does.
-            for section in [0, 1, 2] {
+            for section in [0, 1, MONITOR_TAB, 3] {
                 let controls = unsafe { rows(section) };
                 for control in controls {
                     let read = || unsafe { rows(section) }.into_iter().find(|r| r.label == control.label).unwrap();
@@ -946,6 +1006,14 @@ mod tests {
                             }
                             (control.act)(original);
                         }
+                        Kind::Metrics(opts, initial) => {
+                            for k in 0..opts.len() {
+                                (control.act)(k);
+                                assert!(matches!(read().kind, Kind::Metrics(_, mask) if mask == initial ^ (1<<k)));
+                                (control.act)(k);
+                                assert!(matches!(read().kind, Kind::Metrics(_, mask) if mask == initial));
+                            }
+                        }
                         Kind::Slider(_, _, original) => {
                             (control.act)(73);
                             assert!(matches!(read().kind, Kind::Slider(_, _, 73)));
@@ -958,7 +1026,7 @@ mod tests {
             }
             let buttons = unsafe { rows(1) };
             assert!(!buttons.iter().any(|r| matches!(r.label.as_str(), "Виджеты" | "Загрузка процессора" | "Занятая память")));
-            assert_eq!(buttons.iter().any(|r| r.label == "Автозапуск датчика CPU"), performance::cpu_sensor::bundled());
+            assert_eq!(unsafe {rows(MONITOR_TAB)}.iter().any(|r| r.label == "Автозапуск датчика CPU"), performance::cpu_sensor::bundled());
             assert_eq!(opt(Opt::NoCpuSensor), 0);
             let wide_search = buttons.iter().find(|r| r.label == "Широкое поле поиска").unwrap();
             set_opt(Opt::NoSearch, 1);

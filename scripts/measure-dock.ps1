@@ -1,5 +1,11 @@
 # Measure only the Dock UI process. Leave the pointer away from the Dock for idle comparisons.
-param([ValidateRange(1,3600)][int]$Seconds=10,[ValidateRange(1,1000)][int]$Samples=3)
+# -ExerciseLauncher uses the interactive test instead of waiting between samples.
+[CmdletBinding(DefaultParameterSetName='Idle')]
+param(
+    [Parameter(ParameterSetName='Idle')][ValidateRange(1,3600)][int]$Seconds=10,
+    [Parameter(ParameterSetName='Launcher', Mandatory=$true)][switch]$ExerciseLauncher,
+    [ValidateRange(1,1000)][int]$Samples=3
+)
 $ErrorActionPreference='Stop'
 if (-not ('DockSample' -as [type])) {
 Add-Type -TypeDefinition @"
@@ -10,6 +16,7 @@ public static class DockSample{
 [DllImport("user32.dll")]static extern IntPtr FindWindowEx(IntPtr p,IntPtr h,string cls,string t);
 [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr w,out int pid);
 [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr w);
+[DllImport("user32.dll")]public static extern uint GetGuiResources(IntPtr h,uint kind);
 public static int MainProcess(){
     int pid;
     IntPtr w=FindWindowEx(IntPtr.Zero, IntPtr.Zero, "topbar", null);
@@ -30,6 +37,9 @@ function Read-DockSample {
     [pscustomobject]@{
         Time=$watch.Elapsed.TotalSeconds
         Cycles=[DockSample]::Cycles($p.Handle)
+        Cpu=$p.TotalProcessorTime.TotalMilliseconds
+        Gdi=[DockSample]::GetGuiResources($p.Handle,0)
+        User=[DockSample]::GetGuiResources($p.Handle,1)
         Private=$p.PrivateMemorySize64
         WorkingSet=$p.WorkingSet64
         Surfaces=[DockSample]::Surfaces($p.Id)
@@ -37,13 +47,22 @@ function Read-DockSample {
 }
 $first=$previous=Read-DockSample
 foreach ($n in 1..$Samples) {
-    Start-Sleep -Seconds $Seconds
+    if ($ExerciseLauncher) {
+        # This already checks foreground ownership, menu bounds and Unicode input.
+        & (Join-Path $PSScriptRoot 'test-start.ps1') | Write-Verbose
+    } else {
+        Start-Sleep -Seconds $Seconds
+    }
     $current=Read-DockSample
     [pscustomobject]@{
         Version=$p.FileVersion
         ProcessId=$p.Id
         Sample=$n
         Seconds=[math]::Round($current.Time-$previous.Time,3)
+        Scenario=if ($ExerciseLauncher) { '4 launcher searches' } else { 'Idle' }
+        CpuMs=[math]::Round($current.Cpu-$previous.Cpu,2)
+        Gdi=$current.Gdi
+        User=$current.User
         Cycles=$current.Cycles-$previous.Cycles
         TotalCycles=$current.Cycles-$first.Cycles
         PrivateMiB=[math]::Round($current.Private/1MB,2)

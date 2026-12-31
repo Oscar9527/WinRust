@@ -29,6 +29,8 @@ try {
         throw 'Unexpected or untrusted HAWK driver'
     }
 
+    # Use the smallest gzip level on modern PowerShell. Windows PowerShell 5.1 only exposes Optimal.
+    $level = if ([Enum]::IsDefined([IO.Compression.CompressionLevel], 'SmallestSize')) { [IO.Compression.CompressionLevel]::SmallestSize } else { [IO.Compression.CompressionLevel]::Optimal }
     $resources = @()
     # Do not bundle unrelated files left in the build directory.
     $assets = Get-Content "$work\obj\WinRust.CpuEngine\project.assets.json" -Raw | ConvertFrom-Json
@@ -44,7 +46,7 @@ try {
     foreach ($name in $names | Sort-Object -Unique) {
         $archive = "$work\$name.gz"
         $file = [IO.File]::Create((Join-Path $PWD $archive))
-        $gzip = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionMode]::Compress)
+        $gzip = [IO.Compression.GZipStream]::new($file, $level)
         try {
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path "$lib\$name"))
             $gzip.Write($bytes, 0, $bytes.Length)

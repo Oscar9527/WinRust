@@ -1,6 +1,8 @@
 //! The Dock readout and its detail flyout share one sampler on the UI thread.
 pub(crate) mod cpu_sensor;
 mod gpu;
+pub(crate) mod options;
+use options::{Metric, Metrics};
 mod temperature;
 
 use std::{
@@ -13,6 +15,7 @@ use windows_sys::Win32::{
     Foundation::{FILETIME, HWND},
     System::{
         Performance::*,
+        Power::{CallNtPowerInformation, SYSTEM_BATTERY_STATE, SystemBatteryState},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{GetActiveProcessorGroupCount, GetSystemTimes},
     },
@@ -21,9 +24,10 @@ use windows_sys::Win32::{
 
 pub const UPDATED: u32 = WM_APP + 48;
 pub const INTERVAL_MS: u32 = 2000;
-const STALE: Duration = Duration::from_millis(3 * INTERVAL_MS as u64);
+fn max_age() -> Duration {
+    Duration::from_millis(3 * u64::from(options::interval_ms()))
+}
 const TEMPERATURE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
-pub const HISTORY: usize = 30;
 
 pub fn title() -> &'static str {
     t!("Производительность", "Performance", ja: "パフォーマンス", pt: "Desempenho", zh: "性能监视器")
@@ -35,6 +39,7 @@ pub struct GpuReading {
     pub name: String,
     pub usage: Option<f32>,
     pub temperature: Option<f32>,
+    pub power: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,17 +53,11 @@ impl Memory {
         if total == 0 {
             return None;
         }
-        Some(Self {
-            used: total.checked_sub(available)?,
-            total,
-        })
+        Some(Self { used: total.checked_sub(available)?, total })
     }
 
     fn read() -> Option<Self> {
-        let mut info = MEMORYSTATUSEX {
-            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
+        let mut info = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         if unsafe { GlobalMemoryStatusEx(&mut info) } == 0 {
             return None;
         }
@@ -74,6 +73,47 @@ impl Memory {
 pub struct SystemReading {
     pub cpu: Option<f32>,
     pub memory: Option<Memory>,
+    pub battery: Battery,
+}
+
+/// The pack rate is not a CPU/GPU estimate or wall-socket power.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Battery {
+    #[default]
+    Unknown,
+    Connected,
+    Discharge(f32),
+}
+
+impl Battery {
+    fn from_state(s: &SYSTEM_BATTERY_STATE) -> Self {
+        if !s.BatteryPresent {
+            return Self::Unknown;
+        }
+        if !s.Discharging {
+            return if s.AcOnLine || s.Charging { Self::Connected } else { Self::Unknown };
+        }
+        // The SDK declares ULONG but documents a signed milliwatt rate.
+        // Reject contradictory flags, unknown/sentinel and impossible values.
+        let rate = s.Rate as i32;
+        if s.Charging || !(-2_000_000..=-10).contains(&rate) {
+            return Self::Unknown;
+        }
+        Self::Discharge((-rate) as f32 / 1000.0)
+    }
+    fn read() -> Self {
+        let mut state = SYSTEM_BATTERY_STATE::default();
+        let result = unsafe {
+            CallNtPowerInformation(
+                SystemBatteryState,
+                ptr::null(),
+                0,
+                (&mut state as *mut SYSTEM_BATTERY_STATE).cast(),
+                size_of::<SYSTEM_BATTERY_STATE>() as u32,
+            )
+        };
+        if result == 0 { Self::from_state(&state) } else { Self::Unknown }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -90,10 +130,7 @@ impl Times {
         }
         let ticks = |v: FILETIME| (v.dwHighDateTime as u64) << 32 | v.dwLowDateTime as u64;
         // Kernel time already includes idle time.
-        Some(Self {
-            idle: ticks(idle),
-            total: ticks(kernel).checked_add(ticks(user))?,
-        })
+        Some(Self { idle: ticks(idle), total: ticks(kernel).checked_add(ticks(user))? })
     }
 
     fn load_since(self, last: Self) -> Option<f32> {
@@ -111,10 +148,7 @@ struct Counter {
 }
 impl Counter {
     fn open(path: &str) -> Option<Self> {
-        let mut data = Self {
-            query: ptr::null_mut(),
-            counter: ptr::null_mut(),
-        };
+        let mut data = Self { query: ptr::null_mut(), counter: ptr::null_mut() };
         unsafe {
             if PdhOpenQueryW(ptr::null(), 0, &mut data.query) != 0 {
                 return None;
@@ -157,15 +191,17 @@ struct System {
 }
 impl System {
     fn new() -> Self {
-        Self {
-            last: None,
-            multi_group: unsafe { GetActiveProcessorGroupCount() } > 1,
-            fallback: None,
-            retry_at: None,
-        }
+        Self { last: None, multi_group: unsafe { GetActiveProcessorGroupCount() } > 1, fallback: None, retry_at: None }
     }
 
-    fn sample(&mut self) -> SystemReading {
+    fn sample(&mut self, metrics: Metrics) -> SystemReading {
+        SystemReading {
+            cpu: if metrics.has(Metric::Cpu) { self.load() } else { None },
+            memory: if metrics.any(&options::RAM) { Memory::read() } else { None },
+            battery: if metrics.has(Metric::Discharge) { Battery::read() } else { Battery::Unknown },
+        }
+    }
+    fn load(&mut self) -> Option<f32> {
         // GetSystemTimes only covers the calling processor group. On large
         // hosts ask for _Total across groups. Also try this on API failure.
         let now = if self.multi_group { None } else { Times::read() };
@@ -182,11 +218,7 @@ impl System {
             self.fallback = None;
             self.retry_at = None;
         }
-        let cpu = direct.or_else(|| self.fallback.as_ref()?.percent());
-        SystemReading {
-            cpu,
-            memory: Memory::read(),
-        }
+        direct.or_else(|| self.fallback.as_ref()?.percent())
     }
 }
 
@@ -227,9 +259,24 @@ fn source<S: 'static>(
     request
 }
 
+// Each provider owns its reply channel so a late result from a replaced
+// worker can never overwrite another session. Changing the CPU readout
+// leaves an unchanged GPU driver and its utilization counter running.
+struct Provider {
+    request: SyncSender<()>,
+    replies: Receiver<Update>,
+}
+impl Provider {
+    fn start<S: 'static>(hwnd: HWND, init: fn() -> S, read: impl Fn(&mut S) -> Update + Send + 'static) -> Self {
+        let (tx, replies) = mpsc::channel();
+        Self { request: source(hwnd, tx, init, read), replies }
+    }
+}
+
 pub struct Monitor {
-    requests: [SyncSender<()>; 3],
-    updates: Receiver<Update>,
+    sources: [Option<Provider>; 3],
+    pub metrics: Metrics,
+    pub interval: u32,
     opened: Instant,
     pub view: View,
 }
@@ -245,7 +292,8 @@ pub struct View {
 }
 
 fn push<T>(history: &mut VecDeque<T>, value: T) {
-    if history.len() == HISTORY {
+    let limit = options::history_len();
+    while history.len() >= limit {
         history.pop_front();
     }
     history.push_back(value);
@@ -291,8 +339,9 @@ impl View {
 
     fn expire(&mut self, time: Instant) -> bool {
         let mut changed = false;
+        let max_age = max_age();
         for (i, t) in self.last.iter_mut().enumerate() {
-            if t.is_some_and(|then| time.saturating_duration_since(then) >= STALE) {
+            if t.is_some_and(|then| time.saturating_duration_since(then) >= max_age) {
                 *t = None;
                 match i {
                     0 => self.system.clear(),
@@ -323,44 +372,75 @@ impl View {
 }
 
 impl Monitor {
-    pub fn open(hwnd: HWND) -> Self {
-        let opened = Instant::now();
-        cpu_sensor::poll();
-        let (tx, updates) = mpsc::channel();
-        let requests = [
-            source(hwnd, tx.clone(), System::new, |s| Update::System(s.sample())),
-            source(hwnd, tx.clone(), gpu::Gpus::new, |g| Update::Graphics(g.sample())),
-            source(hwnd, tx, temperature::CpuTemperature::new, |s| {
-                Update::Temperature(s.sample())
-            }),
-        ];
-        let cpu_name =
-            winrust_common::reg::get_text(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
-                .unwrap_or_default();
-        let cpu_name = cpu_name
-            .replace("(R)", "")
-            .replace("(TM)", "")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        Self {
-            requests,
-            updates,
-            opened,
-            view: View {
-                cpu_name,
-                ..Default::default()
-            },
+    pub fn open(hwnd: HWND, metrics: Metrics) -> Self {
+        let cpu_name = winrust_common::reg::get_text(
+            r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "ProcessorNameString",
+        )
+        .unwrap_or_default();
+        let cpu_name = cpu_name.replace("(R)", "").replace("(TM)", "").split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut monitor = Self {
+            sources: [None, None, None],
+            metrics: Metrics::empty(),
+            interval: options::interval_ms(),
+            opened: Instant::now(),
+            view: View { cpu_name, ..Default::default() },
+        };
+        monitor.configure(hwnd, metrics);
+        monitor
+    }
+
+    pub fn configure(&mut self, hwnd: HWND, next: Metrics) {
+        let old = self.metrics;
+        self.metrics = next;
+        let interval = options::interval_ms();
+        if self.interval != interval {
+            self.view.system.clear();
+            self.view.graphics.clear();
+            self.interval = interval;
+        }
+        // Selecting used memory and percentage uses one OS call. Neither
+        // the timer nor the providers need to restart to change the format.
+        let sys = |m: Metrics| (m.has(Metric::Cpu), m.any(&options::RAM), m.has(Metric::Discharge));
+        if sys(old) != sys(next) {
+            self.sources[0] =
+                next.system().then(|| Provider::start(hwnd, System::new, move |s| Update::System(s.sample(next))));
+            if !next.system() {
+                self.view.system.clear();
+                self.view.last[0] = None;
+            }
+        }
+        let graphics = |m: Metrics| options::GPU.map(|item| m.has(item));
+        if graphics(old) != graphics(next) {
+            let [load, temp, power] = graphics(next);
+            self.sources[1] = next
+                .any(&options::GPU)
+                .then(|| Provider::start(hwnd, gpu::Gpus::new, move |g| Update::Graphics(g.sample(load, temp, power))));
+            if !next.any(&options::GPU) {
+                self.view.graphics.clear();
+                self.view.last[1] = None;
+            }
+        }
+        if old.has(Metric::CpuTemp) != next.has(Metric::CpuTemp) {
+            self.opened = Instant::now();
+            self.view.cpu_temp = None;
+            self.view.last[2] = None;
+            self.sources[2] = next
+                .has(Metric::CpuTemp)
+                .then(|| Provider::start(hwnd, temperature::CpuTemperature::new, |s| Update::Temperature(s.sample())));
+        }
+        if next.cpu_reader() && !old.cpu_reader() {
+            cpu_sensor::poll();
         }
     }
 
     pub fn temperature_probe_complete(&self) -> bool {
-        self.view.temperature_probe_complete(self.opened.elapsed())
+        !self.metrics.has(Metric::CpuTemp) || self.view.temperature_probe_complete(self.opened.elapsed())
     }
 
     pub fn receive(&mut self) -> bool {
         let mut changed = false;
-        for event in self.updates.try_iter() {
+        for event in self.sources.iter().flatten().flat_map(|p| p.replies.try_iter()) {
             self.view.apply(event, Instant::now());
             changed = true;
         }
@@ -368,14 +448,14 @@ impl Monitor {
     }
 
     pub fn poll(&self, warmup: bool) {
-        if !warmup {
+        if !warmup && self.metrics.cpu_reader() {
             cpu_sensor::poll();
         }
         // Skip the external provider queries while the built-in sensor is
         // returning fresh data. Only rate counters need the warm-up tick.
         let count = if warmup || cpu_sensor::reading().is_some() { 2 } else { 3 };
-        for request in self.requests.iter().take(count) {
-            let _ = request.try_send(());
+        for provider in self.sources.iter().take(count).flatten() {
+            let _ = provider.request.try_send(());
         }
     }
 }
@@ -404,6 +484,50 @@ mod tests {
     }
 
     #[test]
+    fn battery_discharge_uses_signed_mw_and_rejects_unknowns() {
+        let mut s = SYSTEM_BATTERY_STATE {
+            BatteryPresent: true,
+            Discharging: true,
+            Rate: (-14_375i32) as u32,
+            ..Default::default()
+        };
+        assert_eq!(Battery::from_state(&s), Battery::Discharge(14.375));
+        for rate in [0, 10_000, u32::MAX, i32::MIN as u32] {
+            s.Rate = rate;
+            assert_eq!(Battery::from_state(&s), Battery::Unknown);
+        }
+        s.Discharging = false;
+        s.AcOnLine = true;
+        assert_eq!(Battery::from_state(&s), Battery::Connected);
+        s.BatteryPresent = false;
+        assert_eq!(Battery::from_state(&s), Battery::Unknown);
+    }
+
+    #[test]
+    fn empty_inline_selection_has_no_background_workers() {
+        let m = Monitor::open(ptr::null_mut(), Metrics::from_bits(0));
+        assert!(m.sources.iter().all(Option::is_none));
+        m.poll(false);
+    }
+
+    #[test]
+    fn memory_formats_share_a_worker_and_disabling_everything_disconnects_it() {
+        let hwnd = ptr::null_mut();
+        let mut monitor = Monitor::open(hwnd, Metrics::from_bits(64));
+        assert!(monitor.sources[0].is_some());
+        let start = Instant::now();
+        monitor.view.apply(Update::System(SystemReading::default()), start);
+        monitor.configure(hwnd, Metrics::from_bits(128));
+        assert_eq!(monitor.view.system.len(), 1);
+        assert_eq!(monitor.view.last[0], Some(start));
+        assert!(monitor.sources[1..].iter().all(Option::is_none));
+        monitor.configure(hwnd, Metrics::empty());
+        assert!(monitor.sources.iter().all(Option::is_none));
+        assert!(monitor.view.system.is_empty());
+        assert!(!monitor.receive());
+    }
+
+    #[test]
     fn deltas_do_not_invent_idle_samples() {
         let last = Times { idle: 40, total: 100 };
         let load = |idle, total| Times { idle, total }.load_since(last);
@@ -428,11 +552,7 @@ mod tests {
     fn gpu_selection_tracks_identity_across_reorder_and_unplug() {
         let t = Instant::now();
         let mut v = View::default();
-        let card = |id, temperature| GpuReading {
-            id,
-            temperature,
-            ..Default::default()
-        };
+        let card = |id, temperature| GpuReading { id, temperature, ..Default::default() };
         v.apply(Update::Graphics(vec![card(7, None), card(8, Some(44.0))]), t);
         assert_eq!(v.gpu().unwrap().1.id, 8);
         v.next_gpu();
@@ -454,18 +574,15 @@ mod tests {
         view.apply(Update::Temperature(Some(50.0)), t);
         for n in 0..90 {
             view.apply(
-                Update::System(SystemReading {
-                    cpu: Some(n as f32),
-                    memory: None,
-                }),
-                t + Duration::from_secs(4),
+                Update::System(SystemReading { cpu: Some(n as f32), ..Default::default() }),
+                t + Duration::from_secs(1),
             );
         }
-        assert!(view.expire(t + STALE));
+        assert!(view.expire(t + max_age()));
         assert!(view.cpu_temp.is_none());
-        assert_eq!(view.system.len(), HISTORY);
-        assert_eq!(view.system.front().unwrap().cpu, Some((90 - HISTORY) as f32));
-        assert!(view.expire(t + STALE + Duration::from_secs(4)));
+        assert_eq!(view.system.len(), options::history_len());
+        assert_eq!(view.system.front().unwrap().cpu, Some((90 - options::history_len()) as f32));
+        assert!(view.expire(t + max_age() + Duration::from_secs(4)));
         assert!(view.system.is_empty());
     }
 
@@ -486,14 +603,8 @@ mod tests {
         assert!(matches!(request.try_send(()), Err(TrySendError::Full(()))));
         drop(request);
         release.send(()).unwrap();
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(3)),
-            Ok(Update::Temperature(None))
-        ));
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(3)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        ));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)), Ok(Update::Temperature(None))));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 
     #[test]
@@ -502,12 +613,12 @@ mod tests {
         let mut primary = System::new();
         let mut fallback = System::new();
         fallback.multi_group = true;
-        let first = primary.sample();
+        let first = primary.sample(Metrics::default());
         assert!(first.cpu.is_none());
-        fallback.sample();
+        fallback.sample(Metrics::default());
         std::thread::sleep(Duration::from_secs(1));
-        let measured = primary.sample();
-        let alternate = fallback.sample();
+        let measured = primary.sample(Metrics::default());
+        let alternate = fallback.sample(Metrics::default());
         eprintln!("system {measured:?}, PDH {alternate:?}");
         assert!(measured.cpu.is_some_and(|p| (0.0..=100.0).contains(&p)));
         assert!(measured.memory.is_some());

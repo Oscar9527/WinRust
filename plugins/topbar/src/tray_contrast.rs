@@ -84,11 +84,7 @@ fn backing(tone: Tone, bg: u32) -> Option<u32> {
 }
 
 pub(super) fn bar_bg() -> u32 {
-    if glass() && glass_dark_bg() {
-        rgb(35, 40, 48)
-    } else {
-        pal().bg
-    }
+    pal().bg
 }
 
 pub(super) unsafe fn draw(dc: HDC, item: &TIcon, x: i32, y: i32, size: i32, bg: u32, pad: i32) {

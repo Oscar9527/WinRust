@@ -1,5 +1,7 @@
 //! GPU Engine counters provide per-process utilization. Sum processes on each
 //! engine, then report the busiest engine for each physical adapter.
+mod power;
+
 use super::{Counter, GpuReading};
 const ENGINE_PATH: &str = r"\GPU Engine(*)\Utilization Percentage";
 use std::{collections::HashMap, mem, ptr};
@@ -16,6 +18,9 @@ struct Adapter {
     id: u64,
     name: String,
     handle: Option<u32>,
+    vendor: u32,
+    device: u32,
+    address: Option<power::Address>,
 }
 
 impl Drop for Adapter {
@@ -29,7 +34,7 @@ impl Drop for Adapter {
 }
 
 impl Counter {
-    fn sample(&self) -> Option<HashMap<u64, f32>> {
+    fn sample(&self, buffer: &mut Vec<usize>) -> Option<HashMap<u64, f32>> {
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
                 return None;
@@ -49,7 +54,7 @@ impl Counter {
             // The returned buffer contains both the aligned items and their
             // UTF-16 names. A usize allocation provides the required alignment.
             for _ in 0..2 {
-                let mut buffer = vec![0usize; (size as usize).div_ceil(mem::size_of::<usize>())];
+                buffer.resize((size as usize).div_ceil(mem::size_of::<usize>()), 0);
                 let status = PdhGetFormattedCounterArrayW(
                     self.counter,
                     PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
@@ -61,14 +66,18 @@ impl Counter {
                     continue;
                 }
                 if status != 0
-                    || count as usize > buffer.len() * mem::size_of::<usize>() / mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
+                    || count as usize
+                        > buffer.len() * mem::size_of::<usize>() / mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>()
                 {
                     return None;
                 }
-                let items = std::slice::from_raw_parts(buffer.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(), count as usize);
+                let items =
+                    std::slice::from_raw_parts(buffer.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(), count as usize);
                 let mut engines = HashMap::<(u64, u32, u32), f64>::new();
                 for item in items {
-                    if item.szName.is_null() || !matches!(item.FmtValue.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) {
+                    if item.szName.is_null()
+                        || !matches!(item.FmtValue.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+                    {
                         continue;
                     }
                     let value = item.FmtValue.Anonymous.doubleValue;
@@ -79,7 +88,7 @@ impl Counter {
                     // provider returns malformed data. Parse ASCII keys on the stack.
                     let remaining = buffer.as_ptr_range().end as usize;
                     let addr = item.szName as usize;
-                    if addr < buffer.as_ptr() as usize || addr >= remaining || addr % 2 != 0 {
+                    if addr < buffer.as_ptr() as usize || addr >= remaining || !addr.is_multiple_of(2) {
                         continue;
                     }
                     let name = std::slice::from_raw_parts(item.szName, ((remaining - addr) / 2).min(256));
@@ -148,10 +157,7 @@ fn adapters() -> Vec<Adapter> {
         if result.iter().any(|a: &Adapter| a.id == id) {
             continue;
         }
-        let mut open = D3DKMT_OPENADAPTERFROMLUID {
-            AdapterLuid: luid,
-            ..Default::default()
-        };
+        let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, ..Default::default() };
         let handle = if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) }.is_ok() {
             // Filter software and indirect display-only adapters when the
             // driver exposes the type. Preserve the adapter if the query fails.
@@ -174,14 +180,14 @@ fn adapters() -> Vec<Adapter> {
         } else {
             None
         };
-        let end = desc
-            .Description
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(desc.Description.len());
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned();
+        let address = handle.and_then(adapter_address);
         result.push(Adapter {
             id,
+            vendor: desc.VendorId,
+            device: desc.DeviceId,
+            address,
             name: if name.is_empty() { "GPU".into() } else { name },
             handle,
         });
@@ -190,7 +196,21 @@ fn adapters() -> Vec<Adapter> {
     result
 }
 
-fn temperature(handle: u32) -> Option<f32> {
+fn adapter_address(handle: u32) -> Option<power::Address> {
+    let mut data = D3DKMT_ADAPTERADDRESS::default();
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: handle,
+        Type: KMTQAITYPE_ADAPTERADDRESS,
+        pPrivateDriverData: (&mut data as *mut D3DKMT_ADAPTERADDRESS).cast(),
+        PrivateDriverDataSize: mem::size_of_val(&data) as u32,
+    };
+    if unsafe { D3DKMTQueryAdapterInfo(&mut query) }.is_err() {
+        return None;
+    }
+    power::Address::new(data.BusNumber, data.DeviceNumber, data.FunctionNumber)
+}
+
+fn performance_data(handle: u32) -> Option<D3DKMT_ADAPTER_PERFDATA> {
     let mut data = D3DKMT_ADAPTER_PERFDATA::default();
     let mut query = D3DKMT_QUERYADAPTERINFO {
         hAdapter: handle,
@@ -201,16 +221,21 @@ fn temperature(handle: u32) -> Option<f32> {
     if unsafe { D3DKMTQueryAdapterInfo(&mut query) }.is_err() {
         return None;
     }
-    // Windows reports tenths of a degree Celsius. Zero and values outside
-    // the plausible sensor range are treated as unavailable.
-    (1..=1500)
-        .contains(&data.Temperature)
-        .then_some(data.Temperature as f32 / 10.0)
+    Some(data)
+}
+
+fn temperature(data: &D3DKMT_ADAPTER_PERFDATA) -> Option<f32> {
+    (1..=1500).contains(&data.Temperature).then_some(data.Temperature as f32 / 10.0)
 }
 
 pub(super) struct Gpus {
     adapters: Vec<Adapter>,
     counter: Option<Counter>,
+    counter_buffer: Vec<usize>,
+    power: Option<power::Nvml>,
+    power_attempted: bool,
+    amd: Option<power::amd::Amd>,
+    amd_attempted: bool,
     ticks: u32,
 }
 
@@ -218,29 +243,125 @@ impl Gpus {
     pub(super) fn new() -> Self {
         Self {
             adapters: adapters(),
-            counter: Counter::open(ENGINE_PATH),
+            counter: None,
+            counter_buffer: Vec::new(),
+            power: None,
+            power_attempted: false,
+            amd: None,
+            amd_attempted: false,
             ticks: 0,
         }
     }
 
-    pub(super) fn sample(&mut self) -> Vec<GpuReading> {
-        // Refresh after topology changes or driver recovery without rebuilding
-        // the counter query on every sample.
-        if self.ticks != 0 && self.ticks % 15 == 0 {
-            self.adapters = adapters();
-            if self.counter.is_none() {
+    pub(super) fn sample(
+        &mut self,
+        usage: bool,
+        temperature_requested: bool,
+        power_requested: bool,
+    ) -> Vec<GpuReading> {
+        if !power_requested {
+            self.power = None;
+            self.power_attempted = false;
+            self.amd = None;
+            self.amd_attempted = false;
+        }
+        if !(usage || temperature_requested || power_requested) {
+            return Vec::new();
+        }
+        // Periodically recover from topology changes and driver restarts.
+        if self.ticks != 0 && self.ticks.is_multiple_of(15) {
+            let refreshed = adapters();
+            let same_topology = self.adapters.len() == refreshed.len()
+                && self.adapters.iter().zip(&refreshed).all(|(a, b)| {
+                    a.id == b.id && a.vendor == b.vendor && a.device == b.device && a.address == b.address
+                });
+            self.adapters = refreshed;
+            // Keep a working NVML session across unchanged topology refreshes.
+            if !same_topology || self.power.is_none() {
+                self.power = None;
+                self.power_attempted = false;
+            }
+            if !same_topology || self.amd.is_none() {
+                self.amd = None;
+                self.amd_attempted = false;
+            }
+            if usage && self.counter.is_none() {
                 self.counter = Counter::open(ENGINE_PATH);
             }
         }
         self.ticks = self.ticks.wrapping_add(1);
-        let usage = self.counter.as_ref().and_then(Counter::sample);
+        // Recent engine activity is also evidence of an active adapter.
+        // Some drivers leave PowerStateOverride at zero even while rendering.
+        let need_usage =
+            usage || (power_requested && self.adapters.iter().any(|a| matches!(a.vendor, 0x10de | 0x1002)));
+        let usage_values = if need_usage {
+            if self.counter.is_none() {
+                self.counter = Counter::open(ENGINE_PATH);
+            }
+            self.counter.as_ref().and_then(|c| c.sample(&mut self.counter_buffer))
+        } else {
+            None
+        };
+        // Query WDDM only for requested temperature. Power-only sampling uses
+        // PDH activity, avoiding extra driver queries on idle adapters.
+        let data: Vec<_> = self
+            .adapters
+            .iter()
+            .map(|a| if temperature_requested { a.handle.and_then(performance_data) } else { None })
+            .collect();
+        let active = |i: usize, a: &Adapter| {
+            data[i].as_ref().is_some_and(|d| d.PowerStateOverride == 1)
+                || usage_values.as_ref().and_then(|u| u.get(&a.id)).is_some_and(|v| *v > 0.0)
+        };
+        // Release the vendor session when no NVIDIA adapter has recent
+        // activity so that monitoring does not keep a discrete GPU awake.
+        if self.power.is_some() && !self.adapters.iter().enumerate().any(|(i, a)| a.vendor == 0x10de && active(i, a)) {
+            self.power = None;
+            self.power_attempted = false;
+        }
+        if power_requested && !self.power_attempted {
+            let nvidia: Vec<_> = self
+                .adapters
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.vendor == 0x10de)
+                .map(|(i, a)| (a.id, a.device, a.address, active(i, a)))
+                .collect();
+            // NVML handle acquisition can initialize a device. Defer it until
+            // all NVIDIA display adapters are already powered on.
+            if !nvidia.is_empty() && nvidia.iter().all(|a| a.2.is_some() && a.3) {
+                self.power_attempted = true;
+                self.power = power::Nvml::open(&nvidia);
+            }
+        }
+        let amd_active = self.adapters.iter().enumerate().any(|(i, a)| a.vendor == 0x1002 && active(i, a));
+        if self.amd.is_some() && !amd_active {
+            self.amd = None;
+            self.amd_attempted = false;
+        }
+        if power_requested && amd_active && !self.amd_attempted {
+            let amd_adapters: Vec<_> =
+                self.adapters.iter().filter(|a| a.vendor == 0x1002).map(|a| (a.id, a.device, a.address)).collect();
+            self.amd_attempted = true;
+            self.amd = power::amd::Amd::open(&amd_adapters);
+        }
         self.adapters
             .iter()
-            .map(|adapter| GpuReading {
+            .enumerate()
+            .map(|(i, adapter)| GpuReading {
                 id: adapter.id,
                 name: adapter.name.clone(),
-                usage: usage.as_ref().and_then(|u| u.get(&adapter.id).copied()),
-                temperature: adapter.handle.and_then(temperature),
+                usage: if usage { usage_values.as_ref().and_then(|u| u.get(&adapter.id).copied()) } else { None },
+                temperature: if temperature_requested { data[i].as_ref().and_then(temperature) } else { None },
+                power: if power_requested && active(i, adapter) {
+                    if adapter.vendor == 0x1002 {
+                        self.amd.as_ref().and_then(|p| p.watts(adapter.id))
+                    } else {
+                        self.power.as_ref().and_then(|p| p.watts(adapter.id))
+                    }
+                } else {
+                    None
+                },
             })
             .collect()
     }
@@ -277,11 +398,39 @@ mod tests {
     }
 
     #[test]
+    fn no_metrics_does_not_open_providers_or_advance_sampler() {
+        let mut gpus = Gpus {
+            adapters: Vec::new(),
+            counter: None,
+            counter_buffer: Vec::new(),
+            power: None,
+            power_attempted: false,
+            amd: None,
+            amd_attempted: false,
+            ticks: 0,
+        };
+        assert!(gpus.sample(false, false, false).is_empty());
+        assert_eq!(gpus.ticks, 0);
+        assert!(gpus.counter.is_none() && gpus.power.is_none());
+    }
+
+    #[test]
     #[ignore = "requires a Windows machine with GPU drivers"]
     fn live_diagnostic() {
         let mut gpus = Gpus::new();
-        eprintln!("first: {:?}", gpus.sample());
+        for adapter in &gpus.adapters {
+            eprintln!(
+                "adapter {} vendor={:04x} device={:04x} address={:?} powered={:?}",
+                adapter.name,
+                adapter.vendor,
+                adapter.device,
+                adapter.address,
+                adapter.handle.and_then(performance_data).map(|d| d.PowerStateOverride)
+            );
+        }
+        eprintln!("first: {:?}", gpus.sample(true, true, true));
+        eprintln!("NVML attempted={} available={}", gpus.power_attempted, gpus.power.is_some());
         std::thread::sleep(std::time::Duration::from_secs(2));
-        eprintln!("second: {:?}", gpus.sample());
+        eprintln!("second: {:?}", gpus.sample(true, true, true));
     }
 }

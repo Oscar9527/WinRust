@@ -5,14 +5,64 @@ use std::sync::{
     mpsc::{self, Receiver, Sender},
 };
 
-pub(super) struct Icon(pub isize);
-impl Drop for Icon {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                DestroyIcon(self.0 as HICON);
-            }
+// Keep pixels, not HICONs, HWNDs or memory DCs, between menu invocations.
+// One page at most: 24 * 80 * 80 * 4 bytes even on high-DPI monitors.
+const PAGE: usize = COLS * 4;
+const MAX_SIDE: i32 = 80;
+pub(super) struct Icon {
+    pixels: Box<[u32]>,
+    size: i32,
+}
+impl Icon {
+    unsafe fn load(name: &str, size: i32, scratch: &mut fly::FlyDib) -> Self {
+        let mut image = Self { pixels: Box::default(), size };
+        let Some((dc, bits)) = scratch.ensure(null_mut(), size, size) else {
+            return image;
+        };
+        let ic = catalog::icon(name, size);
+        if ic.is_null() {
+            return image;
         }
+        let count = (size * size) as usize;
+        std::ptr::write_bytes(bits, 0, count);
+        let ok = raster_icon(dc, bits, ic, size, size);
+        DestroyIcon(ic);
+        let pixels = std::slice::from_raw_parts(bits, count);
+        if ok {
+            image.pixels = pixels.into();
+        }
+        image
+    }
+    pub unsafe fn draw(&self, dc: HDC, x: i32, y: i32, n: i32) -> bool {
+        let (target, gp) = FRAME_GP.get();
+        if self.pixels.is_empty() || dc != target || gp.is_null() {
+            return false;
+        }
+        let mut bitmap = null_mut();
+        let s = self.size;
+        if GdipCreateBitmapFromScan0(s, s, s * 4, PIXEL_FORMAT_32BPP_PARGB, self.pixels.as_ptr().cast(), &mut bitmap)
+            != 0
+            || bitmap.is_null()
+        {
+            return false;
+        }
+        let ok =
+            GdipDrawImageRectRectI(gp, bitmap.cast(), x, y, n, n, 0, 0, s, s, UnitPixel, null(), 0, null_mut()) == 0;
+        GdipDisposeImage(bitmap.cast());
+        ok
+    }
+}
+
+struct WarmPage {
+    catalog: std::sync::Weak<Vec<App>>,
+    size: i32,
+    icons: HashMap<usize, Icon>,
+}
+thread_local! {static WARM:RefCell<Option<WarmPage>>=const{RefCell::new(None)};}
+pub(super) fn expire() {
+    WARM.set(None);
+    if let Ok(mut list) = RECENT.try_lock() {
+        *list = None;
     }
 }
 
@@ -24,14 +74,13 @@ enum ResultItem {
 // for the mutex. Names expire after a minute and no icons live here.
 static RECENT: Mutex<Option<(u64, Arc<Vec<App>>)>> = Mutex::new(None);
 fn recent(slot: &Option<(u64, Arc<Vec<App>>)>, now: u64) -> Option<Arc<Vec<App>>> {
-    slot.as_ref()
-        .filter(|(time, _)| now.saturating_sub(*time) <= 60_000)
-        .map(|(_, a)| a.clone())
+    slot.as_ref().filter(|(time, _)| now.saturating_sub(*time) <= 60_000).map(|(_, a)| a.clone())
 }
 pub(super) struct Library {
     pub apps: Arc<Vec<App>>,
     pub pins: Vec<String>,
     pub icons: HashMap<usize, Icon>,
+    size: i32,
     pub loading: bool,
     request: Sender<Vec<usize>>,
     receive: Receiver<ResultItem>,
@@ -46,10 +95,7 @@ fn initial_pins(apps: &[App], names: &[String]) -> Vec<String> {
     });
     let tools = catalog::utilities()
         .into_iter()
-        .filter_map(|(title, exe, _)| {
-            apps.iter()
-                .find(|a| catalog::utility_name(&a.name, title, exe))
-        });
+        .filter_map(|(title, exe, _)| apps.iter().find(|a| catalog::utility_name(&a.name, title, exe)));
     for a in dock.chain(tools) {
         if !out.contains(&a.target) {
             out.push(a.target.clone());
@@ -67,9 +113,7 @@ fn default_pins(apps: &[App]) -> Vec<String> {
             .take(20)
             .filter_map(|pin| {
                 let path = wstr_of(&pin.lnk);
-                std::path::Path::new(&path)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
+                std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_string())
             })
             .collect::<Vec<_>>()
     });
@@ -88,10 +132,15 @@ impl Library {
         let now = unsafe { now_ms() };
         let cached = RECENT.try_lock().ok().and_then(|slot| recent(&slot, now));
         let apps = cached.clone().unwrap_or_default();
-        let pins = catalog::read_pins().unwrap_or_else(|| default_pins(&apps));
+        let pins = catalog::canonical_pins(&apps, catalog::read_pins().unwrap_or_else(|| default_pins(&apps)));
         let (req, rx) = mpsc::channel::<Vec<usize>>();
         let (tx, replies) = mpsc::channel();
-        let size = sc(48);
+        let size = sc(42).clamp(24, MAX_SIDE);
+        let icons = WARM
+            .take()
+            .filter(|page| page.size == size && page.catalog.ptr_eq(&Arc::downgrade(&apps)))
+            .map(|page| page.icons)
+            .unwrap_or_default();
         let window = hwnd as isize;
         let loading = cached.is_none();
         // This worker owns Shell COM and only decodes icons on the current page.
@@ -99,12 +148,14 @@ impl Library {
         let started = thread::Builder::new()
             .name("Start catalog".into())
             .spawn(move || unsafe {
+                let shell = std::cell::OnceCell::new();
+                let session = || shell.get_or_init(catalog::ShellSession::open);
                 let apps = if let Some(a) = cached {
                     a
                 } else {
                     let mut slot = RECENT.lock().unwrap_or_else(|e| e.into_inner());
                     let a = recent(&slot, now_ms()).unwrap_or_else(|| {
-                        let a = Arc::new(catalog::scan());
+                        let a = Arc::new(catalog::scan(session()));
                         *slot = Some((now_ms(), a.clone()));
                         a
                     });
@@ -115,19 +166,17 @@ impl Library {
                     PostMessageW(window as HWND, READY, 0, 0);
                     a
                 };
-                let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let mut scratch = fly::FlyDib::empty();
                 'worker: while let Ok(page) = rx.recv() {
+                    session();
                     for index in page {
                         let Some(app) = apps.get(index) else { continue };
-                        let icon = Icon(catalog::icon(&app.target, size) as isize);
+                        let icon = Icon::load(&app.target, size, &mut scratch);
                         if tx.send(ResultItem::Image(index, icon)).is_err() {
                             break 'worker;
                         }
                         PostMessageW(window as HWND, READY, 0, 0);
                     }
-                }
-                if initialized {
-                    windows::Win32::System::Com::CoUninitialize();
                 }
             })
             .is_ok();
@@ -138,15 +187,17 @@ impl Library {
             request: req,
             receive: replies,
             pending: HashSet::new(),
-            icons: HashMap::new(),
+            icons,
+            size,
         }
     }
-    pub fn receive(&mut self) -> bool {
+    pub fn receive(&mut self, images: &mut Vec<usize>) -> bool {
         let mut changed = false;
         for result in self.receive.try_iter() {
             match result {
                 ResultItem::List(list) => {
                     self.apps = list;
+                    self.pins = catalog::canonical_pins(&self.apps, std::mem::take(&mut self.pins));
                     self.loading = false;
                     if self.pins.is_empty() && catalog::read_pins().is_none() {
                         self.pins = default_pins(&self.apps);
@@ -155,6 +206,9 @@ impl Library {
                 }
                 ResultItem::Image(i, icon) => {
                     self.pending.remove(&i);
+                    if !icon.pixels.is_empty() {
+                        images.push(i);
+                    }
                     self.icons.insert(i, icon);
                 }
             }
@@ -162,19 +216,12 @@ impl Library {
         changed
     }
     pub fn show(&mut self, visible: &[usize]) {
-        if self.icons.len() > 48 {
-            self.icons.retain(|i, icon| {
-                if visible.contains(i) {
-                    true
-                } else {
-                    evict_icon_cache(icon.0 as HICON);
-                    false
-                }
-            });
+        if self.icons.len() > PAGE * 2 {
+            self.icons.retain(|i, _| visible.contains(i));
         }
         let mut wanted = Vec::new();
         for &i in visible {
-            if self.pending.len() >= 48 {
+            if self.pending.len() >= PAGE * 2 {
                 break;
             }
             if !self.icons.contains_key(&i) && self.pending.insert(i) {
@@ -201,18 +248,22 @@ impl Library {
         self.pins = next;
         true
     }
-    pub fn pinned(&self) -> Vec<usize> {
-        self.pins
-            .iter()
-            .filter_map(|t| self.apps.iter().position(|a| &a.target == t))
-            .collect()
-    }
 }
 impl Drop for Library {
     fn drop(&mut self) {
-        for ic in self.icons.values() {
-            evict_icon_cache(ic.0 as HICON);
+        if self.icons.is_empty() {
+            return;
         }
+        let home = Grid::new(&self.apps, &self.pins, "");
+        let mut icons = HashMap::with_capacity(PAGE);
+        for &i in home.visible(true).iter().chain(home.visible(false)) {
+            if let Some(icon) = self.icons.remove(&i)
+                && !icon.pixels.is_empty()
+            {
+                icons.insert(i, icon);
+            }
+        }
+        WARM.set(Some(WarmPage { catalog: Arc::downgrade(&self.apps), size: self.size, icons }));
     }
 }
 #[cfg(test)]
@@ -221,17 +272,10 @@ mod tests {
     #[test]
     fn initial_pins_prefer_dock_order_and_skip_missing_entries() {
         let util = catalog::utilities();
-        let apps = [util[1].0, util[3].0, "Editor"].map(|s| App {
-            name: s.into(),
-            target: format!("{s}.lnk"),
-        });
+        let apps = [util[1].0, util[3].0, "Editor"].map(|s| App::new(s.into(), format!("{s}.lnk")));
         assert_eq!(
             initial_pins(&apps, &["Missing".into(), "Editor".into(), "editor".into()]),
-            [
-                "Editor.lnk".to_owned(),
-                format!("{}.lnk", util[1].0),
-                format!("{}.lnk", util[3].0)
-            ]
+            ["Editor.lnk".to_owned(), format!("{}.lnk", util[1].0), format!("{}.lnk", util[3].0)]
         );
     }
 }

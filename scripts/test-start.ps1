@@ -30,7 +30,10 @@ public static class DockLauncherTest {
     static IntPtr Dock() {return FindWindowEx(IntPtr.Zero,IntPtr.Zero,"topbar",null);}
     public static IntPtr Menu() {return FindWindowEx(IntPtr.Zero,IntPtr.Zero,"WinRust.Start",null);}
     public static bool IsOurs() {return Menu()!=IntPtr.Zero && Owner(Menu())==Owner(Dock()) && GetForegroundWindow()==Menu();}
-    public static bool KeysUp() {return GetAsyncKeyState(91)>=0 && GetAsyncKeyState(92)>=0;}
+    public static bool KeysUp() {
+        foreach(int key in new[]{1,2,16,17,18,91,92}) if(GetAsyncKeyState(key)<0) return false;
+        return true;
+    }
     public static string Check() {
         var w=Menu();
         var dock=Dock();
@@ -55,7 +58,7 @@ public static class DockLauncherTest {
 if (!(Get-Process -Name topbar -ErrorAction SilentlyContinue)) {throw 'Start WinRust Dock first.'}
 if ([DockLauncherTest]::Menu() -ne [IntPtr]::Zero) {throw 'Close the launcher first.'}
 function Send-LauncherKey([byte]$key) {
-    if (![DockLauncherTest]::KeysUp()) { throw 'Win key held down.' }
+    if (![DockLauncherTest]::KeysUp()) { throw 'Release modifier keys and mouse buttons before testing.' }
     [DockLauncherTest]::keybd_event($key,0,1,[UIntPtr]::Zero)
     try {Start-Sleep -Milliseconds 60}
     finally {[DockLauncherTest]::keybd_event($key,0,3,[UIntPtr]::Zero)}

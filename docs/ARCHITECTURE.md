@@ -5,14 +5,14 @@
 - `show_desktop.rs` 负责 Win+D 兼容模式。Windows 11 默认开启，Windows 10 默认关闭。开启时向主窗口注册键盘 Raw Input 通知，不抢占快捷键，不轮询，不持久化按键或窗口信息。关闭及退出时注销。仅识别完整 Win+D，兼容系统消费 D 按下事件的情况。窗口焦点或最小化状态变化会取消等待。按键松开约 550 毫秒后复核输入时间、前台窗口身份、普通窗口列表和位置、Explorer 响应及全屏状态。若开始菜单或搜索仍占前台，先发 Esc，约 250 毫秒后复核原有应用。检查总时限 1350 毫秒。普通应用前台时用一批带标记的 SendInput 补发一次 Win+D，避免后台 COM 请求被忽略。忽略自身标记和补发后 300 毫秒内的检测事件。若先收起了开始菜单或搜索，则只调用一次 IShellDispatch4::ToggleDesktop。两个分支互斥。日志中的 desktop-retry-requested 只表示请求被接受。
 
 - `plugins/topbar` 是 Dock 主程序。主窗口负责绘制图标和文字，处理点击、窗口切换和悬停动画。`common` 提供样式、语言与 Windows 工具函数。
-- `common/src/style.rs` 使用统一的浅色毛玻璃主题。`native_glass.rs` 在受支持的 Windows 11 设备上用系统合成器更新横向 Dock 的模糊背景，Windows 10 默认走轻量半透明路径。`fly.rs` 的弹出面板在打开时对所在区域做一次降采样，关闭后释放背景。
+- `common/src/style.rs` 只提供浅色毛玻璃。横向 Dock 的背景模式由 `topbar-frost.txt` 控制。自动模式在 Windows 10 上用轻量遮罩，在支持透明效果的 Windows 11 上用 DWM。合成器不可用时仍绘制前景。胶囊两端、阴影和中间一列共用像素缓存。`native_glass.rs` 按高度复用圆角区域的位置和宽度，动画期间分批移动窗口。`glass_panel.rs` 只在弹出窗口时采集所需矩形的缩小背景，不轮询桌面。
 - `task_window.rs` 排除桌面和任务栏窗口，保留普通文件夹。菜单回调复核窗口所属线程和进程，禁止对 Explorer、系统桌面进程和 Dock 本身执行结束进程操作。
 - `native_taskbar.rs` 标记并隐藏 Explorer 的任务栏窗口。独立等待进程在 Dock 结束后检查标记并恢复窗口。无需注册系统服务，不写入 Windows 的自动隐藏偏好。副屏只在有 Dock 时隐藏原生栏。
 - 纯 Dock 的托盘箭头只显示 topbar_trayfly。overflow.rs 在打开面板时短暂创建不可见的 Shell_TrayWnd，广播 TaskbarCreated 请求应用重新注册，并将收到的 WM_COPYDATA 转交 Explorer。有效缓存复用 15 秒。首次请求约 700 毫秒后检查结果，已有图标则继续接收 500 毫秒，仍空则在 120 毫秒后补试一次。整轮定时等待共享 2 秒预算，系统调度和同步转发耗时可能推迟实际刷新。首条消息设置 16 毫秒重绘定时器，后续消息不推迟该刷新。关闭面板或进入开始菜单会释放临时接收窗口。该方式无法完整复制 Windows 的图标排序和固定状态，也可能漏掉未响应的应用。
 - `tools/pure-dock/SwitchDock.cs` 内嵌 Dock 和旧版托管配置块。清理标准旧安装或恢复匹配的旧版搜索设置时请求管理员权限。用户启动项为 `WinRustPureDock`，个人配置保存在用户数据目录。安装和升级从当前用户的 DesktopDirectory 和 Programs 获取真实目录，创建指向 PureDock 中 topbar.exe 的快捷方式。只更新同一目标且无参数的快捷方式。构建后在 Windows PowerShell 中运行 `.\scripts\test-dock-shortcuts.ps1` 可使用临时目录验证安装包中的快捷方式代码。
 
 - `launcher/input.rs` 在独立输入线程区分单按 Win 与组合键。只在单按释放并成功发送屏蔽和释放事件后，才通知主线程切换 WinRust 菜单。失败时保留系统行为。`launcher.rs` 处理菜单窗口、输入法、交互和启动请求。`launcher/layout.rs` 结合显示器工作区与 Dock 上沿计算位置和缩放。`launcher/paint.rs` 负责界面绘制。
-- `launcher/catalog.rs` 在本机枚举开始菜单快捷方式、AppsFolder 和系统工具。`launcher/library.rs` 在后台请求当前页的图标。重新打开时可复用 60 秒内的应用目录，F5 可主动刷新。关闭时释放菜单的图标和位图。固定项按启动目标独立保存。
+- `launcher/catalog.rs` 在本机枚举开始菜单快捷方式、AppsFolder 和系统工具。`launcher/grid.rs` 统一键盘导航、固定和结果分页。`launcher/library.rs` 在后台读取当前页的图标，可复用 60 秒内的应用目录，F5 强制刷新。关闭时释放绘图表面、字体与图标句柄，只短暂保留同一应用目录和尺寸的一页图标像素，最多 24 × 80 × 80 × 4 字节。独立的固定列表保存在 `%APPDATA%\topbar-launcher-pins.bin`。
 - `win_reveal.rs` 观察系统的搜索和开始面板，避免搜索期间触发预览或工作区调整。WinRust 不再移动系统面板。Win+S 等组合键仍由 Windows 处理。
 - `scripts/build-pure-dock.ps1` 将程序压缩后嵌入安装器。`SwitchDock.cs` 流式解压并按块比较文件，避免同时把完整程序读入多个字节数组。
 
@@ -46,13 +46,18 @@ SearchRepair.cs 仅在交互安装后检测旧版 rust-search。必须同时匹�
 
 当切换失败时，只有 Dock 仍持有前台、用户没有新操作、原窗口进程未变且仍可见可用时才尝试交还焦点。日志中的 `return-requested` 和 `return-rejected` 表示 Windows 对这次交还请求的返回值。
 
-### 内置 CPU 测温
+### 底栏监控与硬件传感器
+
+`performance/options.rs` 用 9 个位表示读数，另外一位区分默认值与主动全关。更改项目时按需重建系统、GPU 或温度数据源。每个数据源有自己的回传通道，旧线程完成时不能覆盖新结果。图表只保留约一分钟的使用率样本。显示细节时补采基础数据，不会因此额外开启 CPU 提权或显卡功耗采集。`bar_readout.rs` 在字号、尺寸、颜色或内容变化时更新透明文字层。
+
+GPU 使用率来自 Windows 性能计数器，温度来自 WDDM。以设备地址和设备 ID 对应 NVML 或 ADL 读数，拒绝多义映射。GPU 瓦数默认不采集。电池放电功率使用系统电池接口的有符号放电速率。接电、数据不可用和正常放电会分别显示。
+
 
 使用 `scripts/build-pure-dock.ps1` 生成完整安装包和便携版。开发机使用 .NET SDK 10 和 .NET Framework 的 C# 编译器。构建脚本按 `tools/cpu-sensor/packages.lock.json` 还原依赖，验证 BlackSharp.Driver 程序集、HAWK 驱动的哈希与微软硬件签名，执行无需管理员权限的自检。分发包包含 [LibreHardwareMonitorLib 和 BlackSharp 的许可及源码位置](../tools/cpu-sensor/NOTICE.txt) 与 [上游第三方声明](../tools/cpu-sensor/THIRD-PARTY-NOTICES.txt)。运行时仅需 Windows x64 及 .NET Framework 4.7.2 或更高版本。
 
-主屏 Dock 可见且启用性能监视器时，在常规采样时检查已有温度。启动后等待异步温度查询返回或满 8 秒，未完成查询时不把暂缺的读数当作没有传感器。没有有效读数且未关闭自动测温时，解出内置读取器并申请管理员授权。自动模式用 %APPDATA%\topbar-no-cpu-sensor.txt 保存停用选择。预览、离线渲染和测试进程不会自动提权。主程序保留原权限。读取器使用 LibreHardwareMonitorLib 的 CPU 类别，按需加载 HAWK，按处理器分别优先选择封装温度或 Tdie，也识别老款 AMD 的 CPU Cores、单个 CCD 的 Tdie 和混合架构核心传感器。多路处理器取各路有效读数中的最高值。缺失、超出范围或超过 6 秒的数据不参与显示。连续三次无法取得温度会退出。若已有外部传感器数据，用户可直接使用。
+主屏 Dock 显示并选中 CPU 温度或封装功耗时，内置模块才可能启动。单选温度时优先等待现有来源返回，最长 8 秒。选中功耗时，已有温度不能替代缺少的功率。使用 `%APPDATA%\topbar-no-cpu-sensor.txt` 保存停止自动启动的选择。测试和预览进程不自动提权。主程序保留原权限。读取器只启用 LibreHardwareMonitor 的 CPU 类别。多路 CPU 取各路有效温度中的最高值，功耗仅在每路都有独立、有效的封装功耗时合计。连续三次两项都读不到时退出。
 
-读取器只接收 Dock 的进程号和随机会话标识。它等待采样事件与 Dock 进程的退出信号，使用 16 字节会话内共享内存传递开关和带时间戳的温度。底栏和详情共用 2 秒的节拍，均隐藏时不请求新样本。关闭内置测温、关闭监视器或退出 Dock 时释放读取器。驱动打开失败、测温失败或用户拒绝授权时，同一会话内不重复申请。读取器通过退出码返回可用的 Windows 驱动错误号。
+读取器只接收 Dock 进程号和随机会话标识。24 字节的进程间共享区在偏移 0 存开关，偏移 8 和 16 各存一份独立时间戳及温度、功耗数据。主程序拒绝无效、超出量程或超过 6 秒的传感器数据。读取器只等待采样事件和进程退出信号。底栏和详情共用 1、2 或 5 秒的刷新间隔，内置读取器两次采样至少间隔 1.5 秒。均隐藏时不请求新样本，关闭传感器或退出时释放读取器。
 
 运行 `cargo test --locked -p topbar managed_transport -- --ignored` 可用单独编译的无驱动测试进程检查跨进程读数、等待与退出。实际硬件兼容性需在允许加载驱动的目标机上另行验证。
 
