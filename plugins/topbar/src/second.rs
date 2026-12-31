@@ -116,7 +116,7 @@ pub(crate) unsafe fn update(main: HWND, reveal: bool) {
         let b = bar_rect(area, height(), at_top());
         let edge = if at_top() { pt.y == area[1] } else { pt.y == area[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
-        let show = !native_taskbar::yielded() && (reveal || covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open()));
+        let show = reveal || covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);

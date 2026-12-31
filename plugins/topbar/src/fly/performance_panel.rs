@@ -40,7 +40,7 @@ fn bar() -> HWND {
 }
 
 fn visible() -> bool {
-    is_open(Kind::Performance) || (!FULLSCREEN.load(Relaxed) && !DESK_HIDE.load(Relaxed) && !native_taskbar::yielded())
+    is_open(Kind::Performance) || (!FULLSCREEN.load(Relaxed) && !DESK_HIDE.load(Relaxed))
 }
 
 pub(crate) unsafe fn sync(hwnd: HWND) {
@@ -164,7 +164,7 @@ pub(crate) unsafe fn timer(hwnd: HWND, id: usize) {
 
 pub(crate) fn menu_at(x: i32) {
     let hide = t!("Скрыть монитор","Hide performance monitor",ja:"モニターを非表示",pt:"Ocultar monitor",zh:"关闭性能监视器");
-    let settings = t!("Настройки панели","Taskbar settings",ja:"タスクバー設定",pt:"Configurações da barra",zh:"任务栏设置");
+    let settings = t!("Настройки дока","Dock settings",ja:"Dock の設定",pt:"Configurações do Dock",zh:"Dock 设置");
     menu_with_backdrop(x, None, vec![MItem::new(hide), MItem::new(settings)], false, |i| unsafe {
         if i == 0 {
             set_opt(Opt::NoPerformance, 1);

@@ -13,12 +13,20 @@ try {
     }
     New-Item -ItemType Directory -Path 'target\dist' -Force | Out-Null
     Copy-Item -LiteralPath 'target\release\topbar.exe' -Destination 'target\dist\topbar.exe' -Force
-    & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /out:target\dist\WinRust-Dock-Setup.exe /resource:target\dist\topbar.exe,PureDock /resource:tools\pure-dock\legacy-profile.txt,ProfileBlock tools\pure-dock\SwitchDock.cs tools\pure-dock\SearchRepair.cs
+    $src = [IO.File]::OpenRead((Resolve-Path 'target\dist\topbar.exe'))
+    try {
+        $dest = [IO.File]::Create((Join-Path $PWD 'target\topbar.exe.gz'))
+        try {
+            $zip = [IO.Compression.GZipStream]::new($dest,[IO.Compression.CompressionLevel]::Optimal)
+            try { $src.CopyTo($zip) } finally { $zip.Dispose() }
+        } finally { $dest.Dispose() }
+    } finally { $src.Dispose() }
+    & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /out:target\dist\WinRust-Dock-Setup.exe /resource:target\topbar.exe.gz,PureDock.gz /resource:tools\pure-dock\legacy-profile.txt,ProfileBlock tools\pure-dock\SwitchDock.cs tools\pure-dock\SearchRepair.cs
     if ($LASTEXITCODE) { throw 'Migration helper build failed' }
     $files = 'WinRust-Dock-Setup.exe', 'topbar.exe'
     $files | ForEach-Object {
         $file = Join-Path 'target\dist' $_
-        if ((Get-Item $file).VersionInfo.ProductVersion -ne '1.0.25') { throw "Unexpected version in $file" }
+        if ((Get-Item $file).VersionInfo.ProductVersion -ne '1.2.0') { throw "Unexpected version in $file" }
         (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + $_
     } | Set-Content 'target\dist\SHA256SUMS.txt' -Encoding ascii
 } finally {

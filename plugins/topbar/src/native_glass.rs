@@ -25,12 +25,8 @@ thread_local! {
     static LAST: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
 }
 
-fn use_lightweight(mode: u32, build: u32) -> bool {
-    match mode {
-        1 => true,
-        2 | 3 => false,
-        _ => (10240..22000).contains(&build),
-    }
+fn use_lightweight(build: u32) -> bool {
+    (10240..22000).contains(&build)
 }
 
 pub(super) fn windows_build() -> u32 {
@@ -62,13 +58,12 @@ pub(super) fn windows_build() -> u32 {
 }
 
 pub(super) fn lightweight() -> bool {
-    use_lightweight(opt(Opt::GlassMode), windows_build())
+    use_lightweight(windows_build())
 }
 
-// Compatibility mode uses the existing software renderer even if DWM
-// reports success but displays opaque material on this GPU.
+// Prefer native blur where available, without a second appearance setting.
 pub(super) fn use_compositor() -> bool {
-    opt(Opt::GlassMode) != 3 && !lightweight()
+    !lightweight()
 }
 
 pub(super) fn active() -> bool {
@@ -314,15 +309,11 @@ mod tests {
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 
     #[test]
-    fn windows_10_defaults_to_lightweight_but_explicit_choice_wins() {
-        assert!(use_lightweight(0, 19045));
-        assert!(!use_lightweight(0, 22000));
-        assert!(!use_lightweight(0, 26100));
-        assert!(!use_lightweight(0, 0));
-        assert!(!use_lightweight(2, 19045));
-        assert!(use_lightweight(1, 26100));
-        assert!(!use_lightweight(3, 19045));
-        assert!(!use_lightweight(3, 26100));
+    fn only_windows_10_uses_the_low_cost_glass_backend() {
+        assert!(use_lightweight(19045));
+        assert!(!use_lightweight(22000));
+        assert!(!use_lightweight(26100));
+        assert!(!use_lightweight(0));
     }
 
     #[test]

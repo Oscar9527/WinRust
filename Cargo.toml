@@ -4,7 +4,7 @@ members = ["common", "plugins/topbar"]
 default-members = ["plugins/topbar"]
 
 [workspace.package]
-version = "1.0.25"
+version = "1.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Oscar9527/WinRust"
@@ -17,7 +17,7 @@ panic = "abort"
 strip = true
 
 [profile.release.package.topbar]
-opt-level = 3
+opt-level = 2
 
 [profile.release.package.winrust-common]
-opt-level = 3
+opt-level = "s"

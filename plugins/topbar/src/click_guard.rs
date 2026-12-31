@@ -1,11 +1,9 @@
-//! During click verification or initial Start placement distinguish pointer movement
+//! During click verification distinguish pointer movement
 //! from a new action. Never consume input or store key values or coordinates.
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
 const START: u32 = WM_APP + 92;
-const PLACE: u32 = WM_APP + 93;
-pub(super) const PLACE_MS: u32 = 480;
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 static WATCHING: AtomicBool = AtomicBool::new(false);
@@ -48,7 +46,7 @@ pub(super) unsafe fn ready() {
 
 // Runs on the existing keyboard message thread, never on the rendering thread.
 pub(super) unsafe fn dispatch(m: &MSG) -> bool {
-    if m.message == START || m.message == PLACE {
+    if m.message == START {
         let serial = m.lParam as u32;
         if serial != SERIAL.load(SeqCst) {
             return true;
@@ -78,19 +76,13 @@ pub(super) unsafe fn dispatch(m: &MSG) -> bool {
             TIMEOUT.set(SetTimer(
                 null_mut(),
                 0,
-                if m.message == PLACE {
-                    PLACE_MS + 50
-                } else {
-                    app_click::QUEUE_LIMIT as u32 + 50
-                },
+                app_click::QUEUE_LIMIT as u32 + 50,
                 None,
             ));
             if TIMEOUT.get() != 0 {
                 // Only the first install has a blind gap. When renewing,
                 // the hooks have already counted clicks, wheels and keys.
                 // GetLastInputInfo also counts harmless pointer movement.
-                // Opening Start often coincides with Win-up or cursor motion.
-                // Its placement separately checks visible host and held buttons.
                 if m.message == START && !continuous && input_time() != Some(m.wParam as u32) {
                     let _ = SERIAL.compare_exchange(serial, serial.wrapping_add(1), SeqCst, SeqCst);
                 }
@@ -132,14 +124,6 @@ pub(super) struct Guard {
 }
 impl Guard {
     pub(super) unsafe fn begin() -> Option<Self> {
-        Self::watch(START)
-    }
-
-    pub(super) unsafe fn for_position() -> Option<Self> {
-        Self::watch(PLACE)
-    }
-
-    unsafe fn watch(message: u32) -> Option<Self> {
         let id = THREAD.load(SeqCst);
         let serial = if id == 0 {
             SERIAL.load(SeqCst)
@@ -148,7 +132,7 @@ impl Guard {
         };
         let input = input_time()?;
         if id != 0 {
-            PostThreadMessageW(id, message, input as usize, serial as LPARAM);
+            PostThreadMessageW(id, START, input as usize, serial as LPARAM);
         }
         Some(Self { input, serial })
     }
@@ -174,26 +158,6 @@ fn is_action(msg: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "requires an interactive Windows desktop"]
-    fn start_placement_ignores_old_pointer_timestamp_but_cancels_on_action() {
-        unsafe {
-            let guard = Guard::for_position().unwrap();
-            let mut m = MSG::default();
-            m.message = PLACE;
-            m.lParam = guard.serial as LPARAM;
-            m.wParam = guard.input.wrapping_sub(1000) as usize;
-            assert!(dispatch(&m));
-            assert!(guard.unchanged());
-            new_action();
-            assert!(!guard.unchanged());
-            m.message = WM_TIMER;
-            m.wParam = TIMEOUT.get();
-            assert!(dispatch(&m));
-            assert!(KEYBOARD.get().is_null() && HOOK.get().is_null());
-        }
-    }
-
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
     fn observer_is_scoped_to_the_focus_check() {

@@ -16,9 +16,10 @@ use std::{
 #[macro_use]
 extern crate winrust_common;
 use winrust_common as i18n;
-use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
+use winrust_common::style::{card, on_accent, pal, rgb, style, ui_face};
 const LEGACY_TASKBAR: bool = false;
 mod app_click;
+mod launcher;
 mod task_window;
 use task_window::TaskWindow;
 mod click_guard;
@@ -93,9 +94,9 @@ use windows_sys::Win32::{
 fn rr(v: i32) -> i32 {
     if style().square() { 0 } else { sc(v) }
 }
-/// The bar sits at the top of the screen (by position setting or tiling theme).
+/// The bar sits at the top of the screen.
 fn at_top() -> bool {
-    !vert() && (i18n::style::side() == i18n::style::Side::Top || style() == Style::Tiling)
+    !vert() && i18n::style::side() == i18n::style::Side::Top
 }
 /// The bar stands on the left or right edge of the screen (its "width" is bar_h(), it spans the screen height).
 fn vert() -> bool {
@@ -103,11 +104,11 @@ fn vert() -> bool {
 }
 /// The floating dock (a pill along the top or bottom edge).
 fn dock() -> bool {
-    matches!(style(), Style::Dock | Style::Glass | Style::Clear) && !vert()
+    !vert()
 }
 /// macOS-style translucent frosted glass backdrop.
 pub(crate) fn glass() -> bool {
-    style() == Style::Glass
+    true
 }
 /// Floating dock hover wave magnification: exclusive to Style::Glass ("苹果毛玻璃").
 pub(crate) fn glass_magnify() -> bool {
@@ -115,11 +116,11 @@ pub(crate) fn glass_magnify() -> bool {
 }
 /// Fully transparent backdrop (no dark fill or glass blur; icons/text float directly over wallpaper/windows).
 pub(crate) fn clear() -> bool {
-    style() == Style::Clear
+    false
 }
 /// True when the bar paints into a 32-bit pre-multiplied ARGB surface with analytical SDF anti-aliasing.
 pub(crate) fn pargb_bar() -> bool {
-    matches!(style(), Style::Glass | Style::Clear) || (style() == Style::Dock && !vert())
+    true
 }
 const PIXEL_FORMAT_32BPP_PARGB: i32 = (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI) as i32;
 
@@ -171,12 +172,7 @@ fn step_glass_dark_t(target_dark: bool, now: u64) -> (f32, bool) {
 pub(crate) fn pargb_dc() -> bool {
     PARGB_OVERRIDE.get() || (PAINTING_BAR.get() && pargb_bar())
 }
-fn custom_color(index: usize) -> Option<u32> {
-    i18n::style::custom_colors().map(|colors| colors[index]).filter(|&v| v != u32::MAX)
-}
-
 pub(crate) fn bar_ink() -> u32 {
-    if let Some(color) = custom_color(5) { return color; }
     if !PAINTING_BAR.get() {
         return pal().text;
     }
@@ -189,7 +185,6 @@ pub(crate) fn bar_ink() -> u32 {
     }
 }
 pub(crate) fn bar_dim() -> u32 {
-    if let Some(color) = custom_color(6) { return color; }
     if !PAINTING_BAR.get() {
         return mix(pal().dim, pal().text, 0.35);
     }
@@ -477,8 +472,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, SystemStartPosition, GlassMode, StartTaskbar, NoPerformance, NoCpuSensor, DesktopRetry }
-pub(crate) const OPTS: [(Opt, &str); 25] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, DockAlign, DockGap, IconCompact, ShowWindowsBar, ShowStart, NoMagnify, NoPerformance, NoCpuSensor, DesktopRetry }
+pub(crate) const OPTS: [(Opt, &str); 22] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -496,11 +491,8 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
     (Opt::DockGap, "topbar-dock-gap.txt"),
     (Opt::IconCompact, "topbar-icon-compact.txt"),
     (Opt::ShowWindowsBar, "topbar-show-windows-bar.txt"),
-    (Opt::ShowStart, "topbar-show-start.txt"),
+    (Opt::ShowStart, "topbar-launcher-button.txt"),
     (Opt::NoMagnify, "topbar-no-magnify.txt"),
-    (Opt::SystemStartPosition, "topbar-system-start-position.txt"),
-    (Opt::GlassMode, "topbar-glass-mode.txt"),
-    (Opt::StartTaskbar, "topbar-start-taskbar.txt"),
     (Opt::NoPerformance, "topbar-no-performance.txt"),
     (Opt::NoCpuSensor, "topbar-no-cpu-sensor.txt"),
     (Opt::DesktopRetry, "topbar-win-d-retry.txt"),
@@ -508,7 +500,7 @@ pub(crate) const OPTS: [(Opt, &str); 25] = [
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
 fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
-    OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
+    OPT_VALS.get_or_init(|| OPTS.map(|(o, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(u32::from(matches!(o,Opt::ShowStart))).into()))
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
@@ -525,7 +517,9 @@ fn save_option(path: PathBuf, value: u32) -> bool {
 }
 
 pub(crate) fn set_opt(o: Opt, v: u32) {
-    if save_option(appdata_file(OPTS[o as usize].1), v) {
+    let path=appdata_file(OPTS[o as usize].1);
+    let saved=if matches!(o, Opt::ShowStart) {i18n::style::record_save_result(std::fs::write(path,v.to_string()).is_ok())} else {save_option(path,v)};
+    if saved {
         opt_vals()[o as usize].store(v, Relaxed);
     }
 }
@@ -919,7 +913,7 @@ unsafe fn tip_text(h: i32) -> String {
         KEYB => t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘").into(),
         0 => "Start".into(),
         TAPP => t!("Скрытые значки", "Hidden icons", ja: "隠れているインジケーター", pt: "Ícones ocultos", zh: "显示隐藏的图标").into(),
-        GEAR => t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置").into(),
+        GEAR => t!("Настройки дока", "Dock settings", ja: "Dock の設定", pt: "Configurações do Dock", zh: "Dock 设置").into(),
         SHOWDESK => t!("Показать рабочий стол", "Show desktop", ja: "デスクトップを表示", pt: "Mostrar a área de trabalho", zh: "显示桌面").into(),
         CLOCK => {
             let mut t: SYSTEMTIME = zeroed();
@@ -2415,12 +2409,12 @@ fn first_button() -> usize {
 }
 
 pub(crate) unsafe fn toggle_start() {
-    if win_reveal::panel_foreground() { keys(&[VK_ESCAPE]); } else { keys(&[VK_LWIN]); }
+    launcher::toggle(false);
 }
 
 /// Resolve the same visible slot for painting and hit testing.
 fn slot_key(i: i32, lead: &[i32], first: usize) -> i32 {
-    // Index zero is the optional native Start button.
+    // Index zero is the optional launcher button.
     lead.get(i as usize).copied().unwrap_or(i - lead.len() as i32 + first as i32)
 }
 
@@ -3055,7 +3049,6 @@ unsafe fn bar_anim(hwnd: HWND) {
 }
 
 unsafe fn bar_step(hwnd: HWND) {
-    if native_taskbar::yielded() { KillTimer(hwnd, 5); BAR_ANIM_DIR.set(0); return; }
     // hides for a fullscreen game or video, or when DESK_HIDE is active (auto-hide or dock covered by foreground window)
     let target = if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) { 0.0 } else { 1.0 };
     if target == 0.0 {
@@ -3383,24 +3376,10 @@ unsafe fn pointer_over_dock() -> bool {
 }
 
 unsafe fn fs_update(hwnd: HWND) {
-    let reveal = win_reveal::active(hwnd);
-    let was_yielded = native_taskbar::yielded();
-    let yielded = native_taskbar::handoff(reveal);
+    let external = win_reveal::active(hwnd);
+    native_taskbar::panel_changed(external);
+    let reveal = external || launcher::is_open();
     second::update(hwnd, reveal);
-    if yielded {
-        if !was_yielded || IsWindowVisible(hwnd) != 0 {
-            KillTimer(hwnd, 5);
-            BAR_ANIM_DIR.set(0);
-            BAR_P.set(0.0);
-            LIVE_CAP_PAUSED.store(true, Relaxed);
-            native_glass::hide();
-            SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
-            sync_live_capture_state(hwnd, false);
-        }
-        if !FS_POLL.replace(true) { SetTimer(hwnd, 3, 250, None); }
-        return;
-    }
-    if was_yielded { DESK_T.set(now_ms()); }
     let fs = if reveal {
         FS_OFF.set(0);
         FS_IS_OVERLAY.set(false);
@@ -3499,7 +3478,7 @@ unsafe fn is_bar_buried(hwnd: HWND) -> bool {
 
 /// A bar that should be on screen but is hidden, buried, off its edge or missing an ULW surface is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if native_taskbar::yielded() || win_reveal::protect_shell() { return; }
+    if launcher::is_open() || win_reveal::protect_shell() { return; }
     if FULLSCREEN.load(Relaxed) || DESK_HIDE.load(Relaxed) {
         return;
     }
@@ -5553,7 +5532,7 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
     let opacity = if native { 0.25 + 0.22 * opacity } else if is_dock && glass() { 0.80 * opacity } else { opacity };
     let bg_top = if native { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.42)) } else { colorref_rgb(mix(pal().bg, pal().text, 0.055)) };
     let bg_bot = colorref_rgb(pal().bg);
-    let line_rgb = if native { custom_color(1).map(colorref_rgb).unwrap_or([255.0; 3]) } else { colorref_rgb(pal().line) };
+    let line_rgb = if native { [255.0f32; 3] } else { colorref_rgb(pal().line) };
     let sh_off_y = sc(2) as f32;
     let sh_sigma = (sc(4) as f32).max(2.0);
     let sh_r = 3.6 * sh_sigma + 1.0;
@@ -5778,8 +5757,7 @@ fn paint_glass_pixels(
     pxs: &mut [u32], backdrop: Option<&BackdropView<'_>>, win_w: i32, win_h: i32, is_dock: bool, rx: f32, ry: f32, rw: f32, rh: f32, wx: i32, wy: i32,
     frost_top: f32, frost_bot: f32, base_cap: f32, refract_w: f32, refract_shift: f32, sh_off_y: f32, sh_sigma: f32, fallback_bg: [f32; 3],
 ) {
-    let tint = custom_color(0).map(colorref_rgb);
-    let line = custom_color(1).map(colorref_rgb).unwrap_or([255.0; 3]);
+    let line = [255.0f32; 3];
     let is_vert = vert();
     let is_left = i18n::style::side() == i18n::style::Side::Left;
     let is_top = at_top();
@@ -5870,11 +5848,6 @@ fn paint_glass_pixels(
             let mut g = bg[1] + (253.0 - bg[1]) * frost_w + sheen_add + edge_lift + grain;
             let mut b = bg[2] + (255.0 - bg[2]) * frost_w + sheen_add + edge_lift + grain;
 
-            if let Some([tr, tg, tb]) = tint {
-                r += (tr - r) * 0.42;
-                g += (tg - g) * 0.42;
-                b += (tb - b) * 0.42;
-            }
             let rim_spec = if is_dock {
                 let rim_band = (1.0 - (d + 0.85).abs() / 1.35).clamp(0.0, 1.0);
                 if rim_band > 0.0 {
@@ -6276,7 +6249,7 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -7640,7 +7613,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
 unsafe fn click_from(h: i32, left: bool, mid: bool, pressed_foreground: HWND) {
     app_click::cancel();
     match h {
-        SEARCH if left => keys(&[VK_LWIN, VK_S]),
+        SEARCH if left => launcher::toggle(true),
         // virtual desktops (#83). Task View lives in explorer's shell: without it Win+Tab does nothing (#120), so the button
         // opens our window grid instead (the Alt+Tab one: click a card, arrows + Enter, Esc or the button again closes)
         TASKVIEW if left && !find_other("Shell_TrayWnd").is_null() => keys(&[VK_LWIN, VK_TAB]),
@@ -7819,7 +7792,7 @@ unsafe fn recover_after_display_reset(hwnd: HWND) {
     LIVE_READY.with_borrow_mut(|r| *r = None);
     LAST_LIVE_RECT.set((0, 0, 0, 0));
     place(hwnd);
-    if !native_taskbar::yielded() && !FULLSCREEN.load(Relaxed) && !DESK_HIDE.load(Relaxed) {
+    if !FULLSCREEN.load(Relaxed) && !DESK_HIDE.load(Relaxed) {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if pargb_bar() {
             paint_bar_core(hwnd, None);
@@ -7891,7 +7864,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
             let h = HOT.get();
-            if h != NONE && !fly::any_open() && !win_reveal::protect_shell() {
+            if h != NONE && !fly::any_open() && !launcher::is_open() && !win_reveal::protect_shell() {
                 let cx = tip_cx(&bar_layout(hwnd), h);
                 // an app button with windows shows their live previews (#92), anything else its tip
                 if !thumbs::show_preview(h, cx) {
@@ -7902,8 +7875,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == 6 => { KillTimer(hwnd, 6); hide_tip(hwnd); }
         WM_TIMER if wp == win_reveal::SAMPLE_TIMER => win_reveal::sample(hwnd),
-        WM_TIMER if wp == win_reveal::POSITION_TIMER => win_reveal::position(hwnd),
-        WM_TIMER if wp == win_reveal::RESTORE_TIMER => win_reveal::restore(hwnd, false),
+        launcher::TOGGLE => toggle_start(),
+        WM_TIMER if wp == launcher::SWITCH_TIMER => launcher::finish_switch(hwnd),
         WM_TIMER if wp == win_reveal::MENU_TIMER => win_reveal::finish_menu(hwnd),
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == 7 => {
@@ -8114,6 +8087,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let x = (lp & 0xffff) as i16 as i32;
             let y = (lp >> 16) as i16 as i32;
             let h = hit(hwnd, x, y);
+            if launcher::is_open() && !(msg==WM_LBUTTONDOWN && matches!(h,0|SEARCH)) { launcher::close(); }
             if msg == WM_LBUTTONDOWN {
                 if let Some(button) = button_key(h) {
                     click_status::event("press");
@@ -8232,7 +8206,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             monitor::shutdown(hwnd);
             RemovePropW(hwnd, wide(DOCK_READY).as_ptr());
             app_click::cancel();
-            win_reveal::restore(hwnd, true);
+            launcher::close();
             overflow::finish(hwnd);
             native_taskbar::restore(std::process::id());
             native_glass::reset();
@@ -8339,7 +8313,6 @@ fn main() {
             return; // already running
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if !LEGACY_TASKBAR { i18n::style::prefer_glass_dock(); }
         if LEGACY_TASKBAR {
             // Without explorer nobody hides minimized windows: they sit as small caption stubs at the bottom left of the screen.
             // ARW_HIDE moves them off screen (this session only: fWinIni 0 does not touch the saved setting).
@@ -8439,14 +8412,12 @@ fn main() {
         }
         {
             thread::spawn(|| {
-                let callback: HOOKPROC = Some(kb_hook);
+                let callback: HOOKPROC = if LEGACY_TASKBAR { Some(kb_hook) } else { Some(launcher::input::hook) };
                 // every key waits for this thread: a game using all cores must not delay it (#308)
                 windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 15); // THREAD_PRIORITY_TIME_CRITICAL
-                // Standalone Dock only needs input observation during focus verification.
-                let (mut hook, refresh_hook) = if LEGACY_TASKBAR {
-                    (SetWindowsHookExW(WH_KEYBOARD_LL, callback, GetModuleHandleW(null()), 0),
-                     SetTimer(null_mut(), 0, 30_000, None))
-                } else { (null_mut(), 0) };
+                // Handle just a lone Win release. The hook never runs on the paint thread.
+                let mut hook=SetWindowsHookExW(WH_KEYBOARD_LL,callback,GetModuleHandleW(null()),0);
+                let refresh_hook=SetTimer(null_mut(),0,30_000,None);
                 let mut m: MSG = zeroed();
                 click_guard::ready();
                 while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
@@ -8467,6 +8438,7 @@ fn main() {
         SetPropW(hwnd, wide(DOCK_READY).as_ptr(), std::process::id() as usize as _);
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+            if launcher::key(&m) { continue; }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }

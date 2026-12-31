@@ -1,102 +1,78 @@
-# Interactive check. Use a bottom Glass Dock with hover zoom and centered
-# Start on the primary monitor. Leave the keyboard idle during the test.
-$ErrorActionPreference = 'Stop'
-if (-not ('DockStartGeometry' -as [type])) {
+# Interactive check for WinRust Dock 1.2. Run on an unlocked desktop.
+# This test only opens and dismisses Start. It does not launch apps or change pins.
+$ErrorActionPreference='Stop'
+if (-not ('DockLauncherTest' -as [type])) {
 Add-Type -TypeDefinition @"
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 
-public static class DockStartGeometry {
-    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L,T,R,B; }
-    [StructLayout(LayoutKind.Sequential)] struct Info { public int size; public Rect display,work; public uint flags; }
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+public static class DockLauncherTest {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect {public int L,T,R,B;}
+    [StructLayout(LayoutKind.Sequential)] struct Info {public int size; public Rect screen,work; public uint flags;}
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr p,IntPtr after,string cls,string text);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w,out uint pid);
-    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string cls,string title);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w,out Rect r);
-    [DllImport("user32.dll")] static extern int GetWindowRgnBox(IntPtr w,out Rect r);
-    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr w,int prop,out int n,int size);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int k);
     [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr w,int flags);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr m,ref Info info);
-    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr w);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern void keybd_event(byte k,byte scan,int flags,UIntPtr extra);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr w,uint m,IntPtr wp,IntPtr lp,uint flags,uint timeout,out IntPtr result);
 
-    static string Owner(IntPtr w) {
+    static uint Owner(IntPtr w) {
         uint pid;
-        if (w==IntPtr.Zero || GetWindowThreadProcessId(w,out pid)==0) return "";
-        try { using (var p=Process.GetProcessById((int)pid)) return p.ProcessName; }
-        catch(ArgumentException) { return ""; }
+        return w==IntPtr.Zero || GetWindowThreadProcessId(w,out pid)==0 ? 0 : pid;
     }
-    public static bool ShellForeground() {
-        string name=Owner(GetForegroundWindow());
-        return name=="StartMenuExperienceHost" || name=="SearchHost" || name=="SearchApp";
-    }
-    static bool Visible(IntPtr w) {
-        int cloaked;
-        return IsWindowVisible(w) && DwmGetWindowAttribute(w,14,out cloaked,4)==0 && cloaked==0;
-    }
-    public static IntPtr Panel(bool includeSearch) {
-        IntPtr w=IntPtr.Zero;
-        for (int i=0;i<64;i++) {
-            w=FindWindowEx(IntPtr.Zero,w,"Windows.UI.Core.CoreWindow",null);
-            if (w==IntPtr.Zero) break;
-            string name=Owner(w);
-            if (name!="StartMenuExperienceHost" && !(includeSearch && (name=="SearchHost" || name=="SearchApp"))) continue;
-            Rect clip;
-            if (Visible(w) && GetWindowRgnBox(w,out clip)!=1) return w;
-        }
-        return IntPtr.Zero;
-    }
+    static IntPtr Dock() {return FindWindowEx(IntPtr.Zero,IntPtr.Zero,"topbar",null);}
+    public static IntPtr Menu() {return FindWindowEx(IntPtr.Zero,IntPtr.Zero,"WinRust.Start",null);}
+    public static bool IsOurs() {return Menu()!=IntPtr.Zero && Owner(Menu())==Owner(Dock()) && GetForegroundWindow()==Menu();}
+    public static bool KeysUp() {return GetAsyncKeyState(91)>=0 && GetAsyncKeyState(92)>=0;}
     public static string Check() {
-        IntPtr dock=FindWindowEx(IntPtr.Zero,IntPtr.Zero,"topbar",null);
-        IntPtr w=Panel(false);
-        Rect bar,r,clip;
-        if (w==IntPtr.Zero || !GetWindowRect(w,out r)) throw new Exception("No measurable visible Start surface. Foreground alone is insufficient.");
-        if (!Visible(dock) || !GetWindowRect(dock,out bar)) throw new Exception("Dock hidden. Disable temporary taskbar handoff for this check.");
-        IntPtr monitor=MonitorFromWindow(w,2);
-        Info mi=new Info(); mi.size=Marshal.SizeOf(typeof(Info));
-        if (monitor!=MonitorFromWindow(dock,2) || !GetMonitorInfo(monitor,ref mi)) throw new Exception("Run on the Dock monitor.");
-        int region=GetWindowRgnBox(w,out clip);
-        if (region>1) r=new Rect {L=r.L+clip.L,R=r.L+clip.R,T=r.T+clip.T,B=r.T+clip.B};
-        Rect area=mi.display;
-        int dx=area.R-area.L-r.R+r.L, dy=area.B-area.T-r.B+r.T;
-        int dpi=(int)GetDpiForWindow(dock);
-        if (dx<0 || dy<0 || (dx<=8*dpi/96 && dy<=96*dpi/96)) throw new Exception("Unresolved monitor-sized host.");
-        int gap=bar.T-r.B;
-        int targetY=Math.Min(area.T+dy/2,bar.T-8*dpi/96-(r.B-r.T));
-        string report=String.Format("owner={0}  Start=[{1},{2},{3},{4}]  Dock drawing area starts at {5}  gap={6}px",Owner(GetForegroundWindow()),r.L,r.T,r.R,r.B,bar.T,gap);
-        if (gap<0 || Math.Abs(r.L-(area.L+dx/2))>2 || Math.Abs(r.T-targetY)>2)
-            throw new Exception("Start is not centered clear of the expanded Dock. "+report);
-        return report;
+        var w=Menu();
+        var dock=Dock();
+        if (!IsOurs() || !IsWindowVisible(w) || !KeysUp()) throw new Exception("Launcher missing, not foreground, or a Win key stayed down.");
+        IntPtr edit=FindWindowEx(w,IntPtr.Zero,"Edit",null);
+        if (edit==IntPtr.Zero) throw new Exception("Missing native search edit.");
+        Rect r,b;
+        Info mi = new Info(); mi.size=Marshal.SizeOf(typeof(Info));
+        var mon=MonitorFromWindow(w,2);
+        if (!GetMonitorInfo(mon,ref mi) || !GetWindowRect(w,out r) || !GetWindowRect(dock,out b)) throw new Exception("Cannot measure launcher.");
+        if (r.L<mi.screen.L || r.R>mi.screen.R || r.T<mi.screen.T || r.B>mi.screen.B || r.R<=r.L || r.B<=r.T) throw new Exception("Launcher outside monitor.");
+        if (mon==MonitorFromWindow(dock,2) && IsWindowVisible(dock) && b.L<r.R && b.R>r.L && b.T<r.B && b.B>r.T) throw new Exception("Launcher overlaps Dock drawing area.");
+        IntPtr result;
+        if (SendMessageTimeout(edit,258,(IntPtr)0x8bb0,IntPtr.Zero,2,1000,out result)==IntPtr.Zero ||
+            SendMessageTimeout(edit,14,IntPtr.Zero,IntPtr.Zero,2,1000,out result)==IntPtr.Zero || result.ToInt32()!=1)
+            throw new Exception("Unicode input did not reach the search box.");
+        return String.Format("bounds=[{0},{1},{2},{3}] edit=OK",r.L,r.T,r.R,r.B);
     }
 }
 "@
 }
-if (-not (Get-Process topbar -ErrorAction SilentlyContinue)) { throw 'Start the Dock first.' }
-function Send-StartPress([byte]$key) {
-    [DockStartGeometry]::keybd_event($key,0,1,[UIntPtr]::Zero)
-    try { Start-Sleep -Milliseconds 60 }
-    finally { [DockStartGeometry]::keybd_event($key,0,3,[UIntPtr]::Zero) }
+if (!(Get-Process -Name topbar -ErrorAction SilentlyContinue)) {throw 'Start WinRust Dock first.'}
+if ([DockLauncherTest]::Menu() -ne [IntPtr]::Zero) {throw 'Close the launcher first.'}
+function Send-LauncherKey([byte]$key) {
+    if (![DockLauncherTest]::KeysUp()) { throw 'Win key held down.' }
+    [DockLauncherTest]::keybd_event($key,0,1,[UIntPtr]::Zero)
+    try {Start-Sleep -Milliseconds 60}
+    finally {[DockLauncherTest]::keybd_event($key,0,3,[UIntPtr]::Zero)}
 }
-$oldDpi = [DockStartGeometry]::SetThreadDpiAwarenessContext([IntPtr](-4))
+$old=[DockLauncherTest]::SetThreadDpiAwarenessContext([IntPtr](-4))
 try {
     foreach ($key in 91,92,91,92) {
-        if ([DockStartGeometry]::Panel($true) -ne [IntPtr]::Zero) { throw 'Close open menus before the test.' }
-        Send-StartPress $key
-        try {
-            Start-Sleep -Milliseconds 950
-            $report = [DockStartGeometry]::Check()
-        } finally {
-            if ([DockStartGeometry]::ShellForeground() -and [DockStartGeometry]::Panel($true) -ne [IntPtr]::Zero) {
-                Send-StartPress $key
-                Start-Sleep -Milliseconds 750
-            }
-        }
-        if ([DockStartGeometry]::Panel($false) -ne [IntPtr]::Zero) { throw 'Second Win failed to close Start.' }
+        Send-LauncherKey $key
+        Start-Sleep -Milliseconds 750
+        $report=[DockLauncherTest]::Check()
+        if (![DockLauncherTest]::IsOurs()) { throw 'Launcher lost focus.' }
+        Send-LauncherKey $key
+        Start-Sleep -Milliseconds 350
+        if ([DockLauncherTest]::Menu() -ne [IntPtr]::Zero -or ![DockLauncherTest]::KeysUp()) {throw 'Launcher did not close.'}
         "PASS Win $key  $report"
     }
 } finally {
-    if ($oldDpi -ne [IntPtr]::Zero) { [void][DockStartGeometry]::SetThreadDpiAwarenessContext($oldDpi) }
+    if ([DockLauncherTest]::IsOurs()) {Send-LauncherKey 27}
+    if ($old -ne [IntPtr]::Zero) {[void][DockLauncherTest]::SetThreadDpiAwarenessContext($old)}
 }

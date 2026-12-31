@@ -8,8 +8,6 @@ use windows_sys::Win32::System::Threading::WaitForSingleObject;
 const MARK: &str = "WinRust.Dock.HiddenBy";
 type Bounds = (i32, i32, i32, i32);
 thread_local! {
-    static REQUESTED: Cell<bool> = const { Cell::new(false) };
-    static YIELDED: Cell<bool> = const { Cell::new(false) };
     static GUARD: RefCell<Option<std::process::Child>> = const { RefCell::new(None) };
     static EDGES: RefCell<Vec<Bounds>> = const { RefCell::new(Vec::new()) };
 }
@@ -79,14 +77,6 @@ pub(super) unsafe fn restore(pid: u32) {
         show(h, &key, pid);
     }
     EDGES.with_borrow_mut(Vec::clear);
-}
-
-pub(super) fn yielded() -> bool {
-    YIELDED.get()
-}
-
-pub(super) fn handoff_enabled() -> bool {
-    opt(Opt::StartTaskbar) != 0 && opt(Opt::ShowWindowsBar) == 0
 }
 
 fn managed_startup(command: &str, installed: &std::path::Path) -> bool {
@@ -171,48 +161,10 @@ pub(super) unsafe fn switch_to_windows() {
     );
 }
 
-fn wants_shell(enabled: bool, open: bool, requested: bool, busy: bool) -> bool {
-    enabled && (open || (requested && busy))
-}
-
-// While Start owns input, return Explorer's own taskbars. Keep the ownership
-// mark so only bars we hid are shown and the watchdog can still restore them.
-pub(super) unsafe fn handoff(open: bool) -> bool {
-    if LEGACY_TASKBAR {
-        return false;
-    }
-    let old = REQUESTED.get();
-    let enabled = handoff_enabled();
-    thread_local! { static PANEL_OPEN: Cell<bool> = const { Cell::new(false) }; }
-    let entered = !PANEL_OPEN.replace(open) && open;
-    if !old && !(enabled && open) {
-        if entered && opt(Opt::ShowWindowsBar) == 0 {
-            sync();
-        }
-        return false;
-    }
-    let request = wants_shell(
-        enabled,
-        open,
-        old,
-        enabled && old && !open && win_reveal::defer_taskbar_hide(),
-    );
-    if REQUESTED.replace(request) != request {
-        sync();
-    }
-    let primary = find_other("Shell_TrayWnd");
-    let ready = request
-        && !primary.is_null()
-        && IsWindowVisible(primary) != 0
-        && exe_of(primary).ends_with("\\explorer.exe");
-    if YIELDED.replace(ready) != ready {
-        click_status::event(if ready {
-            "shell-native-bar-visible"
-        } else {
-            "shell-return-dock"
-        });
-    }
-    ready
+// Reassert the configured visibility once when external shell UI appears.
+pub(super) unsafe fn panel_changed(open: bool) {
+    thread_local! {static OPEN:Cell<bool>=const {Cell::new(false)};}
+    if !OPEN.replace(open) && open && opt(Opt::ShowWindowsBar)==0 {sync();}
 }
 
 pub(super) unsafe fn sync() {
@@ -225,7 +177,7 @@ pub(super) unsafe fn sync() {
     let mut deferred = false;
     // Every caller (including the 60 ms window-event refresh and drift
     // recovery) must honour a Start -> Search transition. Never force a
-    // hidden tray to show unless the user actually chose the handoff.
+    // hidden tray to show unless the user has opted into both bars.
     let pause = win_reveal::protect_shell();
     for h in explorer_trays() {
         if visible || (h != primary && !second::enabled()) {
@@ -238,12 +190,6 @@ pub(super) unsafe fn sync() {
         // animation must never resize maximized windows on every reveal.
         if owned && !overlay && !pause {
             work_area::sync(h, false);
-        }
-        if REQUESTED.get() && handoff_enabled() {
-            if owned && !shown {
-                visibility_without_activation(h, true);
-            }
-            continue;
         }
         if (!owned && !shown) || !guard_ready() {
             continue;
@@ -261,8 +207,7 @@ pub(super) unsafe fn sync() {
             work_area::sync(h, true);
         }
         if shown {
-            if (pause && win_reveal::search_busy())
-                || (handoff_enabled() && win_reveal::defer_taskbar_hide())
+            if pause && win_reveal::search_busy()
             {
                 deferred = true;
             } else {
@@ -449,17 +394,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn shell_handoff_only_extends_an_existing_menu_session() {
-        assert!(!wants_shell(false, true, false, false));
-        assert!(!wants_shell(false, true, true, true));
-        assert!(!wants_shell(false, false, true, true));
-        assert!(!wants_shell(true, false, false, true));
-        assert!(wants_shell(true, true, false, false));
-        assert!(wants_shell(true, false, true, true));
-        assert!(wants_shell(true, true, true, false));
-        assert!(!wants_shell(true, false, true, false));
-    }
     #[test]
     fn respects_unrelated_reserved_space() {
         let m = (0, 0, 1920, 1080);

@@ -12,13 +12,13 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyProduct("WinRust Dock")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.25")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.0")]
 [assembly: System.Reflection.AssemblyTitle("WinRust Dock Setup")]
-[assembly: System.Reflection.AssemblyVersion("1.0.25.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.25.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 
 static partial class SwitchDock {
-    const string Title = "WinRust Dock 1.0.25";
+    const string Title = "WinRust Dock 1.2.0";
     const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static readonly string Legacy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "topbar");
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"WinRust\PureDock");
@@ -276,14 +276,38 @@ static partial class SwitchDock {
         catch(System.ComponentModel.Win32Exception) {} catch(IOException) {}
     }
 
+    static bool SameContents(string first,string second) {
+        using(var a=File.OpenRead(first))
+        using(var b=File.OpenRead(second)) {
+            if(a.Length!=b.Length) return false;
+            var x=new byte[32768];
+            var y=new byte[x.Length];
+            for(int n;(n=a.Read(x,0,x.Length))>0;) {
+                int got=0;
+                while(got<n) {
+                    int read=b.Read(y,got,n-got);
+                    if(read==0) return false;
+                    got+=read;
+                }
+                for(int i=0;i<n;i++) if(x[i]!=y[i]) return false;
+            }
+            return b.ReadByte()==-1;
+        }
+    }
+
+    static void ExtractDock(string temp) {
+        using(var payload=typeof(SwitchDock).Assembly.GetManifestResourceStream("PureDock.gz"))
+        using(var src=new System.IO.Compression.GZipStream(payload,System.IO.Compression.CompressionMode.Decompress))
+        using(var dst=new FileStream(temp,FileMode.CreateNew,FileAccess.Write)) src.CopyTo(dst);
+    }
+
     static bool Install(bool interactive) {
         bool deferred=false;
         Directory.CreateDirectory(Home);
         string temp=Path.Combine(Home,Guid.NewGuid().ToString("N")+".tmp");
         try {
-            using(var src=typeof(SwitchDock).Assembly.GetManifestResourceStream("PureDock"))
-            using(var dst=new FileStream(temp,FileMode.CreateNew,FileAccess.Write)) src.CopyTo(dst);
-            bool samePayload=File.Exists(Dock) && System.Linq.Enumerable.SequenceEqual(File.ReadAllBytes(temp),File.ReadAllBytes(Dock));
+            ExtractDock(temp);
+            bool samePayload=File.Exists(Dock) && SameContents(temp,Dock);
             if(samePayload) {
                 var active=FindWindow("topbar",null);
                 if(active!=IntPtr.Zero && !Ready(active,Owner(active))) CloseDock(Dock);

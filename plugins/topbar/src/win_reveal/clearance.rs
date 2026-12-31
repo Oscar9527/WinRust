@@ -21,7 +21,7 @@ pub(super) unsafe fn refresh(bar: HWND, foreground: HWND) {
         && !bar.is_null()
         && glass_magnify()
         && !at_top()
-        && !native_taskbar::yielded()
+
     {
         obstacle(bar, foreground)
     } else {

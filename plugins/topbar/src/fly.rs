@@ -96,7 +96,7 @@ fn phy_name(t: i32) -> &'static str {
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
 
-struct FlyDib {
+pub(super) struct FlyDib {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
@@ -105,10 +105,10 @@ struct FlyDib {
     h: i32,
 }
 impl FlyDib {
-    const fn empty() -> Self {
+    pub(super) const fn empty() -> Self {
         Self { dc: null_mut(), bmp: null_mut(), old: null_mut(), bits: null_mut(), w: 0, h: 0 }
     }
-    unsafe fn ensure(&mut self, wdc: HDC, w: i32, h: i32) -> Option<(HDC, *mut u32)> {
+    pub(super) unsafe fn ensure(&mut self, wdc: HDC, w: i32, h: i32) -> Option<(HDC, *mut u32)> {
         let (w, h) = (w.max(1), h.max(1));
         if self.dc.is_null() || self.w != w || self.h != h {
             *self = Self::empty();
@@ -285,67 +285,27 @@ unsafe fn capture_fly_backdrop(fx: i32, fy: i32, fw: i32, fh: i32) {
         FLY_BG.with_borrow_mut(|b| *b = None);
         return;
     }
-    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1));
-    let _ = with_blurred_wallpaper(sw, sh, |_, _, _| ());
-    let bw = (fw / 2).max(1) as usize;
-    let bh = (fh / 2).max(1) as usize;
-    let mut down = Vec::new();
-    {
-        let wall = WALL_RAW.lock().unwrap().clone();
-        fill_strip_from_wall(wall.as_deref(), fx, fy, fw, fh, bw, bh, &mut down);
-    }
-    if glass() {
-        let windows = collect_overlapping_windows(fx, fy, fw, fh);
-        let mut pdc: HDC = null_mut();
-        let mut pbmp: HBITMAP = null_mut();
-        let mut pold: HGDIOBJ = null_mut();
-        let mut pw_w = 0;
-        let mut pw_h = 0;
-        let mut pbits: *mut u32 = null_mut();
-        for (w, wr, fr) in windows.into_iter().take(3) {
-            let ww = wr.right - wr.left;
-            let wh = wr.bottom - wr.top;
-            if ww <= 0 || wh <= 0 || ww > 8192 || wh > 8192 {
-                continue;
+    // Capture the small area under this popup once *before* showing it.
+    // Avoid PrintWindow on arbitrary foreground apps and full-size window DIBs.
+    let bw = (fw / 5).max(1) as usize;
+    let bh = (fh / 5).max(1) as usize;
+    let mut down = vec![225u8; bw * bh * 4];
+    let screen = GetDC(null_mut());
+    if !screen.is_null() {
+        let mut small = FlyDib::empty();
+        if let Some((dc, ptr)) = small.ensure(screen, bw as i32, bh as i32) {
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            if StretchBlt(dc, 0, 0, bw as i32, bh as i32, screen, fx, fy, fw, fh, SRCCOPY) != 0 {
+                GdiFlush();
+                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), down.as_mut_ptr(), down.len());
             }
-            if pdc.is_null() || pw_w != ww || pw_h != wh {
-                if !pdc.is_null() {
-                    SelectObject(pdc, pold);
-                    DeleteObject(pbmp as _);
-                    DeleteDC(pdc);
-                    pdc = null_mut();
-                }
-                if let Some((dc, bmp, old, bits)) = create_pargb_dib(null_mut(), ww, wh) {
-                    pdc = dc;
-                    pbmp = bmp;
-                    pold = old;
-                    pbits = bits;
-                    pw_w = ww;
-                    pw_h = wh;
-                } else {
-                    continue;
-                }
-            }
-            let y0 = (fr.top.max(fy) - wr.top).clamp(0, wh);
-            let y1 = (fr.bottom.min(fy + fh) - wr.top).clamp(y0, wh);
-            if y1 > y0 {
-                std::ptr::write_bytes(pbits.add((y0 * ww) as usize), 0, ((y1 - y0) * ww) as usize);
-            }
-            if windows_sys::Win32::Storage::Xps::PrintWindow(w, pdc, 2) == 0 {
-                continue;
-            }
-            let win_pxs = std::slice::from_raw_parts(pbits, (ww * wh) as usize);
-            let _ = composite_window_into_strip(win_pxs, ww, wh, wr.left, wr.top, fr, fx, fy, bw, bh, &mut down);
         }
-        if !pdc.is_null() {
-            SelectObject(pdc, pold);
-            DeleteObject(pbmp as _);
-            DeleteDC(pdc);
-        }
+        ReleaseDC(null_mut(), screen);
     }
     let mut blur = Vec::new();
     let mut tmp = Vec::new();
-    box_blur_rgba_into(&down, bw, bh, 14, &mut blur, &mut tmp);
+    box_blur_rgba_into(&down, bw, bh, 7, &mut blur, &mut tmp);
     boost_vibrancy_bgra(&mut blur, 1.35, 0.0);
     let mut luma_sum = 0.0f64;
     let mut luma_cnt = 0usize;
@@ -369,7 +329,22 @@ unsafe fn capture_fly_backdrop(fx: i32, fy: i32, fw: i32, fh: i32) {
     });
 }
 
-unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32, body_w: i32, body_h: i32, rad: f32) {
+// Render the same glass, rim, shadow and tint into the launcher's own cache.
+pub(super) unsafe fn launcher_shell(x:i32, y:i32, w:i32, h:i32, pad:i32) -> Vec<u32> {
+    let old = FIN.replace((x,y));
+    capture_fly_backdrop(x,y,w,h);
+    let mut pixels = vec![0u32; (w*h) as usize];
+    paint_fly_glass_shell(pixels.as_mut_ptr(),w,h,pad,w-2*pad,h-2*pad,sc(30) as f32, false);
+    FIN.set(old);
+    release_backdrop();
+    pixels
+}
+fn release_backdrop() {
+    FLY_BG.set(None);
+    FLY_SHELL_CACHE.set(FlyShellCache { key:0,pixels:Vec::new() });
+}
+
+unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32, body_w: i32, body_h: i32, rad: f32, cache: bool) {
     if bits.is_null() || win_w <= 0 || win_h <= 0 || body_w <= 0 || body_h <= 0 {
         return;
     }
@@ -397,7 +372,7 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
     let sh_peak = if dark { 0.38 } else { 0.22 };
     let apple_glass = glass();
     let body_alpha = match (clear_mode, dark) {
-        _ if apple_glass => 0.95,
+        _ if apple_glass => 1.0,
         (true, true) => 0.72,
         (false, true) => 0.80,
         (true, false) => 0.74,
@@ -418,7 +393,7 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
             } else {
                 0.38 * (1.0 - vt) + 0.48 * vt
             };
-            let frost_w = if apple_glass { 0.90 } else { frost_w };
+            let frost_w = if apple_glass { 0.81 + 0.045 * (1.0 - vt) } else { frost_w };
             let sheen = (1.0 - vt / 0.28).clamp(0.0, 1.0);
             let sheen_add = if dark { 14.0 * sheen * sheen } else { 10.0 * sheen * sheen };
             let row = (y * win_w) as usize;
@@ -502,6 +477,7 @@ unsafe fn paint_fly_glass_shell(bits: *mut u32, win_w: i32, win_h: i32, pad: i32
             }
         }
     });
+    if !cache { return; }
     FLY_SHELL_CACHE.with_borrow_mut(|c| {
         c.key = shell_key;
         c.pixels.clear();
@@ -1261,7 +1237,7 @@ pub fn context_menu(x: i32) {
         MItem::new(t!("Чистильщик диска", "Disk Cleaner", ja: "ディスク クリーナー", pt: "Limpador de Disco", zh: "磁盘清理")),
         MItem::new(t!("Безопасное извлечение устройств", "Safely remove hardware", ja: "ハードウェアの安全な取り外し", pt: "Remover hardware com segurança", zh: "安全删除硬件")),
         MItem::new(t!("Автоматически скрывать панель", "Auto-hide taskbar", ja: "タスクバーを自動的に隠す", pt: "Ocultar barra automaticamente", zh: "自动隐藏任务栏")).on(i18n::style::autohide()),
-        MItem::new(t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")),
+        MItem::new(t!("Настройки Dock", "Dock settings", ja: "Dock 設定", pt: "Configurações do Dock", zh: "Dock 设置")),
         MItem::new(t!("Показать рабочий стол", "Show desktop", ja: "デスクトップを表示", pt: "Mostrar área de trabalho", zh: "显示桌面")).hint("Win+D"),
         MItem::new(t!("Вернуть панель Windows и выйти", "Restore Windows taskbar and quit", ja: "Windows タスクバーに戻して終了", pt: "Restaurar barra do Windows e sair", zh: "恢复 Windows 任务栏并退出")).sep(),
         MItem::new(t!("Закрыть панель", "Close the bar", ja: "バーを閉じる", pt: "Fechar a barra", zh: "退出 Dock")).danger().sep(),
@@ -1333,6 +1309,8 @@ pub fn close_now() {
 
 unsafe fn kill_ghost() {
     GHOST_GLASS.set(false);
+    GHOST_DIB.set(FlyDib::empty());
+    if FH.get().is_null() { release_backdrop(); }
     let (g, _, _) = GHOST.replace((null_mut(), 0, (0, 0)));
     if !g.is_null() {
         DestroyWindow(g);
@@ -1795,7 +1773,7 @@ unsafe fn paint_to_dib(wdc: HDC, k: Kind) -> bool {
     let Some((dc, bits)) = FLY_DIB.with_borrow_mut(|fd| fd.ensure(wdc, win_w, win_h)) else {
         return false;
     };
-    paint_fly_glass_shell(bits, win_w, win_h, pad, sc(w), sc(h), sc(22) as f32);
+    paint_fly_glass_shell(bits, win_w, win_h, pad, sc(w), sc(h), sc(22) as f32, true);
     let mut gp: *mut GpGraphics = null_mut();
     if GdipCreateFromHDC(dc, &mut gp) == 0 && !gp.is_null() {
         GdipSetSmoothingMode(gp, SmoothingModeAntiAlias);
@@ -2586,7 +2564,7 @@ pub(crate) unsafe fn dump_fly_bmp(kind_name: &str, dark: bool, out_path: &str) -
     }
     let mut blur = Vec::new();
     let mut tmp = Vec::new();
-    box_blur_rgba_into(&down, bw, bh, 14, &mut blur, &mut tmp);
+    box_blur_rgba_into(&down, bw, bh, 7, &mut blur, &mut tmp);
     FLY_BG_REV.set(FLY_BG_REV.get().wrapping_add(1).max(1));
     FLY_BG.with_borrow_mut(|slot| {
         *slot = Some(FlyBackdrop { cap_x: 100, cap_y: 100, cap_w: win_w, cap_h: win_h, bw: bw as i32, bh: bh as i32, blur });

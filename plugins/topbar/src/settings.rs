@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 const CLASS: &str = "WinRustBarSettings"; // fg_covers() never takes it for a fullscreen app
 const SIDE_W: i32 = 220; // the section list, logical px
-const NAV_TOP: i32 = 12;
+const NAV_TOP: i32 = 62;
 const NAV_H: i32 = 40;
 const TOP: i32 = 76; // the first row under the section title
 const ROW: i32 = 44;
@@ -33,7 +33,6 @@ struct Row {
     label: String,
     hint: String,
     kind: Kind,
-    swatch: Option<u32>,
     visible: bool,
     confirm: bool, // a second click does it ("click again")
     act: Rc<dyn Fn(usize)>, // the chip's index for a Choice, 0 otherwise
@@ -41,14 +40,10 @@ struct Row {
 
 impl Row {
     fn new(label: impl Into<String>, kind: Kind, act: impl Fn(usize) + 'static) -> Row {
-        Row { label: label.into(), hint: String::new(), kind, swatch: None, visible: true, confirm: false, act: Rc::new(act) }
+        Row { label: label.into(), hint: String::new(), kind, visible: true, confirm: false, act: Rc::new(act) }
     }
     fn hint(mut self, h: impl Into<String>) -> Row {
         self.hint = h.into();
-        self
-    }
-    fn swatch(mut self, c: u32) -> Row {
-        self.swatch = Some(c);
         self
     }
     fn when(mut self, visible: bool) -> Row {
@@ -109,36 +104,18 @@ fn window_title() -> String {
 }
 
 fn title() -> &'static str {
-    t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置")
+    t!("Настройки дока", "Dock settings", ja: "Dock の設定", pt: "Configurações do Dock", zh: "Dock 设置")
 }
 
-/// (glyph, name, what it holds) of each section, in order.
-fn sections() -> [(&'static str, &'static str, &'static str); 7] {
+/// Glyph, name and description of each settings section.
+fn sections() -> [(&'static str, &'static str, &'static str); 5] {
     [
-        ("\u{E790}", t!("Тема и цвета", "Theme and colors", ja: "テーマと色", pt: "Tema e cores", zh: "主题与颜色"), t!("Готовый вид панели и окон и ваши цвета поверх него", "A ready-made look for the bar and windows, and your colors on top", ja: "バーとウィンドウのできあいの外観と、その上に適用する色", pt: "Uma aparência pronta para a barra e as janelas, e suas cores por cima", zh: "任务栏和窗口的现成外观，以及在其上的自定义颜色")),
-        ("\u{E8F1}", t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观"), t!("Свои наборы на любое настроение", "Your own looks for any mood", ja: "気分に合わせたオリジナルの外観", pt: "Suas próprias aparências para qualquer humor", zh: "随心保存自己的外观")),
         ("\u{E740}", t!("Положение и размер", "Position and size", ja: "位置とサイズ", pt: "Posição e tamanho", zh: "位置与大小"), t!("У какого края экрана и насколько крупно", "Which edge of the screen, and how big", ja: "画面のどの端に置くか、どのくらいの大きさか", pt: "Em qual borda da tela e de que tamanho", zh: "位于屏幕哪一边，以及大小")),
-        ("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些")),
+        ("\u{E8A9}", t!("Кнопки на панели", "Dock buttons", ja: "バーのボタン", pt: "Botões na barra", zh: "Dock 按钮"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些")),
         ("\u{E7F4}", t!("Окна и уведомления", "Windows and notifications", ja: "ウィンドウと通知", pt: "Janelas e notificações", zh: "窗口与通知"), t!("Как ведут себя окна, мониторы и уведомления", "How windows, monitors and notifications behave", ja: "ウィンドウ、モニター、通知の動作", pt: "Como janelas, monitores e notificações se comportam", zh: "窗口、显示器和通知的行为")),
         ("\u{E774}", t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言"), t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言")),
-        ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留")),
+        ("\u{E777}", t!("Сброс", "Reset", ja: "リセット", pt: "Restaurar", zh: "重置"), t!("Вернуть настройки дока по умолчанию", "Restore Dock preferences to their defaults", ja: "Dock の設定を既定値に戻す", pt: "Restaurar as preferências do Dock", zh: "将 Dock 设置恢复默认值")),
     ]
-}
-
-pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
-    use i18n::style::Style::*;
-    match s {
-        Normal => t!("Обычный", "Normal", ja: "通常", pt: "Normal", zh: "正常"),
-        Terminal => t!("Терминал", "Terminal", ja: "ターミナル", pt: "Terminal", zh: "终端"),
-        Dock => t!("Плавающий док", "Floating dock", ja: "フローティング ドック", pt: "Dock flutuante", zh: "悬浮停靠"),
-        Glass => t!("Стекло (macOS)", "macOS Glass", ja: "macOS グラス", pt: "Vidro macOS", zh: "苹果毛玻璃"),
-        Clear => t!("Прозрачный", "Transparent", ja: "透明", pt: "Transparente", zh: "全透明"),
-        Tiling => t!("Тайлинг", "Tiling", ja: "タイル表示", pt: "Lado a lado", zh: "平铺"),
-        Road => t!("Белая дорога", "White road", ja: "白い道", pt: "Estrada branca", zh: "白色道路"),
-        Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石"),
-        Win98 => "Windows 98",
-        Win7 => "Windows 7",
-    }
 }
 
 pub(crate) fn side_name(s: i18n::style::Side) -> &'static str {
@@ -202,84 +179,9 @@ fn ui_font_label(face: &str) -> String {
 
 /// The rows of section `s`, with what each one does.
 unsafe fn rows(s: usize) -> Vec<Row> {
-    use i18n::style::{self as st, ALL, PALS, Side, Theme};
+    use i18n::style::{self as st, Side};
     let mut controls = match s {
         0 => {
-            let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题"))];
-            for (k, &s) in ALL.iter().enumerate() {
-                v.push(radio(style_name(s), s == style(), move || {
-                    st::set_style(s);
-                    relook(true);
-                }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
-            }
-            v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色")));
-            let names = [
-                t!("Фон", "Background", ja: "背景", pt: "Fundo", zh: "背景"),
-                t!("Линии и рамки", "Lines and borders", ja: "線と枠", pt: "Linhas e bordas", zh: "线条与边框"),
-                t!("Наведение", "Hover", ja: "ホバー", pt: "Passar o mouse", zh: "悬停"),
-                t!("Нажатие и выбранное", "Pressed and selected", ja: "押下中と選択中", pt: "Pressionado e selecionado", zh: "按下和选中"),
-                t!("Акцент", "Accent", ja: "アクセント", pt: "Destaque", zh: "强调色"),
-                t!("Текст", "Text", ja: "テキスト", pt: "Texto", zh: "文本"),
-                t!("Второстепенный текст", "Secondary text", ja: "補助テキスト", pt: "Texto secundário", zh: "次要文本"),
-            ];
-            let cur = st::custom_colors().unwrap_or([u32::MAX; 7]);
-            let p = st::pal();
-            let now = [p.bg, p.line, p.hover, p.active, p.accent, p.text, p.dim]; // what is shown now: the dialog starts there
-            for (i, n) in names.into_iter().enumerate() {
-                let mine = if cur[i] != u32::MAX { t!("свой", "custom", ja: "カスタム", pt: "personalizada", zh: "自定义") } else { "" };
-                v.push(Row::new(n, Kind::Action, move |_| pick_color(i, now[i])).swatch(now[i]).hint(mine));
-            }
-            v.push(Row::new(t!("Вернуть цвета темы", "Back to the theme's colors", ja: "テーマの色に戻す", pt: "Voltar às cores do tema", zh: "恢复主题颜色"), Kind::Danger, |_| {
-                st::reset_custom();
-                relook(false);
-            }));
-            v.push(head(t!("Прозрачность", "Transparency", ja: "透明度", pt: "Transparência", zh: "透明度")));
-            let opts: Vec<_> = [100u8, 85, 70, 55, 40].into_iter().map(|v| (v, pct(v))).collect();
-            v.push(choice(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度"), &opts, st::bar_opacity(), |v| {
-                st::set_bar_opacity(v);
-                relook(false);
-            }));
-            v
-        }
-        1 => {
-            let list = st::themes();
-            let now = Theme::current("");
-            let mut v = vec![head(if list.is_empty() { t!("Пока пусто: настройте вид и сохраните", "None yet: set up a look and save it", ja: "まだありません: 外観を設定して保存してください", pt: "Nenhum ainda: monte uma aparência e salve", zh: "暂无：设置好外观后保存") } else { t!("Мои виды", "My looks", ja: "マイ外観", pt: "Minhas aparências", zh: "我的外观") })];
-            for (k, th) in list.iter().enumerate() {
-                let accent = if th.colors[4] != u32::MAX { th.colors[4] } else { PALS[ALL.iter().position(|&s| s == th.style).unwrap_or(0)].accent };
-                let same = (th.style, th.colors, th.opacity) == (now.style, now.colors, now.opacity);
-                v.push(radio(th.name.clone(), same, move || {
-                    if let Some(t) = st::themes().get(k) {
-                        t.apply();
-                        relook(false);
-                    }
-                }).swatch(accent).hint(style_name(th.style)));
-            }
-            if !list.is_empty() {
-                v.push(head("")); // the button on a card of its own
-            }
-            v.push(Row::new(t!("Запомнить то, что сейчас на экране", "Save what is on screen now", ja: "今の外観を保存", pt: "Salvar o que está na tela agora", zh: "保存当前外观"), Kind::Action, |_| {
-                let mut list = st::themes();
-                let name = |n: usize| tf!("Шаблон {}", "Template {}", ja: "テンプレート {}", pt: "Modelo {}", zh: "模板 {}", n);
-                let n = (1..).find(|&n| !list.iter().any(|t| t.name == name(n))).unwrap_or(1);
-                list.push(Theme::current(&name(n)));
-                st::save_themes(&list);
-            }));
-            if !list.is_empty() {
-                v.push(head(t!("Удалить шаблон", "Delete a template", ja: "テンプレートを削除", pt: "Excluir um modelo", zh: "删除模板")));
-                for (k, th) in list.iter().enumerate() {
-                    v.push(Row::new(th.name.clone(), Kind::Danger, move |_| {
-                        let mut list = st::themes();
-                        if k < list.len() {
-                            list.remove(k);
-                            st::save_themes(&list);
-                        }
-                    }).hint(style_name(th.style)));
-                }
-            }
-            v
-        }
-        2 => {
             let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right].into_iter().map(|s| (s, side_name(s).to_string())).collect();
             let dock_aligns = [
                 (1u32, t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "靠左").to_string()),
@@ -310,12 +212,6 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 head(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置")),
                 toggle(t!("Показывать панель задач Windows", "Show Windows taskbar", ja: "Windows タスクバーを表示", pt: "Mostrar barra de tarefas do Windows", zh: "同时显示 Windows 任务栏"), crate::opt(Opt::ShowWindowsBar) != 0, || {
                     flip(Opt::ShowWindowsBar);
-                    if opt(Opt::ShowWindowsBar) != 0 { set_opt(Opt::StartTaskbar, 0); }
-                    relook(true);
-                }),
-                toggle(t!("Панель Windows при открытии «Пуск» и поиска", "Switch to Windows taskbar for Start and Search", ja: "スタートと検索時に Windows タスクバーに切り替え", pt: "Usar barra do Windows no Iniciar e na pesquisa", zh: "打开开始菜单或搜索时切换到 Windows 任务栏"), opt(Opt::StartTaskbar) != 0, || {
-                    flip(Opt::StartTaskbar);
-                    if opt(Opt::StartTaskbar) != 0 { set_opt(Opt::ShowWindowsBar, 0); }
                     relook(true);
                 }),
                 choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置"), &sides, st::side(), |s| {
@@ -337,6 +233,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 choice(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "启用隐藏时，延迟"), &delays, match crate::opt(Opt::HideDelay) { 0 => 2000, v => v }, |ms| {
                     crate::set_opt(Opt::HideDelay, if ms == 2000 { 0 } else { ms })
                 }).when(st::autohide_mode() != st::AutoHide::Off),
+                choice(t!("Непрозрачность дока", "Dock opacity", ja: "Dock の不透明度", pt: "Opacidade do Dock", zh: "Dock 不透明度"), &[100u8, 85, 70, 55, 40].map(|v| (v, pct(v))), st::bar_opacity(), |v| {
+                    st::set_bar_opacity(v);
+                    relook(false);
+                }),
                 head(t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小")),
                 choice(t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏"), &sizes, st::bar_size(), |n| {
                     st::set_bar_size(n);
@@ -366,27 +266,14 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 }),
             ]
         }
-        3 => {
+        1 => {
             let tb = |f: fn()| move || {
                 f();
                 relook(true);
             };
-            let align = [(false, t!("По центру, как в Windows 11", "Centered, like Windows 11", ja: "中央 (Windows 11 風)", pt: "No centro, como no Windows 11", zh: "居中，如同 Windows 11").to_string()), (true, t!("Слева, как в Windows 10", "On the left, like Windows 10", ja: "左 (Windows 10 風)", pt: "À esquerda, como no Windows 10", zh: "靠左，如同 Windows 10").to_string())];
             vec![
-                head(t!("Где стоят", "Where they sit", ja: "配置", pt: "Onde ficam", zh: "位置")).when(!dock()),
-                choice(t!("Кнопки программ", "App buttons", ja: "アプリのボタン", pt: "Botões dos aplicativos", zh: "应用按钮"), &align, st::align_left(), |on| {
-                    st::set_align_left(on);
-                    relook(true);
-                }).when(!dock()),
-                head(t!("Меню «Пуск» Windows", "Windows Start menu", ja: "Windows スタート メニュー", pt: "Menu Iniciar do Windows", zh: "开始菜单")),
-                toggle(t!("Показывать кнопку Windows", "Show Windows button", ja: "Windows ボタンを表示", pt: "Mostrar botão do Windows", zh: "显示 Windows 按钮"), crate::opt(Opt::ShowStart) != 0, tb(|| { flip(Opt::ShowStart); LAST_WAVE.set(None); second::invalidate(); })),
-                choice(t!("Положение меню", "Menu position", ja: "メニューの位置", pt: "Posição do menu", zh: "菜单位置"), &[(0, t!("По центру", "Screen center", ja: "画面中央", pt: "Centro da tela", zh: "屏幕居中").to_string()), (1, t!("Как в системе", "System default", ja: "システム既定", pt: "Padrão do sistema", zh: "系统默认").to_string())], crate::opt(Opt::SystemStartPosition), |v| crate::set_opt(Opt::SystemStartPosition, v)),
-                choice(t!("Фон Dock", "Glass Dock background", ja: "ガラス Dock の背景", pt: "Fundo do Dock de vidro", zh: "玻璃 Dock 背景"), &[
-                    (0, t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动").to_string()),
-                    (1, t!("Лёгкий", "Lightweight", ja: "軽量", pt: "Leve", zh: "轻量半透明").to_string()),
-                    (2, t!("Размытие", "Live blur", ja: "ぼかし", pt: "Desfoque", zh: "实时模糊").to_string()),
-                    (3, t!("Совместимый", "Compatible", ja: "互換", pt: "Compatível", zh: "兼容模糊").to_string()),
-                ], crate::opt(Opt::GlassMode), |v| { crate::set_opt(Opt::GlassMode, v); relook(false); }).when(glass() && dock()),
+                head(t!("Меню «Пуск» WinRust", "WinRust Start menu", ja: "WinRust スタート メニュー", pt: "Menu Iniciar do WinRust", zh: "开始菜单")),
+                toggle(t!("Показывать кнопку Windows", "Show Start button", ja: "Windows ボタンを表示", pt: "Mostrar botão do Windows", zh: "显示开始按钮"), crate::opt(Opt::ShowStart) != 0, tb(|| { flip(Opt::ShowStart); LAST_WAVE.set(None); second::invalidate(); })),
                 toggle(t!("Увеличение значков Dock", "Magnify glass Dock icons", ja: "Dock アイコンを拡大", pt: "Ampliar ícones do Dock", zh: "玻璃 Dock 图标放大"), crate::opt(Opt::NoMagnify) == 0, tb(|| { flip(Opt::NoMagnify); LAST_WAVE.set(None); second::invalidate(); })).when(glass() && dock()),
                 head(t!("Какие видны", "Which are shown", ja: "表示するボタン", pt: "Quais aparecem", zh: "显示哪些")),
                 toggle(t!("Поиск", "Search", ja: "検索", pt: "Pesquisa", zh: "搜索"), crate::opt(Opt::NoSearch) == 0, tb(|| {
@@ -409,7 +296,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开")),
             ]
         }
-        4 => {
+        2 => {
             let mut rows = Vec::new();
             if !LEGACY_TASKBAR {
                 rows.push(head(t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de trabalho", zh: "桌面")));
@@ -460,7 +347,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             }
             rows
         }
-        5 => {
+        3 => {
             use i18n::Lang::*;
             let mut v = vec![head(t!("Язык всех программ WinRust", "The language of every WinRust program", ja: "すべての WinRust プログラムの言語", pt: "O idioma de todos os programas da WinRust", zh: "所有 WinRust 程序的语言"))];
             v.extend([En, Ru, Ja, Pt, Zh, Cs].into_iter().map(|l| {
@@ -480,7 +367,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     st::set_ui_font_choice("");
                     set_power_shown(true);
                     second::set_enabled(true);
-                    crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
+                    crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, u32::from(matches!(o.0,Opt::ShowStart))));
                     show_desktop::sync();
                     evict_gp_font_cache();
                     reload_icons();
@@ -493,23 +380,6 @@ unsafe fn rows(s: usize) -> Vec<Row> {
     };
     controls.retain(|r| r.visible);
     controls
-}
-
-/// One colour of the look, from the Windows colour dialog.
-unsafe fn pick_color(i: usize, now: u32) {
-    use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
-    static CUST: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
-    let mut cust = CUST.lock().unwrap();
-    let mut cc: CHOOSECOLORW = zeroed();
-    cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
-    cc.hwndOwner = WIN.get();
-    cc.rgbResult = now;
-    cc.lpCustColors = cust.as_mut_ptr();
-    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if ChooseColorW(&mut cc) != 0 {
-        i18n::style::set_custom_color(i, Some(cc.rgbResult));
-        relook(false);
-    }
 }
 
 /// The next row the keyboard can stand on after `from`, downwards or upwards; stays put at the ends.
@@ -706,7 +576,7 @@ unsafe fn paint(h: HWND) {
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let p = pal();
-    let (card, side, line) = (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1));
+    let (card, side, line) = (card(), mix(p.bg, p.text, 0.025), mix(p.bg, p.text, 0.08));
     let hover_c = mix(card, p.text, 0.06);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
@@ -724,13 +594,21 @@ unsafe fn paint(h: HWND) {
     fill(dc, RECT { right: sc(SIDE_W), ..cr }, side, 0);
     fill(dc, RECT { left: sc(SIDE_W), right: sc(SIDE_W) + 1, ..cr }, line, 0);
 
+    // A compact header anchors the navigation to the Dock identity.
+    let mark = RECT { left: sc(16), top: sc(15), right: sc(46), bottom: sc(45) };
+    fill(dc, mark, p.accent, rr(9));
+    SelectObject(dc, f_head);
+    text(dc, "W", mark, on_accent(), DT_CENTER);
+    text(dc, "WinRust Dock", RECT { left: sc(56), top: sc(15), right: sc(SIDE_W - 12), bottom: sc(45) }, p.text, DT_LEFT);
+    fill(dc, RECT { left: sc(16), top: sc(53), right: sc(SIDE_W - 16), bottom: sc(53) + 1 }, line, 0);
+
     // the section list
     let secs = sections();
     for (i, (glyph, name, _)) in secs.iter().enumerate() {
         let r = RECT { left: sc(10), top: sc(NAV_TOP + NAV_H * i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
         let sel = i == SEC.get();
         if sel || hov == Some(Hit::Side(i)) {
-            fill(dc, r, if sel { line } else { mix(side, p.text, 0.05) }, rr(16));
+            fill(dc, r, if sel { mix(side, p.accent, 0.10) } else { mix(side, p.text, 0.05) }, rr(16));
         }
         if sel {
             fill(dc, RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) }, p.accent, sc(3));
@@ -792,15 +670,9 @@ unsafe fn paint(h: HWND) {
         if hov == Some(Hit::Row(i)) && !matches!(r.kind, Kind::Slider(..)) {
             fill(dc, if focused { RECT { left: inner.left + sc(2), top: inner.top + sc(2), right: inner.right - sc(2), bottom: inner.bottom - sc(2) } } else { inner }, hover_c, rr(10));
         }
-        let (mut lx, mut rx) = (rc.left + sc(16), rc.right - sc(16));
+        let (lx, mut rx) = (rc.left + sc(16), rc.right - sc(16));
         let cy = (rc.top + rc.bottom) / 2;
         hits.push((rc, Hit::Row(i))); // chips below are pushed afterwards so hit() finds them first
-        if let Some(c) = r.swatch {
-            let d = sc(9);
-            fill(dc, RECT { left: lx, top: cy - d, right: lx + 2 * d, bottom: cy + d }, line, 2 * d); // ring: the dot shows on any background
-            fill(dc, RECT { left: lx + 1, top: cy - d + 1, right: lx + 2 * d - 1, bottom: cy + d - 1 }, c, 2 * d);
-            lx += sc(30);
-        }
         let mut label_c = p.text;
         match &r.kind {
             Kind::Radio(on) => {
@@ -880,7 +752,7 @@ unsafe fn paint(h: HWND) {
         if !hint.is_empty() {
             SelectObject(dc, f_small);
             hint_w = text_size(dc, f_small, hint).0.min((rx - lx) / 2);
-            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
+            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
             hint_w += sc(12);
         }
         SelectObject(dc, f_body);
@@ -1036,112 +908,11 @@ mod tests {
 
     #[test]
     fn every_section_has_a_title_and_rows() {
-        assert_eq!(title(), "Настройки панели");
+        assert_eq!(title(), "Настройки дока");
         assert!(window_title().ends_with(env!("CARGO_PKG_VERSION")));
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
-    }
-
-    unsafe fn check_compatible_glass() {
-        assert!(glass() && dock());
-        set_opt(Opt::GlassMode, 3);
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN).max(1), GetSystemMetrics(SM_CYSCREEN).max(1));
-        BLUR_WALL.set(Some(BlurWall {
-            checked_ms: now_ms(), generation: 1, stamp: (None, None), sw, sh, bw: 0, bh: 0, pixels: vec![],
-        }));
-        let draw = || {
-            let mut pixels = vec![0; 240 * 96];
-            paint_pargb_bg(pixels.as_mut_ptr(), 240, 96, 20, 20, 200, 56, 0, 0);
-            assert_eq!(pixels[0], 0);
-            pixels[48 * 240 + 120]
-        };
-        let empty = draw();
-        assert!((empty >> 24) <= 205); // no solid grey placeholder or shadow
-        for (rev, bgra) in [(1, [0, 0, 240, 255]), (2, [240, 0, 0, 255])] {
-            LIVE_READY.set(Some(ReadyBackdrop {
-                cap_x: 0, cap_y: 0, cap_w: 240, cap_h: 96, bw: 4, bh: 4,
-                blur: bgra.repeat(16), rev,
-            }));
-            let mid = draw();
-            let (r, b) = (mid >> 16 & 255, mid & 255);
-            assert!(if rev == 1 { r > b + 120 } else { b > r + 120 });
-        }
-        LIVE_READY.set(None);
-        BLUR_WALL.set(None);
-        set_opt(Opt::GlassMode, 0);
-    }
-
-    // A real settings HWND, off screen and without activation. The BAR is
-    // deliberately absent, so clicking a setting never moves Explorer.
-    unsafe fn check_settings_hits() {
-        let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
-        inp.GdiplusVersion = 1;
-        assert_eq!(GdiplusStartup(&mut tok, &inp, null_mut()), 0);
-        let hi = GetModuleHandleW(null());
-        let name = wide("WinRustSettingsHitTest");
-        assert_ne!(RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, lpszClassName: name.as_ptr(), ..zeroed() }), 0);
-        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, name.as_ptr(), null(), WS_POPUP,
-            -20000, -20000, 840, 600, null_mut(), null_mut(), hi, null());
-        assert!(!h.is_null());
-        ShowWindow(h, SW_SHOWNOACTIVATE);
-        for factor in [1.0, 1.25, 1.5, 2.0] {
-            SCALE.set(factor);
-            SetWindowPos(h, null_mut(), 0, 0, sc(620), sc(520), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
-            let draw = |section| {
-                goto(h, section);
-                InvalidateRect(h, null(), 0);
-                UpdateWindow(h);
-            };
-            let click = |target| {
-                let r = HITS.with_borrow(|hits| hits.iter().find(|e| e.1 == target).unwrap().0);
-                let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-                assert_eq!(hit(x, y), Some(target));
-                SendMessageW(h, WM_LBUTTONDOWN, 1, ((y << 16) | x) as isize);
-                SendMessageW(h, WM_LBUTTONUP, 0, ((y << 16) | x) as isize);
-                UpdateWindow(h);
-            };
-            // Monitor and tray hitboxes must touch without overlapping, both
-            // with ordinary layout and with the hover wave shifted right.
-            let l = bar_layout(h);
-            let (pl, pt, _, _) = dock_pad();
-            let y = pt + bar_h() / 2;
-            assert!(l.perf.1 - l.perf.0 <= monitor::width());
-            assert!(l.perf.0 >= l.gear_x + sc(GEAR_X.1));
-            let wide = layout(sc(1320));
-            assert_eq!(wide.perf.1 - wide.perf.0, monitor::width());
-            assert!(l.perf.1 > l.perf.0);
-            assert_eq!(crate::hit(h, pl + l.perf.0, y), PERFORMANCE);
-            assert_eq!(crate::hit(h, pl + l.perf.1 - 1, y), PERFORMANCE);
-            assert_eq!(crate::hit(h, pl + l.perf.1, y), LANG);
-            LAST_WAVE.set(Some((0.0, 9.0, Vec::new())));
-            assert_eq!(crate::hit(h, pl + l.perf.1 + 8, y), PERFORMANCE);
-            assert_eq!(crate::hit(h, pl + l.perf.1 + 9, y), LANG);
-            LAST_WAVE.set(None);
-            set_opt(Opt::NoPerformance, 1);
-            assert_eq!(monitor::width(), 0);
-            let hidden = bar_layout(h);
-            assert_eq!(hidden.perf.0, hidden.sys.0);
-            set_opt(Opt::NoPerformance, 0);
-            draw(2);
-            click(Hit::Row(2));
-            assert_eq!((opt(Opt::StartTaskbar), opt(Opt::ShowWindowsBar)), (1, 0));
-            click(Hit::Row(1));
-            assert_eq!((opt(Opt::StartTaskbar), opt(Opt::ShowWindowsBar)), (0, 1));
-            click(Hit::Row(1));
-            assert_eq!(opt(Opt::ShowWindowsBar), 0);
-            draw(3);
-            let index = rows(3).iter().position(|r| matches!(&r.kind, Kind::Choice(options, _) if options.len() == 4)).unwrap();
-            click(Hit::Chip(index, 3));
-            assert_eq!(opt(Opt::GlassMode), 3);
-            assert!(!native_glass::use_compositor() && !native_glass::lightweight());
-            click(Hit::Chip(index, 0));
-            assert_eq!(opt(Opt::GlassMode), 0);
-        }
-        SCALE.set(1.0);
-        DestroyWindow(h);
-        UnregisterClassW(name.as_ptr(), hi);
-        windows_sys::Win32::Graphics::GdiPlus::GdiplusShutdown(tok);
     }
 
     #[test]
@@ -1150,15 +921,14 @@ mod tests {
         if let Some(profile) = std::env::var_os(CHILD) {
             assert_eq!(std::env::var_os("APPDATA").unwrap(), profile);
             assert_eq!(BAR.load(Relaxed), 0);
-            i18n::style::prefer_glass_dock();
             assert!(glass() && dock());
             for (index, (option, name)) in OPTS.iter().enumerate() {
                 assert_eq!(*option as usize, index, "{name}");
-                assert_eq!(opt(*option), 0);
+                assert_eq!(opt(*option), u32::from(matches!(option, Opt::ShowStart)));
             }
             // Exercise the actual row callbacks. Rebuild rows after each
             // action, exactly as a settings repaint does.
-            for section in [2, 3, 4] {
+            for section in [0, 1, 2] {
                 let controls = unsafe { rows(section) };
                 for control in controls {
                     let read = || unsafe { rows(section) }.into_iter().find(|r| r.label == control.label).unwrap();
@@ -1186,11 +956,7 @@ mod tests {
                     assert!(!i18n::style::take_save_error(), "{}", control.label);
                 }
             }
-            unsafe {
-                check_settings_hits();
-                check_compatible_glass();
-            }
-            let buttons = unsafe { rows(3) };
+            let buttons = unsafe { rows(1) };
             assert!(!buttons.iter().any(|r| matches!(r.label.as_str(), "Виджеты" | "Загрузка процессора" | "Занятая память")));
             assert_eq!(buttons.iter().any(|r| r.label == "Автозапуск датчика CPU"), performance::cpu_sensor::bundled());
             assert_eq!(opt(Opt::NoCpuSensor), 0);
