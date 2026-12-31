@@ -2,9 +2,9 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · 正式版 v1.0.22 · 候选版 v1.2.1**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 正式版 v1.2.1**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
-WinRust Dock 1.2.1 候选版提供独立的开始菜单、应用搜索和窗口切换。菜单、Dock 和弹出面板统一使用浅色毛玻璃。桌面和文件管理器继续由 Windows 管理。下方下载链接指向 GitHub 正式版。
+WinRust Dock 1.2.1 提供独立的开始菜单、应用搜索和窗口切换。菜单、Dock 和弹出面板统一使用浅色毛玻璃。桌面和文件管理器继续由 Windows 管理。
 
 [**下载安装版**](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe)　·　[便携版](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe)　·　[SHA-256](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt)　·　[发布说明](CHANGELOG.md)　·　[1.2.1 实测记录](docs/REVIEW-1.2.1.zh.md)
 
@@ -22,7 +22,7 @@ WinRust Dock 1.2.1 候选版提供独立的开始菜单、应用搜索和窗口�
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
 
-## Win+D 显示桌面（1.2.1 候选版）
+## Win+D 显示桌面
 
 Windows 11 默认开启 **Dock 设置 → 窗口与通知 → Win+D 无响应时重试一次**，Windows 10 可手动开启。Windows 仍然直接处理快捷键。松开 Win 和 D 后约半秒，如果前台和可见应用窗口均未变化，Dock 才补发一次 Win+D。如果开始菜单或搜索仍停在前台，Dock 会先尝试将其收起，再直接请求系统显示桌面。两种方式只会执行其中一种。正常显示桌面后，再按一次 Win+D 仍由 Windows 恢复窗口。
 
@@ -56,7 +56,7 @@ Windows 11 默认开启 **Dock 设置 → 窗口与通知 → Win+D 无响应时
 
 安装器仅在旧版安装记录和当前拦截设置匹配时提供恢复选项。允许管理员请求后，选择 **是** 可解除拦截，按旧记录恢复被禁用的 Windows Search 服务，并请求本次登录中的旧搜索启动器退出。保留旧索引和原有登录启动配置。便携版及无人值守安装不执行此修复。
 
-若未出现恢复提示或问题依旧，可运行[只读搜索检测工具](https://github.com/Oscar9527/WinRust/releases/download/v1.0.22/WinRust-SearchCheck.exe)，在 40 秒内重复上述点击。工具只读取本机状态，在桌面生成简短报告，不收集搜索词，不上传。也可参阅 [微软的 Windows 搜索故障排除指南](https://learn.microsoft.com/zh-cn/troubleshoot/windows-client/shell-experience/fix-problems-in-windows-search)。
+若未出现恢复提示或问题依旧，可运行[只读搜索检测工具](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-SearchCheck.exe)，在 40 秒内重复上述点击。工具只读取本机状态，在桌面生成简短报告，不收集搜索词，不上传。也可参阅 [微软的 Windows 搜索故障排除指南](https://learn.microsoft.com/zh-cn/troubleshoot/windows-client/shell-experience/fix-problems-in-windows-search)。
 
 ## 窗口切换排查
 
@@ -77,7 +77,7 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\WinRust\PureDock\topbar.exe"
 
 ## English
 
-**Win+D (1.2.1 candidate).** Windows handles the shortcut first. If the foreground and open application windows stay unchanged for about half a second, the Dock can ask Explorer to show the desktop once. Change **Dock settings → Windows and notifications → Retry Win+D if nothing changes** to enable or disable background shortcut detection. It defaults to on for Windows 11 and off for Windows 10. It neither blocks keys nor records typed text. Right-click an empty part of the Dock for **Show desktop**.
+**Win+D.** Windows handles the shortcut first. If the foreground and open application windows stay unchanged for about half a second, the Dock can ask Explorer to show the desktop once. Change **Dock settings → Windows and notifications → Retry Win+D if nothing changes** to enable or disable background shortcut detection. It defaults to on for Windows 11 and off for Windows 10. It neither blocks keys nor records typed text. Right-click an empty part of the Dock for **Show desktop**.
 
 **Performance monitor.** Open **Dock settings → Performance** to select any combination of nine readings and set a 1, 2 or 5 second refresh interval. CPU and GPU offer load, temperature and watts. Memory offers usage and used capacity. Battery discharge is available when running on battery power. These readings measure different things and should never be added together. A dash indicates unavailable or stale data. Click the readout to see up to a minute of history. Click the GPU row to switch adapters. Clear all metrics to keep only the shortcut, or turn off the monitor to remove it.
 
@@ -87,7 +87,7 @@ WinRust Dock is a standalone Windows application launcher and window switcher. E
 
 With the Windows taskbar hidden, either auto-hide mode lets maximized apps use the space previously reserved for the taskbar. Revealing the Dock leaves the window size unchanged. Low-contrast notification icons get a contrasting background.
 
-The 1.2.1 candidate uses one light glass appearance. Automatic mode uses low-overhead translucency on Windows 10 and live blur on supported Windows 11 PCs. Change the horizontal Dock’s blur mode under **Position and size**. When transparency is disabled or unavailable, the Dock uses lightweight translucency. The download links point to the current public release.
+WinRust Dock 1.2.1 uses one light glass appearance. Automatic mode uses low-overhead translucency on Windows 10 and live blur on supported Windows 11 PCs. Change the horizontal Dock’s blur mode under **Position and size**. When transparency is disabled or unavailable, the Dock uses lightweight translucency.
 
 Press Win or click Start to open the centered WinRust launcher. Type an app name, press Enter to launch it, or right-click to pin or unpin it. The six-column grid shows pins and apps separately. Search includes both and shows up to 24 results per page. Browse registered Windows apps and Start menu shortcuts, or press F5 to refresh the list. The launcher does not scan the drive for loose executables. Press Win again or Esc to dismiss it. Win+S still opens Windows Search.
 
