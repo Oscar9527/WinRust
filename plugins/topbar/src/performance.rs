@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 pub const UPDATED: u32 = WM_APP + 48;
 pub const INTERVAL_MS: u32 = 2000;
 const STALE: Duration = Duration::from_millis(3 * INTERVAL_MS as u64);
+const TEMPERATURE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const HISTORY: usize = 30;
 
 pub fn title() -> &'static str {
@@ -229,6 +230,7 @@ fn source<S: 'static>(
 pub struct Monitor {
     requests: [SyncSender<()>; 3],
     updates: Receiver<Update>,
+    opened: Instant,
     pub view: View,
 }
 
@@ -252,6 +254,12 @@ fn push<T>(history: &mut VecDeque<T>, value: T) {
 impl View {
     pub fn temperature(&self) -> Option<f32> {
         cpu_sensor::reading().or(self.cpu_temp)
+    }
+
+    fn temperature_probe_complete(&self, elapsed: Duration) -> bool {
+        // A completed probe may legitimately have no reading. Until then,
+        // allow the external provider time to respond before requesting UAC.
+        self.last[2].is_some() || elapsed >= TEMPERATURE_PROBE_TIMEOUT
     }
 
     pub fn select_on_start(&mut self, id: Option<u64>) {
@@ -316,6 +324,7 @@ impl View {
 
 impl Monitor {
     pub fn open(hwnd: HWND) -> Self {
+        let opened = Instant::now();
         cpu_sensor::poll();
         let (tx, updates) = mpsc::channel();
         let requests = [
@@ -337,11 +346,16 @@ impl Monitor {
         Self {
             requests,
             updates,
+            opened,
             view: View {
                 cpu_name,
                 ..Default::default()
             },
         }
+    }
+
+    pub fn temperature_probe_complete(&self) -> bool {
+        self.view.temperature_probe_complete(self.opened.elapsed())
     }
 
     pub fn receive(&mut self) -> bool {
@@ -369,6 +383,25 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temperature_probe_waits_for_response_or_timeout() {
+        let mut view = View::default();
+        let now = Instant::now();
+        assert!(!view.temperature_probe_complete(Duration::ZERO));
+        assert!(!view.temperature_probe_complete(TEMPERATURE_PROBE_TIMEOUT - Duration::from_millis(1)));
+        assert!(view.temperature_probe_complete(TEMPERATURE_PROBE_TIMEOUT));
+
+        // A completed probe with no sensor permits the fallback immediately.
+        view.apply(Update::Temperature(None), now);
+        assert!(view.temperature_probe_complete(Duration::ZERO));
+        assert_eq!(view.temperature(), None);
+
+        // A fresh provider reading remains available to suppress startup.
+        view.apply(Update::Temperature(Some(42.0)), now);
+        assert!(view.temperature_probe_complete(Duration::ZERO));
+        assert_eq!(view.temperature(), Some(42.0));
+    }
 
     #[test]
     fn deltas_do_not_invent_idle_samples() {

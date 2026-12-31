@@ -6540,6 +6540,7 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
     paint_lead_shifted(dc, &l, hot, f_glyph, cell, left_dx, lead_dx(SEARCH), lead_dx(TASKVIEW));
 
     // Start, pinned apps, open windows (center) — drawn sorted by magnification so larger hovered icons sit on top
+    let icon_space = win_reveal::icon_space(wr, oy + ph);
     BTNS.with_borrow(|btns| {
         let count = btns.len().min(PRIMARY_N.get());
         let mut items: Vec<(usize, f32, f32)> = (first_button()..count)
@@ -6591,6 +6592,9 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                 let t = (((base_t as f32) * scale * (1.0 + 0.08 * th) * (1.0 - 0.16 * tp)).round() as i32).min(max_t);
                 let g = (sc(1) as f32 * scale.sqrt()).round().max(1.0) as i32;
                 let logo_mid = mid + if at_top() { lift + bounce } else { -lift - bounce };
+                let (logo_top, logo_size) = icon_space.fit(draw_cx_f, (logo_mid - t - g) as f32, (2 * (t + g)) as f32, (2 * (base_t + g)) as f32);
+                let t = (logo_size as i32 / 2 - g).max(1);
+                let logo_mid = logo_top.round() as i32 + t + g;
                 let tint = [mix(pal().accent, bar_ink(), 0.35), mix(pal().accent, bar_ink(), 0.15), mix(pal().accent, bar_ink(), 0.15), pal().accent];
                 for (k, (dx, dy)) in [(-1, -1), (0, -1), (-1, 0), (0, 0)].into_iter().enumerate() {
                     let (px, py) = (draw_cx + if dx < 0 { -t - g } else { g }, logo_mid + if dy < 0 { -t - g } else { g });
@@ -6608,10 +6612,14 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
             let isz_f = base_isz * scale * (1.0 - 0.14 * tp) * (0.55 + 0.45 * appear(key));
             if !ic.is_null() {
                 if glass_magnify() && mag_s > 0.001 {
-                    draw_icon_f(dc, draw_cx_f - 0.5 * isz_f, mid as f32 - 0.5 * isz_f - sc(2) as f32 + y_shift_f, ic, isz_f);
+                    let y = mid as f32 - 0.5 * isz_f - sc(2) as f32 + y_shift_f;
+                    let (icon_y, size) = icon_space.fit(draw_cx_f, y, isz_f, base_isz);
+                    draw_icon_f(dc, draw_cx_f - 0.5 * size, icon_y, ic, size);
                 } else {
                     let isz = isz_f.round() as i32;
-                    draw_icon(dc, draw_cx - isz / 2, mid - isz / 2 - sc(2) + y_shift_f.round() as i32, ic, isz);
+                    let y = mid - isz / 2 - sc(2) + y_shift_f.round() as i32;
+                    let (icon_y, _) = icon_space.fit(draw_cx_f, y as f32, isz as f32, isz as f32);
+                    draw_icon(dc, draw_cx - isz / 2, icon_y.round() as i32, ic, isz);
                 }
             }
             if !b.wins.is_empty() {

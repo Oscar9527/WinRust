@@ -1,6 +1,9 @@
 //! Observe the native Windows Start menu without consuming keyboard input.
 use super::*;
 
+mod clearance;
+pub(super) use clearance::icon_space;
+
 thread_local! {
     static PREVIOUS_APP: Cell<HWND> = const { Cell::new(null_mut()) };
     static SAMPLE: Cell<Option<(HWND, u64)>> = const { Cell::new(None) };
@@ -74,20 +77,42 @@ pub(super) fn is_start(path: &str) -> bool {
     kind(path).is_some()
 }
 
-// Windows 10 can focus an empty SearchApp before its clipped Start host.
-// On Windows 11 SearchHost must never trigger a lookup of the departing Start.
-fn can_center(host: Option<ShellPanel>, pending: bool) -> bool {
-    !pending && matches!(host, Some(ShellPanel::Start | ShellPanel::LegacySearch))
+// Keyboard focus can belong to SearchHost on Windows 11 (SearchApp on 10)
+// while a different CoreWindow paints Start. Only a fresh opening may
+// probe through SearchHost. A handoff from Start to Search must never move
+// the outgoing menu, even while both surfaces are still visible.
+fn can_probe(host: Option<ShellPanel>, fresh: bool, pending: bool) -> bool {
+    !pending
+        && match host {
+            Some(ShellPanel::Start | ShellPanel::LegacySearch) => true,
+            Some(ShellPanel::Search) => fresh,
+            None => false,
+        }
 }
 
 // Early SHOW/UNCLOAKED can be empty, monitor-sized or still clipped.
 // Neither visibility nor final bounds are prerequisites for cancellation.
 pub(super) unsafe fn showing(bar: HWND, window: HWND) {
+    showing_for(bar, window, GetForegroundWindow());
+}
+
+unsafe fn showing_for(bar: HWND, window: HWND, foreground: HWND) {
     let now = now_ms();
     if START.get() == window
         || (START.get().is_null() && now >= GRACE_UNTIL.get())
         || now < SEARCH_PENDING.get()
         || kind(&exe_of(window)) != Some(ShellPanel::Search)
+    {
+        return;
+    }
+    // During a fresh Win opening SearchHost may show auxiliary windows
+    // before Start paints. Preserve the original short-lived observation
+    // only while no interaction has taken place. An actual Search window
+    // can never be a positioning target, including in this interval.
+    if let Some(req) = POSITION.get()
+        && req.pass == Pass::Initial
+        && kind(&exe_of(req.fg)) == Some(ShellPanel::Search)
+        && req.current(foreground)
     {
         return;
     }
@@ -112,7 +137,7 @@ fn track_search(host: Option<ShellPanel>, now: u64) {
         SEARCH_PENDING.set(0);
         if SEARCH_FOCUS.get().is_none() {
             SEARCH_FOCUS.set(Some(now));
-            click_status::event("shell-search-foreground");
+            click_status::event("shell-search-host-foreground");
         }
     } else if let Some(first) = SEARCH_FOCUS.take() {
         // A momentary return to Start must not schedule another move.
@@ -174,7 +199,9 @@ pub(super) unsafe fn shell_visibility_changed(w: HWND) -> bool {
         return false;
     }
     match kind(&exe_of(fg)) {
-        Some(ShellPanel::LegacySearch) => w == fg || kind(&exe_of(w)) == Some(ShellPanel::Start),
+        Some(ShellPanel::LegacySearch | ShellPanel::Search) => {
+            w == fg || kind(&exe_of(w)) == Some(ShellPanel::Start)
+        }
         Some(_) => w == fg,
         None => false,
     }
@@ -192,10 +219,10 @@ unsafe fn foreground_host(fg: HWND) -> Option<ShellPanel> {
         return None;
     }
     let host = kind(&exe_of(fg))?;
-    if host == ShellPanel::LegacySearch {
-        visible_panel(fg).map(|_| host)
-    } else {
-        displayed(fg).then_some(host)
+    match host {
+        ShellPanel::LegacySearch => visible_panel(fg).map(|_| host),
+        ShellPanel::Search if !displayed(fg) => separate_start(fg, None).map(|_| host),
+        _ => displayed(fg).then_some(host),
     }
 }
 
@@ -228,27 +255,84 @@ unsafe fn panel_bounds(hw: HWND) -> Option<RECT> {
     (r.right - r.left >= sc(280) && r.bottom - r.top >= sc(200)).then_some(r)
 }
 
-unsafe fn visible_panel(fg: HWND) -> Option<(HWND, RECT)> {
-    if let Some(r) = panel_bounds(fg) {
-        return Some((fg, r));
+// A nearly monitor-sized host (e.g. 1920x1079 on 1920x1080) is not
+// evidence that Start is centered. Wait for the menu's actual clip.
+unsafe fn menu_sized(w: HWND, r: RECT) -> bool {
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..zeroed()
+    };
+    if GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return false;
     }
-    if kind(&exe_of(fg)) != Some(ShellPanel::LegacySearch) {
-        return None;
+    let area = mi.rcMonitor;
+    let dx = (area.right - area.left) - (r.right - r.left);
+    let dy = (area.bottom - area.top) - (r.bottom - r.top);
+    dx >= 0 && dy >= 0 && (dx > sc(8) || dy > sc(96))
+}
+
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+// When Search has an actual overlapping surface, require positive evidence
+// that the menu body is still in front. Never move a fading Start behind
+// Win+S. No localized title, accessibility text or simulated input needed.
+unsafe fn exposed_start(w: HWND, r: RECT, search: Option<RECT>) -> bool {
+    let Some(search) = search else {
+        return true;
+    };
+    if !intersects(search, r) {
+        // A separate, visible search panel on another monitor is not a
+        // keyboard proxy for this Start window.
+        return false;
     }
+    let x = (r.left.max(search.left) + r.right.min(search.right)) / 2;
+    let top = r.top.max(search.top);
+    let height = r.bottom.min(search.bottom) - top;
+    [1, 2].into_iter().all(|n| {
+        let hit = WindowFromPoint(POINT {
+            x,
+            y: top + height * n / 3,
+        });
+        hit == w || (!hit.is_null() && GetAncestor(hit, GA_ROOT) == w)
+    })
+}
+
+// EnumWindows omits immersive CoreWindows on some builds. Limit the scan to
+// the shell's class and the actual Start executable. Do not choose between
+// two visible copies, for example during a monitor switch.
+unsafe fn separate_start(fg: HWND, search: Option<RECT>) -> Option<(HWND, RECT)> {
     let class = wide("Windows.UI.Core.CoreWindow");
     let mut w = null_mut();
+    let mut found = None;
     for _ in 0..64 {
         w = FindWindowExW(null_mut(), w, class.as_ptr(), null());
         if w.is_null() {
             break;
         }
-        if exe_of(w).ends_with("\\startmenuexperiencehost.exe") {
-            if let Some(r) = panel_bounds(w) {
-                return Some((w, r));
-            }
+        if w == fg || kind(&exe_of(w)) != Some(ShellPanel::Start) {
+            continue;
         }
+        let Some(r) = panel_bounds(w) else { continue };
+        if !menu_sized(w, r) || !exposed_start(w, r, search) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((w, r));
     }
-    None
+    found
+}
+
+unsafe fn visible_panel(fg: HWND) -> Option<(HWND, RECT)> {
+    let front = panel_bounds(fg);
+    match kind(&exe_of(fg))? {
+        ShellPanel::Search => separate_start(fg, front).or_else(|| front.map(|r| (fg, r))),
+        ShellPanel::LegacySearch if front.is_none() => separate_start(fg, None),
+        _ => front.map(|r| (fg, r)),
+    }
 }
 
 pub(super) const RESTORE_TIMER: usize = 43;
@@ -356,7 +440,7 @@ pub(super) const POSITION_TIMER: usize = 41;
 fn centered(area: RECT, w: i32, h: i32, dock: Option<RECT>) -> Option<(i32, i32)> {
     let dx = area.right - area.left - w;
     let dy = area.bottom - area.top - h;
-    if w <= 0 || h <= 0 || dx < 0 || dy < 0 || (dx == 0 && dy == 0) {
+    if w <= 0 || h <= 0 || dx < 0 || dy < 0 || (dx <= sc(8) && dy <= sc(96)) {
         return None;
     }
     let x = area.left + dx / 2;
@@ -440,7 +524,8 @@ impl PositionRequest {
         let now = now_ms();
         foreground == self.fg
             && opt(Opt::SystemStartPosition) == 0
-            && can_center(kind(&exe_of(self.fg)), now < SEARCH_PENDING.get())
+            && kind(&exe_of(self.fg)).is_some()
+            && now >= SEARCH_PENDING.get()
             && positioning_current(self.started, now, self.guard.unchanged())
             && !pointer_down()
     }
@@ -468,16 +553,32 @@ unsafe fn position_for(bar: HWND, foreground: impl Fn() -> HWND) {
         request.schedule(bar, request.due - now);
         return;
     }
-    let Some((panel, r)) = visible_panel(fg) else {
-        request.schedule(bar, 20);
+    // The foreground is only the input owner. Resolve the actual window
+    // again on every pass, never redirect a move to SearchHost/SearchApp.
+    let Some((panel, r)) =
+        visible_panel(fg).filter(|(w, _)| kind(&exe_of(*w)) == Some(ShellPanel::Start))
+    else {
+        if kind(&exe_of(fg)) == Some(ShellPanel::Search) {
+            if now - request.started + 40 > click_guard::PLACE_MS as u64 {
+                click_status::event("shell-no-visible-start");
+                return;
+            }
+            request.schedule(bar, 40);
+        } else {
+            request.schedule(bar, 20);
+        }
         return;
     };
-    if kind(&exe_of(panel)) != Some(ShellPanel::Start) {
-        request.schedule(bar, 20);
-        return;
+    if matches!(request.pass, Pass::Initial) && kind(&exe_of(fg)) == Some(ShellPanel::Search) {
+        // This was a Start opening, not a failed Search. A quick close and
+        // reopen must not inherit the Search-only 600ms focus-loss guard.
+        SEARCH_FOCUS.set(None);
+        click_status::event("shell-start-via-search-host");
     }
-    let mut mi = MONITORINFO::default();
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..zeroed()
+    };
     let mut outer = RECT::default();
     let monitor = MonitorFromWindow(panel, MONITOR_DEFAULTTONEAREST);
     let mut pid = 0;
@@ -495,10 +596,11 @@ unsafe fn position_for(bar: HWND, foreground: impl Fn() -> HWND) {
         return;
     }
     // Use the resting position, independent of the current slide/hover frame.
-    // System positioning, Search, and the optional shell handoff bypass this.
+    // Only an actual handoff hides the Dock. A configured handoff can
+    // fail while Explorer is restarting; still reserve space in that case.
     let dock = if glass_magnify()
         && !at_top()
-        && !native_taskbar::handoff_enabled()
+        && !native_taskbar::yielded()
         && monitor == MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST)
     {
         let (left, width) = bar_x_w();
@@ -558,7 +660,10 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
     if LEGACY_TASKBAR {
         return false;
     }
-    let fg = GetForegroundWindow();
+    active_for(bar, GetForegroundWindow())
+}
+
+unsafe fn active_for(bar: HWND, fg: HWND) -> bool {
     let host = foreground_host(fg);
     let panel = if host.is_some() { fg } else { null_mut() };
     let previous = START.get();
@@ -576,15 +681,21 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
     if !bar.is_null() && previous != panel {
         KillTimer(bar, POSITION_TIMER);
         POSITION.set(None);
-        track_search(host, now_ms());
+        let now = now_ms();
+        let was_pending = now < SEARCH_PENDING.get();
+        track_search(host, now);
         if open {
             KillTimer(bar, RESTORE_TIMER);
             if host == Some(ShellPanel::Start) {
                 click_status::event("shell-start-foreground");
             }
-            if can_center(host, now_ms() < SEARCH_PENDING.get())
-                && opt(Opt::SystemStartPosition) == 0
-            {
+            if opt(Opt::SystemStartPosition) != 0 {
+                click_status::event("shell-position-system-default");
+            } else if can_probe(
+                host,
+                previous.is_null(),
+                was_pending || now < SEARCH_PENDING.get(),
+            ) {
                 // Cursor motion and the opening Win key release are normal.
                 // Cancel placement on a new press, wheel action or typing.
                 if let Some(guard) = click_guard::Guard::for_position() {
@@ -602,6 +713,7 @@ pub(super) unsafe fn active(bar: HWND) -> bool {
             SetTimer(bar, RESTORE_TIMER, 650, None);
         }
     }
+    clearance::refresh(bar, panel);
     open
 }
 
@@ -633,6 +745,16 @@ mod tests {
     #[test]
     #[ignore = "opens and dismisses Windows Start on an unlocked desktop"]
     fn native_start_stays_centered_during_pointer_motion() {
+        exercise_native_start(false);
+    }
+
+    #[test]
+    #[ignore = "uses a real native Start window with a simulated Windows 11 foreground owner"]
+    fn native_menu_with_search_host_focus_uses_the_visible_start_window() {
+        exercise_native_start(true);
+    }
+
+    fn exercise_native_start(proxy: bool) {
         unsafe {
             assert!(
                 !panel_foreground(),
@@ -667,6 +789,7 @@ mod tests {
             let mut seen = false;
             let mut moved = false;
             let mut final_pos = None;
+            let mut proxy_seen = false;
             keys(&[VK_LWIN]);
             while now_ms() - started < 1500 {
                 let mut msg = MSG::default();
@@ -680,6 +803,16 @@ mod tests {
                         DispatchMessageW(&msg);
                     }
                 }
+                // Replay the Windows 11 process identity in this test's
+                // private cache only. All rectangles and Win32 calls are real.
+                let fg = GetForegroundWindow();
+                if proxy && !fg.is_null() && kind(&exe_of(fg)) == Some(ShellPanel::LegacySearch) {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(fg, &mut pid);
+                    EXE_CACHE.with_borrow_mut(|map| {
+                        map.insert(fg as usize, (pid, r"c:\windows\searchhost.exe".into()));
+                    });
+                }
                 if active(bar) {
                     seen = true;
                     if !moved && POSITION.get().is_some() {
@@ -691,6 +824,9 @@ mod tests {
                     }
                     if let Some((panel, r)) = visible_panel(GetForegroundWindow()) {
                         if kind(&exe_of(panel)) == Some(ShellPanel::Start) {
+                            if panel != fg && kind(&exe_of(fg)) == Some(ShellPanel::Search) {
+                                proxy_seen = true;
+                            }
                             let mut mi = MONITORINFO::default();
                             mi.cbSize = size_of::<MONITORINFO>() as u32;
                             if GetMonitorInfoW(
@@ -732,6 +868,9 @@ mod tests {
             DestroyWindow(bar);
             eprintln!("Start bounds {final_pos:?}, moved pointer {moved}, still open {open}");
             assert!(seen && open && moved && !panel_foreground());
+            if proxy && native_glass::windows_build() < 22000 {
+                assert!(proxy_seen, "did not exercise a separate keyboard owner");
+            }
             let ((l, t, r, b), (ml, mt, mr, mb)) = final_pos.unwrap();
             assert!((l + r - ml - mr).abs() <= 2 && (t + b - mt - mb).abs() <= 2);
         }
@@ -906,6 +1045,133 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "replays a Win11 SearchHost opening with real nonactivating test windows"]
+    fn search_focus_moves_only_a_visible_start_and_leaves_real_search_alone() {
+        unsafe {
+            SetProcessDPIAware();
+            assert!(!panel_foreground() && !pointer_down());
+            let class = wide("Windows.UI.Core.CoreWindow");
+            let module = GetModuleHandleW(null());
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(DefWindowProcW),
+                    hInstance: module,
+                    lpszClassName: class.as_ptr(),
+                    ..zeroed()
+                }),
+                0
+            );
+            let create = |exe: &str| {
+                let w = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                    class.as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    module,
+                    null(),
+                );
+                assert!(!w.is_null());
+                SetLayeredWindowAttributes(w, 0, 1, LWA_ALPHA);
+                EXE_CACHE.with_borrow_mut(|map| {
+                    map.insert(
+                        w as usize,
+                        (std::process::id(), format!(r"c:\windows\{exe}.exe")),
+                    )
+                });
+                w
+            };
+            let bar = create("topbar");
+            let proxy = create("searchhost");
+            let auxiliary = create("searchhost");
+            let start = create("startmenuexperiencehost");
+            let before = GetForegroundWindow();
+            let width = GetSystemMetrics(SM_CXSCREEN);
+            let height = GetSystemMetrics(SM_CYSCREEN);
+            assert!(width >= 1024 && height >= 768);
+            let x = (width - 640) / 2;
+            let y = height - 61 - 500;
+            let show = |w, left, top, cx, cy| {
+                assert_ne!(
+                    SetWindowPos(
+                        w,
+                        HWND_TOPMOST,
+                        left,
+                        top,
+                        cx,
+                        cy,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW
+                    ),
+                    0
+                );
+            };
+            let tick = || {
+                let req = POSITION.get().expect("expected a pending placement");
+                POSITION.set(Some(PositionRequest { due: 0, ..req }));
+                position_for(bar, || proxy);
+            };
+            // The input owner appears first. A second SearchHost SHOW and a
+            // monitor-sized shell surface can both precede the Start clip.
+            show(proxy, 1, 1, 1, 1);
+            assert!(active_for(bar, proxy));
+            showing_for(bar, auxiliary, proxy);
+            assert!(POSITION.get().is_some());
+            show(start, 0, 0, width, height - 1);
+            assert!(visible_panel(proxy).is_none());
+            tick();
+            assert!(MOVED.with_borrow(|v| v.is_empty()));
+            assert_ne!(
+                SetWindowRgn(start, CreateRectRgn(x, y, x + 640, y + 500), 1),
+                0
+            );
+            assert_eq!(visible_panel(proxy).unwrap().0, start);
+            tick();
+            let r = panel_bounds(start).unwrap();
+            assert_eq!(
+                (r.left, r.top, r.right - r.left, r.bottom - r.top),
+                (x, (height - 500) / 2, 640, 500)
+            );
+            assert!(SEARCH_FOCUS.get().is_none());
+            assert!(MOVED.with_borrow(|v| v.len() == 1 && v[0].hwnd == start));
+            // The real search surface appears over Start. Neither window
+            // may be moved further, even with the same input owner.
+            show(proxy, r.left, r.top, 640, 500);
+            assert_eq!(visible_panel(proxy).unwrap().0, proxy);
+            showing_for(bar, auxiliary, proxy);
+            assert!(POSITION.get().is_none());
+            position_for(bar, || proxy);
+            assert_eq!(panel_bounds(proxy).unwrap().top, r.top);
+            assert_eq!(panel_bounds(start).unwrap().top, r.top);
+            ShowWindow(start, SW_HIDE);
+            assert!(!active_for(bar, null_mut()));
+            restore(bar, true);
+            // A fresh Win+S without any Start: exercise the whole deadline.
+            SEARCH_PENDING.set(0);
+            assert!(active_for(bar, proxy));
+            let request = POSITION.get().unwrap();
+            POSITION.set(Some(PositionRequest {
+                started: now_ms() - click_guard::PLACE_MS as u64,
+                ..request
+            }));
+            tick();
+            assert!(POSITION.get().is_none());
+            assert!(MOVED.with_borrow(|v| v.is_empty()));
+            assert_eq!(panel_bounds(proxy).unwrap().top, r.top);
+            assert_eq!(GetForegroundWindow(), before);
+            for w in [proxy, auxiliary, start, bar] {
+                EXE_CACHE.with_borrow_mut(|map| map.remove(&(w as usize)));
+                DestroyWindow(w);
+            }
+            UnregisterClassW(class.as_ptr(), module);
+        }
+    }
+
+    #[test]
     #[ignore = "isolated Start/Search transition with a real Windows message queue"]
     fn search_show_cancels_a_queued_start_move_before_foreground_changes() {
         unsafe {
@@ -1027,13 +1293,15 @@ mod tests {
         assert_eq!(SEARCH_FOCUS.get(), Some(1050));
         track_search(Some(ShellPanel::Start), 1130);
         assert!(SEARCH_FOCUS.get().is_none());
-        assert!(!can_center(
+        assert!(!can_probe(
             Some(ShellPanel::Start),
+            true,
             1150 < SEARCH_PENDING.get()
         ));
         track_search(None, 1600);
-        assert!(can_center(
+        assert!(can_probe(
             Some(ShellPanel::Start),
+            true,
             1800 < SEARCH_PENDING.get()
         ));
         SEARCH_PENDING.set(0);
@@ -1043,12 +1311,32 @@ mod tests {
     fn search_transition_never_repositions_the_outgoing_start_window() {
         let start = kind(r"c:\windows\startmenuexperiencehost.exe");
         let search = kind(r"c:\windows\searchhost.exe");
-        assert!(can_center(start, false));
-        assert!(!can_center(start, true));
-        assert!(!can_center(search, true));
-        assert!(!can_center(search, false));
-        assert!(!can_center(None, false));
-        assert!(can_center(kind(r"c:\windows\searchapp.exe"), false));
+        assert!(can_probe(start, true, false));
+        assert!(!can_probe(start, true, true));
+        assert!(!can_probe(search, true, true));
+        assert!(!can_probe(search, false, false));
+        assert!(can_probe(search, true, false));
+        assert!(!can_probe(None, true, false));
+        assert!(can_probe(kind(r"c:\windows\searchapp.exe"), true, false));
+    }
+
+    #[test]
+    fn a_separate_visible_search_panel_cannot_move_start_on_another_monitor() {
+        let left = RECT {
+            left: -1200,
+            top: 100,
+            right: -500,
+            bottom: 800,
+        };
+        let right = RECT {
+            left: 500,
+            top: 100,
+            right: 1200,
+            bottom: 800,
+        };
+        unsafe {
+            assert!(!exposed_start(null_mut(), left, Some(right)));
+        }
     }
 
     #[test]
@@ -1061,6 +1349,7 @@ mod tests {
         };
         assert_eq!(centered(area, 640, 724, None), Some((-1280, 178)));
         assert_eq!(centered(area, 1920, 1080, None), None);
+        assert_eq!(centered(area, 1920, 1079, None), None);
         assert_eq!(centered(area, 640, 1120, None), None);
     }
 

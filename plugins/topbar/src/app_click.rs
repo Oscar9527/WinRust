@@ -41,6 +41,7 @@ pub(super) struct WindowIdentity {
     thread: u32,
     class: u32,
     monitor: HMONITOR,
+    can_follow: bool,
 }
 
 enum Replacement {
@@ -50,17 +51,26 @@ enum Replacement {
 }
 
 impl WindowIdentity {
-    unsafe fn matches(self, w: HWND) -> bool {
+    // A valid task can change displays while restoring. A change of
+    // owning thread or class, even in the same process, means a different window.
+    unsafe fn same_owner(self, w: HWND) -> bool {
         let mut pid = 0;
         GetWindowThreadProcessId(w, &mut pid) == self.thread
             && pid == self.pid
             && GetClassLongW(w, GCW_ATOM) == self.class
-            && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == self.monitor
+    }
+
+    unsafe fn matches(self, w: HWND) -> bool {
+        self.same_owner(w) && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == self.monitor
     }
 
     // Only follow an unambiguous replacement of a single task. Never infer an
     // application from a reused slot or a matching executable name alone.
     pub(super) unsafe fn capture(w: HWND) -> Option<Self> {
+        Self::for_request(w).filter(|id| id.can_follow)
+    }
+
+    unsafe fn for_request(w: HWND) -> Option<Self> {
         if w.is_null() {
             return None;
         }
@@ -76,6 +86,7 @@ impl WindowIdentity {
             thread,
             class,
             monitor: MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST),
+            can_follow: false,
         };
         let unique = BTNS.with_borrow(|buttons| {
             buttons.iter().any(|b| b.wins.as_slice() == [w])
@@ -84,7 +95,7 @@ impl WindowIdentity {
                     .flat_map(|b| &b.wins)
                     .any(|&other| other != w && id.matches(other))
         });
-        unique.then_some(id)
+        Some(Self { can_follow: unique, ..id })
     }
 
     pub(super) unsafe fn replacement(self) -> Option<HWND> {
@@ -95,7 +106,7 @@ impl WindowIdentity {
     }
 
     unsafe fn find_replacement(self) -> Replacement {
-        if IsWindow(self.original) != 0 {
+        if !self.can_follow || IsWindow(self.original) != 0 {
             return Replacement::Ineligible;
         }
         let mut windows: Vec<HWND> = Vec::new();
@@ -475,7 +486,7 @@ pub(super) unsafe fn raise(w: HWND) {
     } else {
         "raise"
     });
-    let identity = WindowIdentity::capture(w);
+    let identity = WindowIdentity::for_request(w);
     let started = now_ms();
     // A successful cross-queue request need not be observable yet. Never join
     // another application's input queue, inject Alt or call SetFocus on its HWND.
@@ -621,6 +632,10 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
             }
         }
         event("window-gone");
+        return;
+    }
+    if p.identity.is_some_and(|id| !id.same_owner(p.window)) {
+        event("window-reused");
         return;
     }
     let target = activation_target(p.window);
@@ -786,6 +801,24 @@ unsafe fn check_pending(bar: HWND, mut p: Pending) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_validates_the_owner_even_without_a_unique_replacement() {
+        unsafe {
+            let w = CreateWindowExW(WS_EX_TOOLWINDOW, wide("Static").as_ptr(), null(), WS_POPUP,
+                0, 0, 1, 1, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!w.is_null());
+            let id = WindowIdentity::for_request(w).unwrap();
+            assert!(!id.can_follow);
+            assert!(id.same_owner(w));
+            assert!(!WindowIdentity { class: id.class + 1, ..id }.same_owner(w));
+            assert!(!WindowIdentity { thread: 0, ..id }.same_owner(w));
+            assert!(WindowIdentity { monitor: null_mut(), ..id }.same_owner(w));
+            DestroyWindow(w);
+            assert!(!id.same_owner(w));
+            assert!(matches!(id.find_replacement(), Replacement::Ineligible));
+        }
+    }
 
     #[test]
     fn late_verification_cannot_replace_a_newer_click() {
@@ -1026,6 +1059,13 @@ mod tests {
             // Drive the same handoff as WM_MOUSEACTIVATE, down and release.
             // Never inject input into the user's desktop.
             for (i, minimize) in [false, true, false, true, false].into_iter().enumerate() {
+                // No physical click grants this test process the foreground.
+                // After minimizing, Explorer may select an unrelated program.
+                // Re-establish the test cover before simulating WM_MOUSEACTIVATE.
+                if !minimize && GetForegroundWindow() != cover {
+                    force_fg(cover);
+                    assert_eq!(GetForegroundWindow(), cover, "test cover did not acquire focus");
+                }
                 hover(bar, 1);
                 let activation = button_activation(bar, 1);
                 if minimize {

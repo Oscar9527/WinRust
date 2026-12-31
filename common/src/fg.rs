@@ -10,7 +10,10 @@ use windows_sys::Win32::{
     },
 };
 
-pub fn force(h: HWND) {
+/// # Safety
+/// Pass a valid window handle on the interactive desktop. The caller must
+/// allow foreground activation and any associated reentrant UI messages.
+pub unsafe fn force(h: HWND) {
     unsafe {
         // a click on our own window already gives us the right; attaching while its button is down would hand it back
         if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {

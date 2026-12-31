@@ -113,10 +113,10 @@ unsafe fn refresh_bar(view: &View) {
     }
 }
 
-// The first regular tick follows the existing provider probe. Preview
+// Wait for the asynchronous provider probe, or its bounded timeout. Preview
 // windows and offscreen captures must never start an elevated reader.
-fn should_auto_start(id: usize, primary: bool, disabled: bool, existing: Option<f32>) -> bool {
-    id == POLL && primary && !disabled && existing.is_none()
+fn should_auto_start(id: usize, primary: bool, disabled: bool, probe_complete: bool, existing: Option<f32>) -> bool {
+    id == POLL && primary && !disabled && probe_complete && existing.is_none()
 }
 
 pub(crate) unsafe fn timer(hwnd: HWND, id: usize) {
@@ -145,7 +145,8 @@ pub(crate) unsafe fn timer(hwnd: HWND, id: usize) {
             id,
             hwnd == bar() && !PREVIEW.load(Relaxed),
             opt(Opt::NoCpuSensor) != 0,
-            m.view.cpu_temp,
+            m.temperature_probe_complete(),
+            m.view.temperature(),
         ) {
             cpu_sensor::request_start(true);
         }
@@ -675,12 +676,13 @@ mod tests {
 
     #[test]
     fn automatic_reading_only_on_primary_tick_without_a_provider() {
-        assert!(should_auto_start(POLL, true, false, None));
-        assert!(!should_auto_start(POLL, false, false, None));
-        assert!(!should_auto_start(POLL, true, true, None));
-        assert!(!should_auto_start(POLL, true, false, Some(40.0)));
-        assert!(!should_auto_start(FIRST, true, false, None));
-        assert!(!should_auto_start(FLUSH, true, false, None));
+        assert!(should_auto_start(POLL, true, false, true, None));
+        assert!(!should_auto_start(POLL, true, false, false, None));
+        assert!(!should_auto_start(POLL, false, false, true, None));
+        assert!(!should_auto_start(POLL, true, true, true, None));
+        assert!(!should_auto_start(POLL, true, false, true, Some(40.0)));
+        assert!(!should_auto_start(FIRST, true, false, true, None));
+        assert!(!should_auto_start(FLUSH, true, false, true, None));
         assert_ne!(
             missing_cpu_label(Status::Cancelled, true),
             missing_cpu_label(Status::NoSensor, true)
