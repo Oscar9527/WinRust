@@ -1,5 +1,6 @@
 //! One clipped composition target under the foreground Dock. Older Windows
 //! 10 builds retain the original fixed acrylic surfaces.
+mod changes;
 mod host;
 use super::*;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -21,6 +22,7 @@ struct Attribute {
 
 type SetComposition = unsafe extern "system" fn(HWND, *const Attribute) -> i32;
 thread_local! {
+    static CHANGES: RefCell<changes::Changes> = RefCell::new(changes::Changes::default());
     static QUEUED: Cell<bool> = const { Cell::new(false) };
     static HOST: RefCell<Option<host::Backdrop>> = const { RefCell::new(None) };
     static MASK: RefCell<(i32,Vec<Rect>)> = const { RefCell::new((0,Vec::new())) };
@@ -78,6 +80,14 @@ pub(super) fn windows_build() -> u32 {
     *build
 }
 
+// The foreground path and the compositor use the same corner centers.
+// Only the old segmented renderer needs a full semicircle at each end.
+pub(super) fn corner_radius(height: f32) -> f32 {
+    // Quarter-pixel radii keep the short cached tile bit-identical to a
+    // full-width calculation even on 4K displays.
+    (height * 0.27 * 4.0).round().max(4.0) * 0.25
+}
+
 pub(super) fn active() -> bool {
     !SURFACE.get().is_null()
 }
@@ -86,6 +96,7 @@ pub(super) unsafe fn reset() {
     FAILURE.set(None);
     let hw = SURFACE.replace(null_mut());
     QUEUED.set(false);
+    CHANGES.set(changes::Changes::default());
     drop(HOST.take());
     LAST.set(None);
     MATERIAL.set(0);
@@ -109,9 +120,16 @@ pub(super) unsafe fn hide() {
     }
 }
 
+pub(super) unsafe fn window_event(w: HWND, event: u32) {
+    if using_host() && LAST.get().is_some()
+        && CHANGES.with(|state| state.try_borrow_mut().is_ok_and(|mut s| s.event(w, event))) {
+        scene_changed();
+    }
+}
+
 // A single outstanding timer bounds the cost of moving/resizing a window.
 // Never restart it on each event: a long drag must continue to update.
-pub(super) unsafe fn scene_changed() {
+unsafe fn scene_changed() {
     let hw = SURFACE.get();
     if !hw.is_null() && LAST.get().is_some() && !QUEUED.get() && using_host() {
         QUEUED.set(SetTimer(hw, 1, 32, None) != 0);
@@ -123,9 +141,8 @@ unsafe extern "system" fn location_change(
     object: i32, child: i32, _: u32, _: u32,
 ) {
     // Ignore caret movement, controls, hidden windows and the Dock itself.
-    if object == 0 && child == 0 && !w.is_null() && !QUEUED.get() && LAST.get().is_some()
-        && GetAncestor(w, GA_PARENT) == GetDesktopWindow() && IsWindowVisible(w) != 0 {
-        scene_changed();
+    if object == 0 && child == 0 {
+        window_event(w, EVENT_OBJECT_LOCATIONCHANGE);
     }
 }
 
@@ -139,8 +156,14 @@ unsafe fn update_scene(bar: HWND, rect: Rect, resize: bool) -> bool {
         };
         HOST.replace(Some(host));
     }
+    let layout = LAST.get() != Some(rect);
     let ok = HOST.with_borrow(|slot| slot.as_ref().is_some_and(|host| {
-        (!resize || host.resize(rect.2, rect.3).is_ok()) && host.update(bar, rect).is_ok()
+        if resize && host.resize(rect.2, rect.3).is_err() { return false; }
+        let Ok(area) = host.update(bar, rect, layout) else { return false };
+        if layout {
+            CHANGES.with_borrow_mut(|s| s.prime(area, bar, SURFACE.get()));
+        }
+        true
     }));
     if !ok {
         click_status::event("glass-update-failed");
@@ -410,7 +433,12 @@ pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> 
         if ordered {
             flags |= SWP_NOZORDER;
         }
-        if SetWindowPos(hw, bar, x, y, w, h, flags) == 0 || !update_scene(bar, rect, resized) {
+        // A topmost popup can change our neighbours without changing the
+        // sampled strip. Correct stacking without re-submitting the scene.
+        let moved = last != Some(rect);
+        if !moved { flags |= SWP_NOMOVE; }
+        if IsWindowVisible(hw) != 0 { flags &= !SWP_SHOWWINDOW; }
+        if SetWindowPos(hw, bar, x, y, w, h, flags) == 0 || (moved && !update_scene(bar, rect, resized)) {
             fallback(Failure::Compositor);
             return false;
         }
@@ -603,6 +631,28 @@ mod tests {
         assert_ne!(SetWindowPos(bg, null_mut(), 120, y, 0, 0, flags), 0);
         assert!(place_behind(bar, 120, y + (100 - h) / 2, w, h));
         let prev = BAR.swap(bar as isize, Relaxed);
+        // Dispatch the callbacks directly, as our test windows are in this
+        // process and the production hook skips the Dock's own HWNDs.
+        let other = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
+            WS_POPUP, 30, 40, 160, 32, null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+        );
+        assert!(!other.is_null());
+        ShowWindow(other, SW_SHOWNOACTIVATE);
+        for _ in 0..24 {
+            window_event(other, EVENT_OBJECT_SHOW);
+            window_event(other, EVENT_OBJECT_LOCATIONCHANGE);
+            window_event(other, EVENT_OBJECT_HIDE);
+            window_event(bg, EVENT_OBJECT_LOCATIONCHANGE);
+            window_event(bg, EVENT_OBJECT_NAMECHANGE);
+        }
+        DestroyWindow(other);
+        assert!(!QUEUED.get(), "unrelated popup or unchanged placement queued an update");
+        assert_ne!(SetWindowPos(bg, null_mut(), 121, y, 0, 0, flags), 0);
+        window_event(bg, EVENT_OBJECT_LOCATIONCHANGE);
+        assert!(QUEUED.get(), "a real move under the Dock must refresh the scene");
+        assert_ne!(SetWindowPos(bg, null_mut(), 120, y, 0, 0, flags), 0);
+        window_event(bg, EVENT_OBJECT_LOCATIONCHANGE);
         for _ in 0..20 { scene_changed(); }
         assert!(QUEUED.get());
         let mut samples = [0; 4];
@@ -666,10 +716,13 @@ mod tests {
         UpdateWindow(bg);
         let (dc, bmp, old, bits) = create_pargb_dib(null_mut(), width, 100).unwrap();
         let foreground = std::slice::from_raw_parts_mut(bits, width as usize * 100);
+        let radius = if windows_build() >= 19041 { corner_radius(height as f32) } else { height as f32 * 0.5 };
         for (i, pixel) in foreground.iter_mut().enumerate() {
             let (x, y) = ((i % width as usize) as f32 + 0.5, (i / width as usize) as f32 + 0.5);
             *pixel =
-                if sdf_capsule(x, y, 0.0, pad as f32, width as f32, height as f32).0 <= 0.0 { 0x605a_5b5e } else { 0 };
+                if sdf_rounded_rect(x, y, 0.0, pad as f32, width as f32, height as f32, radius).0 <= 0.0 {
+                    0x605a_5b5e
+                } else { 0 };
         }
         let r = RECT { left: 120, top: 150, right: 120 + width, bottom: 250 };
         assert!(commit_pargb_frame(bar, dc, r, width, 100));
@@ -706,7 +759,7 @@ mod tests {
             }
             // Single-pixel contrast markers inside the old bounding box but
             // outside the pill. A leaking DWM blur smears them into the fill.
-            let a = height / 6;
+            let a = if using_host() { height / 20 } else { height / 6 };
             let b = width - 1 - a;
             let corners = [(a, pad + 2), (b, pad + 2), (a, 97 - pad), (b, 97 - pad)];
             for (x, y) in corners {

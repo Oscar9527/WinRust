@@ -89,6 +89,7 @@ pub(super) struct Backdrop {
     _target: IDCompositionTarget,
     device: IDCompositionDesktopDevice,
     rounded: IDCompositionRectangleClip,
+    blur: IDCompositionGaussianBlurEffect,
     region: IDCompositionVisual2,
     scene: IDCompositionVisual2,
     wallpaper: Option<IDCompositionVisual>,
@@ -105,15 +106,16 @@ impl Drop for Backdrop {
     }
 }
 
-const SIGMA: f32 = 10.0;
-const PAD: i32 = 30; // three standard deviations
+// Soften fine detail without losing the broad colors beneath the Dock.
+fn sigma(height: i32) -> f32 { (height as f32 / 15.).clamp(3.8, 7.) }
 
 fn strip((x, y, w, h): Rect, m: RECT) -> RECT {
+    let pad = (3. * sigma(h)).ceil() as i32;
     RECT {
-        left: (x - PAD).max(m.left),
-        top: (y - PAD).max(m.top),
-        right: (x + w + PAD).min(m.right),
-        bottom: (y + h + PAD).min(m.bottom),
+        left: (x - pad).max(m.left),
+        top: (y - pad).max(m.top),
+        right: (x + w + pad).min(m.right),
+        bottom: (y + h + pad).min(m.bottom),
     }
 }
 
@@ -147,7 +149,6 @@ impl Backdrop {
         let region = device.CreateVisual()?;
         let rounded = device.CreateRectangleClip()?;
         let blur = effects.CreateGaussianBlurEffect()?;
-        blur.SetStandardDeviation2(SIGMA)?;
         blur.SetBorderMode(D2D1_BORDER_MODE_HARD)?;
         // Bound the input before filtering. Clip the result once, so the
         // rounded ends share the same filter kernel as the middle.
@@ -226,6 +227,7 @@ impl Backdrop {
             _target: target,
             device,
             rounded,
+            blur,
             region,
             scene,
             wallpaper,
@@ -237,7 +239,7 @@ impl Backdrop {
 
     // DWM tracks content changes itself. Its cached arrangement of windows
     // needs an explicit refresh after a move, show, hide or Z-order change.
-    pub(super) unsafe fn update(&self, bar: HWND, rect: Rect) -> Result<()> {
+    pub(super) unsafe fn update(&self, bar: HWND, rect: Rect, layout: bool) -> Result<RECT> {
         let (x, y, w, h) = rect;
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as _,
@@ -286,6 +288,12 @@ impl Backdrop {
         {
             return Err(unavailable());
         }
+        // Content notifications do not alter the coordinate system or
+        // require a new clip. Avoid resetting a live filter on every event.
+        if !layout {
+            self.device.Commit()?;
+            return Ok(area);
+        }
         self.scene.SetOffsetX2((src.left - x) as f32)?;
         self.scene.SetOffsetY2((src.top - y) as f32)?;
         if let Some(v) = &self.wallpaper {
@@ -302,12 +310,14 @@ impl Backdrop {
             right: (area.right - x) as f32,
             bottom: (area.bottom - y) as f32,
         })?;
-        self.device.Commit()
+        self.device.Commit()?;
+        Ok(area)
     }
 
     pub(super) unsafe fn resize(&self, w: i32, h: i32) -> Result<()> {
         let c = &self.rounded;
-        let r = h as f32 * 0.5 - 1.;
+        self.blur.SetStandardDeviation2(sigma(h))?;
+        let r = (super::corner_radius(h as f32) - 1.).max(0.);
         c.SetLeft2(1.)?;
         c.SetRight2(w as f32 - 1.)?;
         c.SetTop2(1.)?;
@@ -335,8 +345,8 @@ mod tests {
             bottom: 840,
         };
         let s = strip((-1800, 784, 1680, 56), monitor);
-        assert_eq!((s.left, s.top, s.right, s.bottom), (-1830, 754, -90, 840));
+        assert_eq!((s.left, s.top, s.right, s.bottom), (-1812, 772, -108, 840));
         let s = strip((-1920, -240, 1920, 56), monitor);
-        assert_eq!((s.left, s.top, s.right, s.bottom), (-1920, -240, 0, -154));
+        assert_eq!((s.left, s.top, s.right, s.bottom), (-1920, -240, 0, -172));
     }
 }

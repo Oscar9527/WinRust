@@ -21,7 +21,8 @@ impl Labels {
             draw(dc, rect);
             return;
         }
-        let key = key_of((w, h, FONTS.get().1, content));
+        let on_glass = light_ink();
+        let key = key_of((w, h, FONTS.get().1, content, on_glass));
         let Some((layer, bits)) = self.image.ensure(dc, w, h) else {
             self.key = None;
             draw(dc, rect);
@@ -45,6 +46,10 @@ impl Labels {
             SelectObject(layer, old);
             FRAME_GP.set(previous);
             GdipDeleteGraphics(gp);
+            if on_glass {
+                GdiFlush();
+                shade_ink(std::slice::from_raw_parts_mut(bits, w as usize * h as usize), w as usize);
+            }
             self.key = Some(key);
         }
         let blend = BLENDFUNCTION {
@@ -59,7 +64,73 @@ impl Labels {
     }
 }
 
+// Give the light text a soft shadow using only the cached glyph masks.
+// Never sample or flatten the desktop.
+fn shade_ink(pixels: &mut [u32], w: usize) {
+    let h = pixels.len() / w;
+    // Separable tent filter. Run only when a label changes.
+    let radius = (h / 22).clamp(2, 4);
+    let mut rows = vec![0u16; pixels.len()];
+    let slot = (radius + 1) as u32;
+    for (src, dst) in pixels.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
+        for (x, &px) in src.iter().enumerate() {
+            let a = px >> 24;
+            if a == 0 {
+                continue;
+            }
+            for (i, v) in dst.iter_mut().enumerate().take(x + radius + 1).skip(x.saturating_sub(radius)) {
+                *v += (a * (slot - i.abs_diff(x) as u32)) as u16;
+            }
+        }
+    }
+    for (i, p) in pixels.iter_mut().enumerate() {
+        let alpha = *p >> 24;
+        if alpha == 255 {
+            continue;
+        }
+        let y = i / w;
+        let mut sum = 0;
+        for j in y.saturating_sub(radius)..=(y + radius).min(h - 1) {
+            sum += rows[j * w + i % w] as u32 * (slot - j.abs_diff(y) as u32);
+        }
+        let glow = (sum * 2 / slot.pow(4)).min(140);
+        // Compose behind premultiplied pixels, leaving the ink intact.
+        *p += mul_div255(glow, 255 - alpha) << 24;
+    }
+}
+
+pub(super) unsafe fn control(dc: HDC, rect: RECT, key: i32, font: HFONT, glyph: &str) {
+    let index = match key {
+        GEAR => 0,
+        SEARCH => 1,
+        TASKVIEW => 2,
+        POW_R => 3,
+        POW_S => 4,
+        _ => 5,
+    };
+    let ink = bar_ink();
+    CONTROLS.with_borrow_mut(|labels| {
+        labels[index].draw(dc, rect, key_of((font as usize, glyph, ink)), |layer, r| {
+            SelectObject(layer, font);
+            text(layer, glyph, r, ink, DT_CENTER);
+        });
+    });
+}
+
+#[test]
+fn shadow_preserves_ink_and_transparent_padding() {
+    let mut buf = vec![0; 81];
+    buf[40] = 0xffffffff;
+    buf[39] = 0x80604020;
+    shade_ink(&mut buf, 9);
+    assert_eq!(buf[40], 0xffffffff);
+    assert_eq!(buf[39] & 0xffffff, 0x604020);
+    assert!(buf[41] >> 24 > 0);
+    assert_eq!(buf[0], 0);
+}
+
 thread_local! {
+    static CONTROLS:RefCell<[Labels;6]>=const{RefCell::new([const { Labels::empty() };6])};
     static SYSTEM:RefCell<Labels>=const{RefCell::new(Labels::empty())};
     static CLOCK_LABELS:RefCell<Labels>=const{RefCell::new(Labels::empty())};
 }

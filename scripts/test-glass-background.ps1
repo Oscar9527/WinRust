@@ -1,8 +1,9 @@
 # Interactive, no installation or elevation. Places four synthetic patterns
 # under the visible Dock and reads back only a scanline inside the test area.
-# No image is saved. Keep the pointer away from the Dock for about two seconds.
+# No image is saved. Keep the pointer away from the Dock until the test finishes.
+# -CheckStability also exercises text edits, unrelated popups and partial repaints.
 [CmdletBinding()]
-param([switch]$RequireBlur)
+param([switch]$RequireBlur, [switch]$CheckStability)
 $ErrorActionPreference = 'Stop'
 if (-not ('WinRustGlassCheck' -as [type])) {
 Add-Type -TypeDefinition @"
@@ -38,6 +39,7 @@ public static class WinRustGlassCheck {
     [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dc,int x,int y,int w,int h,IntPtr src,int sx,int sy,uint mode);
     [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
     [DllImport("dwmapi.dll")] static extern int DwmFlush();
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr w,uint msg,IntPtr key,IntPtr data);
     static int Owner(IntPtr w) {
         int id; return GetWindowThreadProcessId(w,out id)!=0 ? id : 0;
     }
@@ -53,7 +55,10 @@ public static class WinRustGlassCheck {
             GdiFlush();
         } finally { ReleaseDC(test,dc); }
         Thread.Sleep(320);
-        DwmFlush();
+        return ReadRow(x,y,width,height);
+    }
+    static int[] ReadRow(int x,int y,int width,int height) {
+        if(DwmFlush()<0) throw new Exception("Desktop composition unavailable.");
         IntPtr screen=GetDC(IntPtr.Zero), copy=CreateCompatibleDC(screen);
         IntPtr bitmap=CreateCompatibleBitmap(screen,width,1), prev=SelectObject(copy,bitmap);
         try {
@@ -69,7 +74,40 @@ public static class WinRustGlassCheck {
             SelectObject(copy,prev); DeleteObject(bitmap); DeleteDC(copy); ReleaseDC(IntPtr.Zero,screen);
         }
     }
-    public static string Run() {
+    static int Stability(IntPtr test,IntPtr bar,IntPtr backdrop,Rect start,int x,int y,int width,int height,int[] reference) {
+        // All text is sent directly to our non-activating test window.
+        IntPtr edit=CreateWindowEx(0x08000080,"EDIT",null,0x80000080u,x,y-150,160,34,
+            IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+        if(edit==IntPtr.Zero) throw new Exception("Cannot create test edit.");
+        try {
+            int peak=0;
+            for(int frame=0;frame<90;frame++) {
+                if(!SetWindowPos(edit,IntPtr.Zero,x+frame%40,y-150,160+frame%8,34,frame%9<7 ? 0x50u : 0x90u))
+                    throw new Exception("Test popup placement failed.");
+                SendMessage(edit,0x102,new IntPtr(97+frame%26),new IntPtr(1));
+                UpdateWindow(edit);
+                // Change one edge of the background. The opposite half should
+                // stay stable even when the desktop compositor repaints it.
+                IntPtr dc=GetDC(test);
+                try {
+                    var part=new Rect(0,width/5,height);
+                    if(FillRect(dc,ref part,GetStockObject(frame%2==0 ? 0 : 4))==0) throw new Exception("Repaint failed.");
+                    GdiFlush();
+                } finally { ReleaseDC(test,dc); }
+                int[] row=ReadRow(x,y,width,height);
+                Rect now;
+                if(!IsWindowVisible(bar) || !IsWindowVisible(backdrop) || !GetWindowRect(bar,out now) || !start.Equals(now))
+                    throw new Exception("Dock moved or disappeared during stability test.");
+                var changes=new List<int>();
+                for(int i=width/2;i<width-16;i++) changes.Add(Math.Abs(row[i]-reference[i]));
+                changes.Sort();
+                peak=Math.Max(peak,changes[changes.Count/2]);
+            }
+            if(peak>6) throw new Exception("Unchanged area flickered. Peak median change: "+peak+"/255.");
+            return peak;
+        } finally { DestroyWindow(edit); }
+    }
+    public static string Run(bool checkStability) {
         IntPtr prior=SetThreadDpiAwarenessContext(new IntPtr(-4));
         if(prior==IntPtr.Zero) throw new Exception("Cannot measure physical pixels.");
         IntPtr test=IntPtr.Zero;
@@ -117,7 +155,12 @@ public static class WinRustGlassCheck {
             // Sharp stripes and an opaque fill must both fail the live-glass check.
             string label=delta<80 ? "WEAK TRANSMISSION" :
                 residual<0.20 ? "BLUR" : residual>0.80 ? "TRANSLUCENT ONLY" : "PARTIAL BLUR";
-            return String.Format("{0} | surfaces={1}, background change={2}/255, stripe contrast={3:P0}",label,count,delta,residual);
+            string result=String.Format("{0} | surfaces={1}, background change={2}/255, stripe contrast={3:P0}",label,count,delta,residual);
+            if(checkStability) {
+                int peak=Stability(test,bar,last,start,x,y,width,height,samples[3]);
+                result+=", 90 frames, peak median change="+peak+"/255";
+            }
+            return result;
         } finally {
             if(test!=IntPtr.Zero) DestroyWindow(test);
             SetThreadDpiAwarenessContext(prior);
@@ -126,7 +169,7 @@ public static class WinRustGlassCheck {
 }
 "@
 }
-$result = [WinRustGlassCheck]::Run()
+$result = [WinRustGlassCheck]::Run([bool]$CheckStability)
 $result
 if ($RequireBlur -and -not $result.StartsWith('BLUR |')) {
     throw 'The rendered Dock failed the live blur check.'

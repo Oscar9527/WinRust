@@ -134,11 +134,18 @@ impl Drop for PargbGuard {
 pub(crate) fn pargb_dc() -> bool {
     PARGB_OVERRIDE.get() || PAINTING_BAR.get()
 }
+fn light_ink() -> bool {
+    PAINTING_BAR.get() && dock() && !glass_high_contrast()
+}
 pub(crate) fn bar_ink() -> u32 {
-    if PAINTING_BAR.get() { rgb(18, 22, 30) } else { pal().text }
+    if light_ink() { rgb(255, 255, 255) }
+    else if PAINTING_BAR.get() { rgb(18, 22, 30) }
+    else { pal().text }
 }
 pub(crate) fn bar_dim() -> u32 {
-    if PAINTING_BAR.get() { rgb(42, 48, 60) } else { mix(pal().dim, pal().text, 0.35) }
+    if light_ink() { rgb(243, 247, 252) }
+    else if PAINTING_BAR.get() { rgb(42, 48, 60) }
+    else { mix(pal().dim, pal().text, 0.35) }
 }
 struct PaintBarGuard;
 impl Drop for PaintBarGuard {
@@ -2296,7 +2303,7 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
         glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
-        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" }, rc, bar_ink(), DT_CENTER);
+        bar_readout::control(dc, rc, k, f_glyph, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" });
     }
     SelectObject(dc, prev_f);
 }
@@ -2357,7 +2364,7 @@ unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell
         }
         let rc = cell(at, len);
         glow(dc, k, hot == k, rc, pal().bg, pal().hover, sc(8));
-        text(dc, glyph, rc, bar_ink(), DT_CENTER);
+        bar_readout::control(dc, rc, k, f_glyph, glyph);
     }
     SelectObject(dc, prev_f);
 }
@@ -4454,6 +4461,7 @@ pub(crate) fn sdf_rounded_rect(px: f32, py: f32, rx: f32, ry: f32, rw: f32, rh: 
     (d, nx, ny)
 }
 
+#[cfg(test)]
 /// Exact analytical signed-distance field to a full capsule `[rx..rx+rw] x [ry..ry+rh]`.
 fn sdf_capsule(px: f32, py: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> (f32, f32, f32) {
     sdf_rounded_rect(px, py, rx, ry, rw, rh, 0.5 * rw.min(rh))
@@ -4509,7 +4517,7 @@ fn bg_cache_key(size: [i32; 6], native: bool, docked: bool) -> u64 {
 }
 
 // The DWM backdrop is live. Only the tint, rim and shadow have identical
-// horizontal cross-sections between the two semicircles. Keep one center
+// horizontal cross-sections between the two ends. Keep one center
 // column so magnification can resize the pill without rebuilding its pixels.
 fn paint_static_layer(pxs: &mut [u32], width: i32, height: i32, x: i32, y: i32, w: i32, h: i32, docked: bool, native: bool) {
     let cap = (h + 1) / 2;
@@ -4549,7 +4557,7 @@ fn paint_static_layer(pxs: &mut [u32], width: i32, height: i32, x: i32, y: i32, 
     });
 }
 
-// A small transition covers fractional pixels around both semicircles.
+// A small transition covers fractional pixels around the corners.
 // The straight span keeps its exact single-pixel top and bottom edges.
 fn glass_coverage(d: f32, nx: f32, ny: f32) -> f32 {
     let width = (nx.abs() + ny.abs()).clamp(1.0, std::f32::consts::SQRT_2);
@@ -4568,15 +4576,14 @@ fn glass_high_contrast() -> bool {
 
 fn glass_opacity(opacity: f32, docked: bool, native: bool, host: bool, high_contrast: bool) -> f32 {
     if native && host {
-        0.18 + 0.22 * opacity
+        0.14 * opacity
     } else if native {
         0.25 + 0.22 * opacity
     } else if docked && high_contrast {
         0.87 * opacity
     } else if docked {
-        // Tint strength is relative. At full strength, lightweight and
-        // compositor fallback still transmit 60% of the desktop.
-        0.40 * opacity
+        // Leave sharp detail visible in alpha-only mode.
+        0.12 * opacity
     } else {
         opacity
     }
@@ -4590,7 +4597,9 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
     let opacity = glass_opacity(opacity, is_dock, native, host, glass_high_contrast());
     let bg_top = if native { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.42)) } else { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.36)) };
     let bg_bot = colorref_rgb(pal().bg);
-    let line_rgb = [255.0f32; 3];
+    let clear_glass = is_dock && (!native || host) && !glass_high_contrast();
+    let radius = if is_dock && (!native || host) { native_glass::corner_radius(rh) } else { rh * 0.5 };
+    let shadow = if clear_glass { 0.15 } else { 0.22 };
     let sh_off_y = sc(2) as f32;
     let sh_sigma = shadow_sigma();
     let sh_r = shadow_extent();
@@ -4615,27 +4624,32 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
         let row = (y * win_w) as usize;
         for x in x0..x1 {
             let px_c = x as f32 + 0.5;
-            let (d, nx, ny) = sdf_capsule(px_c, py, rx, ry, rw, rh);
+            let (d, nx, ny) = sdf_rounded_rect(px_c, py, rx, ry, rw, rh, radius);
             let cov = glass_coverage(d, nx, ny);
             let sh_a = if d <= -sh_off_y {
-                0.22
+                shadow
             } else {
-                let (d_sh, _, _) = sdf_capsule(px_c, py - sh_off_y, rx, ry, rw, rh);
+                let (d_sh, _, _) = sdf_rounded_rect(px_c, py - sh_off_y, rx, ry, rw, rh, radius);
                 let sh_d = d_sh.max(0.0) / sh_sigma;
-                if sh_d < 3.6 { 0.22 * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
+                if sh_d < 3.6 { shadow * (-0.5 * sh_d * sh_d).exp() } else { 0.0 }
             };
             if cov <= 0.0 && sh_a <= 0.002 {
                 continue;
             }
-            let rim = (1.0 - (d + 0.5).abs() / 0.95).clamp(0.0, 1.0) * 0.72;
-            let r = base[0] + (line_rgb[0] - base[0]) * rim;
-            let g = base[1] + (line_rgb[1] - base[1]) * rim;
-            let b = base[2] + (line_rgb[2] - base[2]) * rim;
-            let fg_a = if native {
-                // Only the Windows 10 strips need extra tint between their stepped ends.
-                let highlight = if host { rim } else { rim.max(glass_edge_tint(d, nx, ny, rh)) };
-                (opacity + (1.0 - opacity) * highlight) * cov
-            } else { opacity * cov };
+            let edge = (1.0 - (d + 0.5).abs() / 1.1).clamp(0.0, 1.0);
+            let (color, fg_a) = if clear_glass {
+                // A cool, low-opacity body. Confine reflected light to the
+                // rim so a dark desktop stays dark even at full tint.
+                let fade = (1.0 + d / (rh * 0.09).clamp(3.0, 9.0)).clamp(0.0, 1.0);
+                let light = (0.16 * edge + 0.075 * fade * fade) * (1.0 - 0.24 * ny);
+                let a = opacity + (1.0 - opacity) * light;
+                let tint = opacity * (1.0 - light) / a;
+                ([255. - 43. * tint, 255. - 21. * tint, 255.], a * cov)
+            } else {
+                let rim = edge * 0.72;
+                let highlight = if native { rim.max(glass_edge_tint(d, nx, ny, rh)) } else { 0.0 };
+                (base.map(|channel| channel + (255. - channel) * rim), (opacity + (1. - opacity) * highlight) * cov)
+            };
             // A shadow under the translucent interior would darken the live view.
             let sh_a = sh_a * (1.0 - cov);
             let out_a = fg_a + sh_a * (1.0 - fg_a);
@@ -4643,7 +4657,7 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
                 0
             } else {
                 let s = fg_a / out_a;
-                pack_pargb(r * s, g * s, b * s, out_a)
+                pack_pargb(color[0] * s, color[1] * s, color[2] * s, out_a)
             };
         }
     }
@@ -4737,12 +4751,7 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     if bar.is_null() {
         return;
     }
-    if native_glass::using_host() && (ev == EVENT_SYSTEM_FOREGROUND
-        || matches!(ev, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_SHOW
-            | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
-            && GetAncestor(w, GA_PARENT) == GetDesktopWindow()) {
-        native_glass::scene_changed();
-    }
+    native_glass::window_event(w, ev);
     if matches!(ev, 0x0003 | 0x0016 | 0x0017) {
         show_desktop::window_event(bar, ev, w);
     }
@@ -5241,7 +5250,9 @@ unsafe fn paint_bar_core(hwnd: HWND, paint_dc: Option<HDC>) {
                 let ds = sc(4);
                 let dot_y = oy + ph - sc(5);
                 let dot_a = if act || att { 235 } else if b.wins.iter().all(|&w| IsIconic(w) != 0) { 115 } else { 195 };
-                fill_a(dc, RECT { left: draw_cx - ds / 2, top: dot_y, right: draw_cx + ds / 2, bottom: dot_y + ds }, rgb(28, 32, 42), dot_a, ds);
+                // A pale edge keeps the running mark visible on dark glass.
+                fill_a(dc, RECT { left: draw_cx - ds / 2 - 1, top: dot_y - 1, right: draw_cx + ds / 2 + 1, bottom: dot_y + ds + 1 }, rgb(240, 248, 255), 78, ds+2);
+                fill_a(dc, RECT { left: draw_cx - ds / 2, top: dot_y, right: draw_cx + ds / 2, bottom: dot_y + ds }, rgb(15, 20, 32), dot_a, ds);
             }
         }
     });
@@ -7372,10 +7383,24 @@ mod tests {
         for pct in 15..=100 {
             let opacity = pct as f32 / 100.0;
             assert_eq!(super::glass_opacity(opacity, true, false, false, true), 0.87 * opacity);
-            assert_eq!(super::glass_opacity(opacity, true, false, false, false), 0.40 * opacity);
-            assert!(super::glass_opacity(opacity, true, true, true, false) <= 0.40);
+            assert_eq!(super::glass_opacity(opacity, true, false, false, false), 0.12 * opacity);
+            assert_eq!(super::glass_opacity(opacity, true, true, true, false), 0.14 * opacity);
             assert_eq!(super::glass_opacity(opacity, false, false, false, true), opacity);
         }
+    }
+
+    #[test]
+    fn glass_preserves_dark_desktop_colors_and_has_a_narrow_rim() {
+        use super::*;
+        let mut pixels = vec![0; 360 * 90];
+        raster_static_layer(&mut pixels, 360, 90, 10, 15, 340, 60, true, false);
+        let body = pixels[45 * 360 + 180];
+        assert!((body >> 24) <= 31);
+        assert!((body & 255) >= (body >> 16 & 255));
+        assert!((pixels[15 * 360 + 180] >> 24) > body >> 24);
+        assert_eq!(pixels[22 * 360 + 180], body);
+        assert!((pixels[15 * 360 + 10] >> 24) < 45);
+        assert_eq!(native_glass::corner_radius(60.), 16.25);
     }
 
     #[test]
@@ -7386,7 +7411,7 @@ mod tests {
             super::raster_static_layer(&mut pixels,w as i32,h as i32,20,15,260,54,true,native);
             assert_eq!(pixels[0]>>24,0);
             let center=pixels[42*w+150]>>24;
-            assert!((20..255).contains(&center));
+            assert!((4..255).contains(&center));
             assert_eq!(pixels[42*w+54],pixels[42*w+215]);
             assert!(pixels[17*w+21]>>24<center);
         }
