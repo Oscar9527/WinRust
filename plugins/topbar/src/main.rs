@@ -4504,7 +4504,8 @@ fn shadow_sigma() -> f32 { sc(5).max(2) as f32 }
 fn shadow_extent() -> f32 { 3.6 * shadow_sigma() + 1.0 }
 
 fn bg_cache_key(size: [i32; 6], native: bool, docked: bool) -> u64 {
-    key_of((size, native, docked, sc(2), shadow_sigma().to_bits(), i18n::style::bar_opacity(), pal().bg))
+    key_of((size, native, docked, native_glass::using_host(), compositor_fallback(), sc(2),
+        shadow_sigma().to_bits(), i18n::style::bar_opacity(), pal().bg))
 }
 
 // The DWM backdrop is live. Only the tint, rim and shadow have identical
@@ -4561,11 +4562,30 @@ fn glass_edge_tint(d: f32, nx: f32, ny: f32, h: f32) -> f32 {
     (nx * ny).abs() * 1.6 * t * t * (3.0 - 2.0 * t)
 }
 
+fn compositor_fallback() -> bool {
+    native_glass::failure() == Some(native_glass::Failure::Compositor)
+}
+
+fn glass_opacity(opacity: f32, docked: bool, native: bool, host: bool, fallback: bool) -> f32 {
+    if native && host {
+        0.18 + 0.22 * opacity
+    } else if native {
+        0.25 + 0.22 * opacity
+    } else if docked && fallback {
+        0.56 * opacity
+    } else if docked {
+        0.87 * opacity
+    } else {
+        opacity
+    }
+}
+
 fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, w: i32, h: i32, is_dock: bool, native: bool) {
     let (rx, ry, rw, rh) = (x as f32, y as f32, w as f32, h as f32);
     pxs.fill(0);
     let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
-    let opacity = if native { 0.25 + 0.22 * opacity } else if is_dock { 0.87 * opacity } else { opacity };
+    let host = native && native_glass::using_host();
+    let opacity = glass_opacity(opacity, is_dock, native, host, compositor_fallback());
     let bg_top = if native { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.42)) } else { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.36)) };
     let bg_bot = colorref_rgb(pal().bg);
     let line_rgb = [255.0f32; 3];
@@ -4610,7 +4630,9 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
             let g = base[1] + (line_rgb[1] - base[1]) * rim;
             let b = base[2] + (line_rgb[2] - base[2]) * rim;
             let fg_a = if native {
-                (opacity + (1.0 - opacity) * rim.max(glass_edge_tint(d, nx, ny, rh))) * cov
+                // Only the Windows 10 strips need extra tint between their stepped ends.
+                let highlight = if host { rim } else { rim.max(glass_edge_tint(d, nx, ny, rh)) };
+                (opacity + (1.0 - opacity) * highlight) * cov
             } else { opacity * cov };
             // A shadow under the translucent interior would darken the live view.
             let sh_a = sh_a * (1.0 - cov);
@@ -7330,6 +7352,16 @@ mod tests {
         let a = super::bar_fonts_key(1.0, "Segoe UI Variable", "Segoe Fluent Icons", 60);
         let b = super::bar_fonts_key(1.0, "Segoe UI Variable", "Segoe Fluent Icons", 100);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn compositor_fallback_stays_translucent_without_changing_explicit_lightweight_or_high_contrast() {
+        for pct in 15..=100 {
+            let opacity = pct as f32 / 100.0;
+            assert!(super::glass_opacity(opacity, true, false, false, true) <= 0.56);
+            assert_eq!(super::glass_opacity(opacity, true, false, false, false), 0.87 * opacity);
+            assert_eq!(super::glass_opacity(opacity, false, false, false, true), opacity);
+        }
     }
 
     #[test]
