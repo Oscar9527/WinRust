@@ -274,7 +274,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     native_glass::refresh(BAR.load(Relaxed) as HWND);
                 }).hint(glass_hint())
                   .when(dock() && blur_mode != 2 && native_glass::failure().is_some()),
-                choice(t!("Непрозрачность дока", "Dock opacity", ja: "Dock の不透明度", pt: "Opacidade do Dock", zh: "背景不透明度"), &[100u8, 85, 70, 55, 40].map(|v| (v, pct(v))), st::bar_opacity(), |v| {
+                choice(t!("Интенсивность оттенка", "Dock tint strength", ja: "Dock の色の濃さ", pt: "Intensidade da cor", zh: "背景着色强度"), &[100u8, 85, 70, 55, 40].map(|v| (v, pct(v))), st::bar_opacity(), |v| {
                     st::set_bar_opacity(v);
                     relook(false);
                 }),

@@ -2,7 +2,7 @@
 
 Pressione Win para abrir o menu do WinRust no centro da tela. Digite o nome de um aplicativo para pesquisar ou clique com o botão direito para fixar ou desafixar. F5 atualiza a lista. O Dock e o menu usam um único tema claro de vidro fosco. Win+S abre a pesquisa do Windows.
 
-**Versão candidata 1.2.4**　Os três modos do Dock horizontal funcionam independentemente da opção de transparência do Windows. O modo automático usa a opção leve no Windows 10 e prioriza o desfoque em tempo real no Windows 11. No Windows 11, o fundo arredondado usa uma única camada e mantém a transparência mesmo quando o sistema fornece uma cor sólida.
+**Versão candidata 1.2.5**　O desfoque em tempo real aplica um filtro gaussiano ao fundo do Dock. No modo leve, os detalhes permanecem nítidos e 60% do fundo fica visível com a intensidade máxima de cor. O modo automático usa a opção leve no Windows 10 e prioriza o desfoque no Windows 11. A transparência do Windows pode ficar desativada.
 
 **Win+D**. Se nenhuma janela mudar, o Dock tenta mostrar a área de trabalho mais uma vez. A detecção de Win+D em segundo plano vem ativada no Windows 11 e pode ser ativada nas configurações do Windows 10. O Dock não registra o texto digitado.
 

@@ -2,7 +2,7 @@
 # under the visible Dock and reads back only a scanline inside the test area.
 # No image is saved. Keep the pointer away from the Dock for about two seconds.
 [CmdletBinding()]
-param()
+param([switch]$RequireBlur)
 $ErrorActionPreference = 'Stop'
 if (-not ('WinRustGlassCheck' -as [type])) {
 Add-Type -TypeDefinition @"
@@ -114,7 +114,9 @@ public static class WinRustGlassCheck {
             if(delta<24 || ratio.Count==0) throw new Exception("Opaque or obscured backdrop. Check that the Dock is visible.");
             ratio.Sort();
             double residual=ratio[ratio.Count/2];
-            string label=residual<0.80 ? "BLUR" : "TRANSLUCENT ONLY";
+            // Sharp stripes and an opaque fill must both fail the live-glass check.
+            string label=delta<80 ? "WEAK TRANSMISSION" :
+                residual<0.20 ? "BLUR" : residual>0.80 ? "TRANSLUCENT ONLY" : "PARTIAL BLUR";
             return String.Format("{0} | surfaces={1}, background change={2}/255, stripe contrast={3:P0}",label,count,delta,residual);
         } finally {
             if(test!=IntPtr.Zero) DestroyWindow(test);
@@ -124,4 +126,8 @@ public static class WinRustGlassCheck {
 }
 "@
 }
-[WinRustGlassCheck]::Run()
+$result = [WinRustGlassCheck]::Run()
+$result
+if ($RequireBlur -and -not $result.StartsWith('BLUR |')) {
+    throw 'The rendered Dock failed the live blur check.'
+}

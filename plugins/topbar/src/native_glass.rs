@@ -1,5 +1,5 @@
-//! Windows 11 has one rounded composition visual. Windows 10 retains its
-//! fixed backdrop surfaces. Only the foreground accepts input.
+//! One clipped composition target under the foreground Dock. Older Windows
+//! 10 builds retain the original fixed acrylic surfaces.
 mod host;
 use super::*;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -15,12 +15,13 @@ struct Accent {
 #[repr(C)]
 struct Attribute {
     id: u32,
-    data: *mut Accent,
+    data: *mut std::ffi::c_void,
     size: usize,
 }
 
 type SetComposition = unsafe extern "system" fn(HWND, *const Attribute) -> i32;
 thread_local! {
+    static QUEUED: Cell<bool> = const { Cell::new(false) };
     static HOST: RefCell<Option<host::Backdrop>> = const { RefCell::new(None) };
     static MASK: RefCell<(i32,Vec<Rect>)> = const { RefCell::new((0,Vec::new())) };
     static MATERIAL: Cell<u32> = const { Cell::new(0) };
@@ -84,6 +85,7 @@ pub(super) fn active() -> bool {
 pub(super) unsafe fn reset() {
     FAILURE.set(None);
     let hw = SURFACE.replace(null_mut());
+    QUEUED.set(false);
     drop(HOST.take());
     LAST.set(None);
     MATERIAL.set(0);
@@ -107,8 +109,57 @@ pub(super) unsafe fn hide() {
     }
 }
 
+// A single outstanding timer bounds the cost of moving/resizing a window.
+// Never restart it on each event: a long drag must continue to update.
+pub(super) unsafe fn scene_changed() {
+    let hw = SURFACE.get();
+    if !hw.is_null() && LAST.get().is_some() && !QUEUED.get() && using_host() {
+        QUEUED.set(SetTimer(hw, 1, 32, None) != 0);
+    }
+}
+
+unsafe extern "system" fn location_change(
+    _: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, w: HWND,
+    object: i32, child: i32, _: u32, _: u32,
+) {
+    // Ignore caret movement, controls, hidden windows and the Dock itself.
+    if object == 0 && child == 0 && !w.is_null() && !QUEUED.get() && LAST.get().is_some()
+        && GetAncestor(w, GA_PARENT) == GetDesktopWindow() && IsWindowVisible(w) != 0 {
+        scene_changed();
+    }
+}
+
+unsafe fn update_scene(bar: HWND, rect: Rect, resize: bool) -> bool {
+    // A multi-window visual created on a hidden 1x1 HWND can stay empty
+    // even after the compositor reports a successful update.
+    if HOST.with_borrow(Option::is_none) {
+        let Ok(host) = host::Backdrop::new(SURFACE.get()) else {
+            click_status::event("glass-setup-failed");
+            return false;
+        };
+        HOST.replace(Some(host));
+    }
+    let ok = HOST.with_borrow(|slot| slot.as_ref().is_some_and(|host| {
+        (!resize || host.resize(rect.2, rect.3).is_ok()) && host.update(bar, rect).is_ok()
+    }));
+    if !ok {
+        click_status::event("glass-update-failed");
+    }
+    ok
+}
+
 unsafe extern "system" fn backdrop_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_TIMER if wp == 1 && hw == SURFACE.get() => {
+            KillTimer(hw, 1);
+            QUEUED.set(false);
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() && let Some(rect) = LAST.get() && !update_scene(bar, rect, false) {
+                fallback(Failure::Compositor);
+                InvalidateRect(bar, null(), 0);
+            }
+            0
+        }
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
@@ -119,13 +170,11 @@ unsafe extern "system" fn backdrop_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPAR
 // These restrictions can change independently of Dock preferences. In
 // particular, system transparency and high contrast are separate settings.
 unsafe fn restriction() -> Option<Failure> {
-    if GetSystemMetrics(SM_REMOTESESSION) != 0 {
-        return Some(Failure::RemoteSession);
-    }
     let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
     let enabled = SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) != 0
         && hc.dwFlags & HCF_HIGHCONTRASTON != 0;
-    enabled.then_some(Failure::HighContrast)
+    if enabled { Some(Failure::HighContrast) }
+    else { (GetSystemMetrics(SM_REMOTESESSION) != 0).then_some(Failure::RemoteSession) }
 }
 
 unsafe fn fallback(reason: Failure) {
@@ -151,19 +200,23 @@ pub(super) unsafe fn configure() {
 }
 
 unsafe fn configure_mode(build: u32, mode: u32) {
+    let reason = restriction();
+    if reason == Some(Failure::HighContrast) {
+        return fallback(Failure::HighContrast);
+    }
     if !prefers_dwm(build, mode) {
         if active() || failure().is_some() {
             reset();
         }
         return;
     }
-    if let Some(reason) = restriction() {
+    if let Some(reason) = reason {
         return fallback(reason);
     }
     if !active() {
         // Version fixtures in policy tests must not change what APIs the
         // machine actually supports.
-        let surface = if windows_build() >= 22000 { create_host() } else { create_surface() };
+        let surface = if windows_build() >= 19041 { create_window() } else { create_surface() };
         if surface.is_null() {
             return fallback(Failure::Compositor);
         }
@@ -189,11 +242,11 @@ pub(super) unsafe fn refresh(bar: HWND) {
 // or accessibility restrictions warrants rebuilding the material. An unrelated
 // message must never restart a failed compositor request or reset its backoff.
 pub(super) unsafe fn settings_changed(bar: HWND) {
-    if !active() && failure().is_none() {
-        return;
-    }
+    if !dock() { return; }
     let previous = failure().filter(|f| *f != Failure::Compositor);
-    if previous != restriction() {
+    let next = restriction().filter(|f| *f == Failure::HighContrast
+        || prefers_dwm(windows_build(), opt(Opt::BlurMode)));
+    if previous != next {
         refresh(bar);
     }
 }
@@ -238,35 +291,23 @@ unsafe fn create_window() -> HWND {
 }
 
 pub(super) fn using_host() -> bool {
-    HOST.with_borrow(Option::is_some)
+    active() && MATERIAL.get() == 0
 }
 
-unsafe fn create_host() -> HWND {
-    let hw = create_window();
-    if !hw.is_null() {
-        if let Ok(layer) = host::Backdrop::new(hw) {
-            HOST.replace(Some(layer));
-            return hw;
-        }
-        DestroyWindow(hw);
-    }
-    // The legacy accent API can succeed but paint an opaque white rectangle
-    // on Windows 11. Use the translucent foreground alone if composition fails.
-    null_mut()
-}
-
-unsafe fn create_surface() -> HWND {
+unsafe fn set_composition() -> Option<SetComposition> {
     // Resolve this optional export once. User32 stays loaded for the UI lifetime.
     static SET: std::sync::OnceLock<Option<SetComposition>> = std::sync::OnceLock::new();
-    let Some(set) = *SET.get_or_init(|| {
+    *SET.get_or_init(|| {
         let proc = GetProcAddress(
             GetModuleHandleW(wide("user32.dll").as_ptr()),
             c"SetWindowCompositionAttribute".as_ptr().cast(),
         )?;
         Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetComposition>(proc))
-    }) else {
-        return null_mut();
-    };
+    })
+}
+
+unsafe fn create_surface() -> HWND {
+    let Some(set) = set_composition() else { return null_mut() };
     let hw = create_window();
     if hw.is_null() {
         return null_mut();
@@ -282,7 +323,7 @@ unsafe fn create_surface() -> HWND {
         if MATERIAL.get() != 0 && MATERIAL.get() != policy.state {
             continue;
         }
-        let attr = Attribute { id: 19, data: &mut policy, size: size_of::<Accent>() };
+        let attr = Attribute { id: 19, data: (&mut policy as *mut Accent).cast(), size: size_of::<Accent>() };
         if set(hw, &attr) != 0 {
             MATERIAL.set(policy.state);
             return hw;
@@ -362,7 +403,6 @@ pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> 
     }
     if using_host() {
         let resized = last.is_none_or(|old| (old.2, old.3) != (w, h));
-        let ok = !resized || HOST.with_borrow(|host| host.as_ref().is_some_and(|v| v.resize(w, h).is_ok()));
         let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
         if !resized {
             flags |= SWP_NOSIZE;
@@ -370,7 +410,7 @@ pub(super) unsafe fn place_behind(bar: HWND, x: i32, y: i32, w: i32, h: i32) -> 
         if ordered {
             flags |= SWP_NOZORDER;
         }
-        if !ok || SetWindowPos(hw, bar, x, y, w, h, flags) == 0 {
+        if SetWindowPos(hw, bar, x, y, w, h, flags) == 0 || !update_scene(bar, rect, resized) {
             fallback(Failure::Compositor);
             return false;
         }
@@ -452,15 +492,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn solid_host_still_transmits_at_least_thirty_percent_of_the_desktop() {
-        for percent in 15..=100 {
-            let tint = crate::glass_opacity(percent as f32 / 100., true, true, true, false);
-            let transmitted = (1.0 - host::HOST_ALPHA) * (1.0 - tint);
-            assert!(transmitted >= 0.2999, "{percent}: {transmitted}");
-        }
-    }
-
     unsafe fn pump_composition() {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -468,114 +499,6 @@ mod tests {
             DispatchMessageW(&msg);
         }
         DwmFlush();
-    }
-
-    #[test]
-    #[ignore = "uses a real desktop composition target with an intentionally opaque system brush"]
-    fn rounded_host_remains_translucent_even_with_solid_system_brush() {
-        unsafe {
-            SetProcessDPIAware();
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let make = |extra| {
-                CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | extra,
-                    wide("STATIC").as_ptr(),
-                    null(),
-                    WS_POPUP,
-                    120,
-                    150,
-                    450,
-                    120,
-                    null_mut(),
-                    null_mut(),
-                    GetModuleHandleW(null()),
-                    null(),
-                )
-            };
-            let bg = make(0);
-            let bar = make(WS_EX_LAYERED);
-            assert!(!bar.is_null() && !bg.is_null());
-            ShowWindow(bg, SW_SHOWNOACTIVATE);
-            UpdateWindow(bg);
-            let screen = GetDC(null_mut());
-            for (i, level) in [255u8, 0, 255].into_iter().enumerate() {
-                let window = create_window();
-                assert!(!window.is_null());
-                let brush = windows::UI::Color { A: 255, R: level, G: level, B: level };
-                HOST.replace(Some(host::Backdrop::solid(window, brush).expect("composition target")));
-                SURFACE.set(window);
-                let (dc, bmp, old, bits) = create_pargb_dib(null_mut(), 450, 120).unwrap();
-                let front = std::slice::from_raw_parts_mut(bits, 450 * 120);
-                for (width, height) in [(320, 56), (400, 71), (309, 60)] {
-                    raster_static_layer(front, 450, 120, 20, 20, width, height, true, true);
-                    let rect = RECT { left: 120, top: 150, right: 570, bottom: 270 };
-                    assert!(commit_pargb_frame(bar, dc, rect, 450, 120));
-                    ShowWindow(bar, SW_SHOWNOACTIVATE);
-                    assert!(place_behind(bar, 140, 170, width, height));
-                    assert!(CAPS.with_borrow(|caps| caps.is_empty()));
-                    assert_eq!(GetWindow(bar, GW_HWNDNEXT), window);
-                    let back = GetDC(bg);
-                    let fill = CreateSolidBrush(if level == 255 { 0 } else { 0xffffff });
-                    FillRect(back, &RECT { left: 0, top: 0, right: 450, bottom: 120 }, fill);
-                    DeleteObject(fill);
-                    GdiFlush();
-                    ReleaseDC(bg, back);
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                    let center = loop {
-                        pump_composition();
-                        let v = GetPixel(screen, 140 + width / 2, 170 + height / 2) & 255;
-                        let expected = if level == 255 { 125..=190 } else { 137..=205 };
-                        if expected.contains(&v) {
-                            break v;
-                        }
-                        assert!(std::time::Instant::now() < deadline, "solid {level} center={v} on {width}x{height}");
-                    };
-                    let left = GetPixel(screen, 146, 170 + height / 2) & 255;
-                    let right = GetPixel(screen, 140 + width - 7, 170 + height / 2) & 255;
-                    assert!(
-                        left.abs_diff(center) < 6 && right.abs_diff(center) < 6,
-                        "inconsistent ends: {left}, {center}, {right}"
-                    );
-                    for x in [140, 140 + width - 1] {
-                        for y in [170, 170 + height - 1] {
-                            let corner = GetPixel(screen, x, y) & 255;
-                            assert!(if level == 255 { corner < 5 } else { corner > 220 }, "leak at {x},{y}: {corner}");
-                        }
-                    }
-                    // Change only the desktop. A static grey layer would also
-                    // pass a one-frame check against an opaque white brush.
-                    let back = GetDC(bg);
-                    let fill = CreateSolidBrush(if level == 255 { 0xffffff } else { 0 });
-                    FillRect(back, &RECT { left: 0, top: 0, right: 450, bottom: 120 }, fill);
-                    DeleteObject(fill);
-                    GdiFlush();
-                    ReleaseDC(bg, back);
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                    let updated = loop {
-                        pump_composition();
-                        let v = GetPixel(screen, 140 + width / 2, 170 + height / 2) & 255;
-                        let delta = if level == 255 { v as i32 - center as i32 } else { center as i32 - v as i32 };
-                        if delta >= 73 {
-                            break v;
-                        }
-                        assert!(std::time::Instant::now() < deadline, "opaque host: {level} delta={delta}");
-                    };
-                    eprintln!(
-                        "cycle={i} solid={level} size={width}x{height} center={center}->{updated} ends={left}/{right}"
-                    );
-                    hide();
-                    assert_eq!(IsWindowVisible(window), 0);
-                }
-                SelectObject(dc, old);
-                DeleteObject(bmp);
-                DeleteDC(dc);
-                reset();
-                assert!(!using_host() && IsWindow(window) == 0);
-            }
-            ReleaseDC(null_mut(), screen);
-            DestroyWindow(bar);
-            DestroyWindow(bg);
-        }
     }
 
     fn placed(rect: Rect) -> Vec<Rect> {
@@ -671,6 +594,44 @@ mod tests {
         }
     }
 
+    // A solid brush looks smooth but fails the black/white change.
+    // An alpha-only layer passes that check but preserves the fine stripes.
+    unsafe fn check_stripe_contrast(bg: HWND, bar: HWND, w: i32, h: i32) {
+        let y = GetSystemMetrics(SM_CYSCREEN) - 50 - h / 2 - 2;
+        let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+        assert_ne!(SetWindowPos(bar, null_mut(), 120, y, 0, 0, flags), 0);
+        assert_ne!(SetWindowPos(bg, null_mut(), 120, y, 0, 0, flags), 0);
+        assert!(place_behind(bar, 120, y + (100 - h) / 2, w, h));
+        let prev = BAR.swap(bar as isize, Relaxed);
+        for _ in 0..20 { scene_changed(); }
+        assert!(QUEUED.get());
+        let mut samples = [0; 4];
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let dc = GetDC(bg);
+            let step = if i < 2 { w } else { 4 };
+            for x in (0..w).step_by(step as usize) {
+                let shade = if (x / step + i as i32) % 2 == 0 { 0 } else { 0xffffff };
+                let brush = CreateSolidBrush(shade);
+                FillRect(dc, &RECT {left: x, top: 0, right: x + step, bottom: 100}, brush);
+                DeleteObject(brush);
+            }
+            GdiFlush();
+            ReleaseDC(bg, dc);
+            for _ in 0..8 { pump_composition(); }
+            let screen = GetDC(null_mut());
+            *sample = (GetPixel(screen, 120 + w / 2, y + 50) & 255) as i32;
+            ReleaseDC(null_mut(), screen);
+        }
+        BAR.store(prev, Relaxed);
+        assert!(!QUEUED.get());
+        assert!(samples[1] - samples[0] > 115, "opaque or stale background: {samples:?}");
+        let mid = (samples[1] + samples[0]) / 2;
+        assert!(samples[2..].iter().all(|v| (v - mid).abs() < 12), "sharp stripes: {samples:?}");
+        assert_ne!(SetWindowPos(bg, null_mut(), 120, 150, 0, 0, flags), 0);
+        assert_ne!(SetWindowPos(bar, null_mut(), 120, 150, 0, 0, flags), 0);
+        assert!(place_behind(bar, 120, 150 + (100 - h) / 2, w, h));
+    }
+
     unsafe fn check_compositor(width: i32, height: i32) {
         let mid = width / 2;
         let pad = (100 - height) / 2;
@@ -702,6 +663,7 @@ mod tests {
         let bar = make(WS_EX_LAYERED);
         assert!(!bg.is_null() && !bar.is_null());
         ShowWindow(bg, SW_SHOWNOACTIVATE);
+        UpdateWindow(bg);
         let (dc, bmp, old, bits) = create_pargb_dib(null_mut(), width, 100).unwrap();
         let foreground = std::slice::from_raw_parts_mut(bits, width as usize * 100);
         for (i, pixel) in foreground.iter_mut().enumerate() {
@@ -723,6 +685,7 @@ mod tests {
         configure_mode(22000, 0);
         assert_eq!(failure(), None);
         assert!(active() && place_behind(bar, 120, 150 + pad, width, height));
+        assert_eq!(using_host(), build >= 19041);
         let main_surface = SURFACE.get();
         let caps = CAPS.with_borrow(|v| v.clone());
         for (os, mode) in [(build, 1), (26100, 0), (22000, 0), (build, 1)] {
@@ -777,7 +740,13 @@ mod tests {
             let ready = loop {
                 pump_composition();
                 assert_ne!(BitBlt(shot, 0, 0, width, 100, screen, 120, 150, SRCCOPY | CAPTUREBLT), 0);
-                if rows.iter().all(|&(x, y, w, h)| {
+                let filtered = !using_host() || {
+                    let middle = GetPixel(shot, mid - 1, 50);
+                    let a = GetPixel(shot, mid - 40, 50) & 255;
+                    let b = GetPixel(shot, mid + 40, 50) & 255;
+                    (middle & 255) > a.min(b) + 12 && (middle & 255) + 12 < a.max(b)
+                };
+                if filtered && rows.iter().all(|&(x, y, w, h)| {
                     let sample_x = x - 120 + w / 2;
                     let xs = if w > width / 2 { [mid - 40, mid + 40] } else { [sample_x; 2] };
                     xs.iter().all(|&px| {
@@ -835,6 +804,9 @@ mod tests {
             assert!(red(a[0]) > red(a[1]) + 12 && red(a[1]) > red(a[2]) + 12);
             assert!(green(b[1]) > green(a[1]) + 50);
         }
+        if using_host() {
+            check_stripe_contrast(bg, bar, width, height);
+        }
         if width >= 1200 && std::env::var_os("WINRUST_GLASS_TIMING").is_some() {
             let bg_dc = GetDC(bg);
             for blur in [true, false, false, true] {
@@ -857,7 +829,7 @@ mod tests {
                 times.sort_unstable();
                 eprintln!(
                     "blur={blur} surfaces={} p50={}us p95={}us >20ms={}/90",
-                    if blur { bands((120, 150 + pad, width, height)).len() } else { 0 },
+                    if blur { placed((120, 150 + pad, width, height)).len() } else { 0 },
                     times[45],
                     times[85],
                     times.iter().filter(|&&t| t > 20000).count()

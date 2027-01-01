@@ -4504,7 +4504,7 @@ fn shadow_sigma() -> f32 { sc(5).max(2) as f32 }
 fn shadow_extent() -> f32 { 3.6 * shadow_sigma() + 1.0 }
 
 fn bg_cache_key(size: [i32; 6], native: bool, docked: bool) -> u64 {
-    key_of((size, native, docked, native_glass::using_host(), compositor_fallback(), sc(2),
+    key_of((size, native, docked, native_glass::using_host(), glass_high_contrast(), sc(2),
         shadow_sigma().to_bits(), i18n::style::bar_opacity(), pal().bg))
 }
 
@@ -4562,19 +4562,21 @@ fn glass_edge_tint(d: f32, nx: f32, ny: f32, h: f32) -> f32 {
     (nx * ny).abs() * 1.6 * t * t * (3.0 - 2.0 * t)
 }
 
-fn compositor_fallback() -> bool {
-    native_glass::failure() == Some(native_glass::Failure::Compositor)
+fn glass_high_contrast() -> bool {
+    native_glass::failure() == Some(native_glass::Failure::HighContrast)
 }
 
-fn glass_opacity(opacity: f32, docked: bool, native: bool, host: bool, fallback: bool) -> f32 {
+fn glass_opacity(opacity: f32, docked: bool, native: bool, host: bool, high_contrast: bool) -> f32 {
     if native && host {
         0.18 + 0.22 * opacity
     } else if native {
         0.25 + 0.22 * opacity
-    } else if docked && fallback {
-        0.56 * opacity
-    } else if docked {
+    } else if docked && high_contrast {
         0.87 * opacity
+    } else if docked {
+        // Tint strength is relative. At full strength, lightweight and
+        // compositor fallback still transmit 60% of the desktop.
+        0.40 * opacity
     } else {
         opacity
     }
@@ -4585,7 +4587,7 @@ fn raster_static_layer(pxs: &mut [u32], win_w: i32, win_h: i32, x: i32, y: i32, 
     pxs.fill(0);
     let opacity = i18n::style::bar_opacity().clamp(15, 100) as f32 / 100.0;
     let host = native && native_glass::using_host();
-    let opacity = glass_opacity(opacity, is_dock, native, host, compositor_fallback());
+    let opacity = glass_opacity(opacity, is_dock, native, host, glass_high_contrast());
     let bg_top = if native { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.42)) } else { colorref_rgb(mix(pal().bg, rgb(255, 255, 255), 0.36)) };
     let bg_bot = colorref_rgb(pal().bg);
     let line_rgb = [255.0f32; 3];
@@ -4734,6 +4736,12 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let bar = BAR.load(Relaxed) as HWND;
     if bar.is_null() {
         return;
+    }
+    if native_glass::using_host() && (ev == EVENT_SYSTEM_FOREGROUND
+        || matches!(ev, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
+            && GetAncestor(w, GA_PARENT) == GetDesktopWindow()) {
+        native_glass::scene_changed();
     }
     if matches!(ev, 0x0003 | 0x0016 | 0x0017) {
         show_desktop::window_event(bar, ev, w);
@@ -6396,6 +6404,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if msg != 0 && msg == TB_MSG.get() {
         if !LEGACY_TASKBAR {
             overflow::shell_changed();
+            // The old desktop plane belongs to the previous Explorer.
+            if native_glass::using_host() {
+                native_glass::reset();
+                native_glass::refresh(hwnd);
+            }
             if HOST.get().is_null() { place(hwnd); }
             return 0;
         }
@@ -6950,7 +6963,7 @@ fn main() {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
         }
         // foreground, minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
-        // LOCATIONCHANGE: it fires for every caret and cursor move; a fullscreen switch comes as ABN_FULLSCREENAPP and the 1 s tick
+        // LOCATIONCHANGE: live glass owns a separate filtered hook only while enabled.
         for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
@@ -7355,11 +7368,12 @@ mod tests {
     }
 
     #[test]
-    fn compositor_fallback_stays_translucent_without_changing_explicit_lightweight_or_high_contrast() {
+    fn lightweight_and_failed_blur_keep_the_desktop_visible() {
         for pct in 15..=100 {
             let opacity = pct as f32 / 100.0;
-            assert!(super::glass_opacity(opacity, true, false, false, true) <= 0.56);
-            assert_eq!(super::glass_opacity(opacity, true, false, false, false), 0.87 * opacity);
+            assert_eq!(super::glass_opacity(opacity, true, false, false, true), 0.87 * opacity);
+            assert_eq!(super::glass_opacity(opacity, true, false, false, false), 0.40 * opacity);
+            assert!(super::glass_opacity(opacity, true, true, true, false) <= 0.40);
             assert_eq!(super::glass_opacity(opacity, false, false, false, true), opacity);
         }
     }

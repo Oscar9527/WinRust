@@ -20,7 +20,7 @@ WinRust Dock 1.2.1 提供独立的开始菜单、应用搜索和窗口切换。�
 5. 只提供浅色毛玻璃主题。旧皮肤选项不再生效。**Dock 设置 → 外观与布局 → 背景模糊** 可选择自动、实时毛玻璃或轻量透明。自动模式下，横向 Dock 在 Windows 10 使用轻量透明，在支持的 Windows 11 上使用实时模糊。在 1.2.1 中，关闭系统透明效果或合成器不可用时会回到轻量透明。菜单不会给整张桌面加暗色遮罩。
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
-**1.2.4 候选版**　横向 Dock 的三种背景模式独立于 Windows 透明效果开关。「自动」在 Windows 10 使用轻量透明，在 Windows 11 优先尝试实时毛玻璃。Windows 11 改用单层圆角底板。系统只提供纯色时仍保留半透明，实际模糊强度受系统合成器影响。可在 **Dock 设置 → 外观与布局 → 背景模糊** 里手动选择。
+**1.2.5 候选版**　在 **Dock 设置 → 外观与布局 → 背景模糊** 中，「实时毛玻璃」对 Dock 下方的画面做高斯模糊。「轻量透明」保留清晰细节，背景着色强度为 100% 时，底板内部仍透出约 60% 的背景颜色。「自动」在 Windows 10 使用轻量透明，在 Windows 11 优先尝试实时毛玻璃。Windows 透明效果可保持关闭。若系统拒绝合成，设置页会显示回退提示和重试按钮。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
 
@@ -91,7 +91,7 @@ With the Windows taskbar hidden, either auto-hide mode lets maximized apps use t
 
 WinRust Dock 1.2.1 uses one light glass appearance. Automatic mode uses low-overhead translucency on Windows 10 and live blur on supported Windows 11 PCs. Change the horizontal Dock’s blur mode under **Position and size**. When transparency is disabled or unavailable, the Dock uses lightweight translucency.
 
-**1.2.4 candidate**　The horizontal Dock selects its blur mode independently of the Windows transparency switch. **Auto** uses lightweight rendering on Windows 10 and requests live blur on Windows 11. Windows 11 uses one rounded backdrop. If the system supplies a flat color, the Dock remains translucent. Actual blur depends on the compositor. Choose the effect under **Dock settings → Position and size → Dock blur**.
+**1.2.5 candidate**　Choose **Dock settings → Position and size → Dock blur**. Live blur uses a Gaussian filter on the windows behind the Dock. Lightweight mode keeps details sharp and lets 60% of the background through at full tint strength. Auto selects lightweight on Windows 10 and tries live blur on Windows 11. Windows transparency can stay off. If the compositor rejects live blur, settings show a fallback notice and a retry action.
 
 Press Win or click Start to open the centered WinRust launcher. Type an app name, press Enter to launch it, or right-click to pin or unpin it. The six-column grid shows pins and apps separately. Search includes both and shows up to 24 results per page. Browse registered Windows apps and Start menu shortcuts, or press F5 to refresh the list. The launcher does not scan the drive for loose executables. Press Win again or Esc to dismiss it. Win+S still opens Windows Search.
 
