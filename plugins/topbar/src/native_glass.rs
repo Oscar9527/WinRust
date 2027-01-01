@@ -149,7 +149,8 @@ unsafe extern "system" fn location_change(
 unsafe fn update_scene(bar: HWND, rect: Rect, resize: bool) -> bool {
     // A multi-window visual created on a hidden 1x1 HWND can stay empty
     // even after the compositor reports a successful update.
-    if HOST.with_borrow(Option::is_none) {
+    let first = HOST.with_borrow(Option::is_none);
+    if first {
         let Ok(host) = host::Backdrop::new(SURFACE.get()) else {
             click_status::event("glass-setup-failed");
             return false;
@@ -157,11 +158,12 @@ unsafe fn update_scene(bar: HWND, rect: Rect, resize: bool) -> bool {
         HOST.replace(Some(host));
     }
     let layout = LAST.get() != Some(rect);
-    let ok = HOST.with_borrow(|slot| slot.as_ref().is_some_and(|host| {
+    let ok = HOST.with_borrow_mut(|slot| slot.as_mut().is_some_and(|host| {
         if resize && host.resize(rect.2, rect.3).is_err() { return false; }
-        let Ok(area) = host.update(bar, rect, layout) else { return false };
-        if layout {
-            CHANGES.with_borrow_mut(|s| s.prime(area, bar, SURFACE.get()));
+        let shared = host.shared_fallback();
+        if host.update(bar, rect, layout).is_err() { return false; }
+        if first || shared != host.shared_fallback() {
+            click_status::event(if host.shared_fallback() { "glass-shared-fallback" } else { "glass-window-layers" });
         }
         true
     }));
@@ -631,6 +633,8 @@ mod tests {
         assert_ne!(SetWindowPos(bg, null_mut(), 120, y, 0, 0, flags), 0);
         assert!(place_behind(bar, 120, y + (100 - h) / 2, w, h));
         let prev = BAR.swap(bar as isize, Relaxed);
+        let source = || HOST.with_borrow(|host| host.as_ref().and_then(|h| h.layer(bg)));
+        let initial = source().expect("test pattern must use a live per-window visual");
         // Dispatch the callbacks directly, as our test windows are in this
         // process and the production hook skips the Dock's own HWNDs.
         let other = CreateWindowExW(
@@ -651,6 +655,8 @@ mod tests {
         assert_ne!(SetWindowPos(bg, null_mut(), 121, y, 0, 0, flags), 0);
         window_event(bg, EVENT_OBJECT_LOCATIONCHANGE);
         assert!(QUEUED.get(), "a real move under the Dock must refresh the scene");
+        assert!(update_scene(bar, LAST.get().unwrap(), false));
+        assert_eq!(source(), Some(initial), "moving the source should retain its thumbnail");
         assert_ne!(SetWindowPos(bg, null_mut(), 120, y, 0, 0, flags), 0);
         window_event(bg, EVENT_OBJECT_LOCATIONCHANGE);
         for _ in 0..20 { scene_changed(); }

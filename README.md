@@ -20,7 +20,7 @@ WinRust Dock 1.2.1 提供独立的开始菜单、应用搜索和窗口切换。�
 5. 只提供浅色毛玻璃主题。旧皮肤选项不再生效。**Dock 设置 → 外观与布局 → 背景模糊** 可选择自动、实时毛玻璃或轻量透明。自动模式下，横向 Dock 在 Windows 10 使用轻量透明，在支持的 Windows 11 上使用实时模糊。在 1.2.1 中，关闭系统透明效果或合成器不可用时会回到轻量透明。菜单不会给整张桌面加暗色遮罩。
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
-**1.2.7 候选版**　在 **Dock 设置 → 外观与布局 → 背景模糊** 中，「实时毛玻璃」柔化细节，「轻量透明」保留清晰纹理。着色强度为 100% 时，两种模式的底板中央分别透出约 86% 和 88% 的背景颜色。输入时在 Dock 区域外弹出的候选框不会触发玻璃背景重新合成。「自动」在 Windows 10 使用轻量透明，在 Windows 11 优先尝试实时毛玻璃。Windows 透明效果可保持关闭。若系统拒绝合成，设置页会显示回退提示和重试按钮。
+**1.2.8 候选版**　在 **Dock 设置 → 外观与布局 → 背景模糊** 中，「实时毛玻璃」柔化细节，「轻量透明」保留清晰纹理。着色强度为 100% 时，两种模式的底板中央分别透出约 86% 和 88% 的背景颜色。输入时在 Dock 区域外弹出的候选框不会触发玻璃背景重新合成。「自动」在 Windows 10 使用轻量透明，在 Windows 11 优先尝试实时毛玻璃。Windows 透明效果可保持关闭。若系统拒绝合成，设置页会显示回退提示和重试按钮。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
 
@@ -91,7 +91,7 @@ With the Windows taskbar hidden, either auto-hide mode lets maximized apps use t
 
 WinRust Dock 1.2.1 uses one light glass appearance. Automatic mode uses low-overhead translucency on Windows 10 and live blur on supported Windows 11 PCs. Change the horizontal Dock’s blur mode under **Position and size**. When transparency is disabled or unavailable, the Dock uses lightweight translucency.
 
-**1.2.7 candidate**　Choose **Dock settings → Position and size → Dock blur**. Live blur softens fine detail. Lightweight mode keeps it sharp. At full tint strength, the center lets through about 86% and 88% of the background color, respectively. Typing popups outside the blur area no longer trigger a scene update. Auto selects lightweight on Windows 10 and tries live blur on Windows 11. Windows transparency can stay off. If the compositor rejects live blur, settings show a fallback notice and a retry action.
+**1.2.8 candidate**　Choose **Dock settings → Position and size → Dock blur**. Live blur softens fine detail. Lightweight mode keeps it sharp. At full tint strength, the center lets through about 86% and 88% of the background color, respectively. Typing popups outside the blur area no longer trigger a scene update. Auto selects lightweight on Windows 10 and tries live blur on Windows 11. Windows transparency can stay off. If the compositor rejects live blur, settings show a fallback notice and a retry action.
 
 Press Win or click Start to open the centered WinRust launcher. Type an app name, press Enter to launch it, or right-click to pin or unpin it. The six-column grid shows pins and apps separately. Search includes both and shows up to 24 results per page. Browse registered Windows apps and Start menu shortcuts, or press F5 to refresh the list. The launcher does not scan the drive for loose executables. Press Win again or Esc to dismiss it. Win+S still opens Windows Search.
 

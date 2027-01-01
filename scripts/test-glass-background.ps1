@@ -43,12 +43,13 @@ public static class WinRustGlassCheck {
     static int Owner(IntPtr w) {
         int id; return GetWindowThreadProcessId(w,out id)!=0 ? id : 0;
     }
+    const int EditorArea=112;
     static int[] Sample(IntPtr test,int x,int y,int width,int height,int pattern) {
         IntPtr dc=GetDC(test);
         try {
             int step=pattern<2 ? width : 4;
             for(int i=0;i<width;i+=step) {
-                var part=new Rect(i,step,height);
+                var part=new Rect(i,step,height+EditorArea);
                 bool white=((i/step+pattern)&1)!=0;
                 if(FillRect(dc,ref part,GetStockObject(white ? 0 : 4))==0) throw new Exception("Pattern failed.");
             }
@@ -75,14 +76,15 @@ public static class WinRustGlassCheck {
         }
     }
     static int Stability(IntPtr test,IntPtr bar,IntPtr backdrop,Rect start,int x,int y,int width,int height,int[] reference) {
-        // All text is sent directly to our non-activating test window.
-        IntPtr edit=CreateWindowEx(0x08000080,"EDIT",null,0x80000080u,x,y-150,160,34,
-            IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+        // Send text to a control belonging to the same window that backs
+        // the Dock. Do not inject input into the foreground application.
+        IntPtr edit=CreateWindowEx(0,"EDIT",null,0x50000080u,5,4,100,34,
+            test,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
         if(edit==IntPtr.Zero) throw new Exception("Cannot create test edit.");
         try {
-            int peak=0;
+            int peak=0, low=255, high=0;
             for(int frame=0;frame<90;frame++) {
-                if(!SetWindowPos(edit,IntPtr.Zero,x+frame%40,y-150,160+frame%8,34,frame%9<7 ? 0x50u : 0x90u))
+                if(!SetWindowPos(edit,IntPtr.Zero,5+frame%8,4,100+frame%8,34,frame%9<7 ? 0x50u : 0x90u))
                     throw new Exception("Test popup placement failed.");
                 SendMessage(edit,0x102,new IntPtr(97+frame%26),new IntPtr(1));
                 UpdateWindow(edit);
@@ -90,19 +92,25 @@ public static class WinRustGlassCheck {
                 // stay stable even when the desktop compositor repaints it.
                 IntPtr dc=GetDC(test);
                 try {
-                    var part=new Rect(0,width/5,height);
-                    if(FillRect(dc,ref part,GetStockObject(frame%2==0 ? 0 : 4))==0) throw new Exception("Repaint failed.");
+                    var part=new Rect(0,width/4,height+EditorArea); part.T=EditorArea-30;
+                    if(FillRect(dc,ref part,GetStockObject((frame/6)%2==0 ? 0 : 4))==0) throw new Exception("Repaint failed.");
                     GdiFlush();
                 } finally { ReleaseDC(test,dc); }
                 int[] row=ReadRow(x,y,width,height);
                 Rect now;
                 if(!IsWindowVisible(bar) || !IsWindowVisible(backdrop) || !GetWindowRect(bar,out now) || !start.Equals(now))
                     throw new Exception("Dock moved or disappeared during stability test.");
+                var live=new List<int>();
+                for(int i=width/16;i<3*width/16;i++) live.Add(row[i]);
+                live.Sort();
+                low=Math.Min(low,live[live.Count/2]);
+                high=Math.Max(high,live[live.Count/2]);
                 var changes=new List<int>();
                 for(int i=width/2;i<width-16;i++) changes.Add(Math.Abs(row[i]-reference[i]));
                 changes.Sort();
                 peak=Math.Max(peak,changes[changes.Count/2]);
             }
+            if(high-low<40) throw new Exception("The changing side of the backdrop is stale.");
             if(peak>6) throw new Exception("Unchanged area flickered. Peak median change: "+peak+"/255.");
             return peak;
         } finally { DestroyWindow(edit); }
@@ -130,8 +138,8 @@ public static class WinRustGlassCheck {
             int width=Math.Min(800,(largest.R-largest.L-80)/8*8), height=largest.B-largest.T;
             if(width<120 || height<12) throw new Exception("Use a wider, fully visible Dock.");
             int x=(largest.L+largest.R-width)/2, y=largest.T;
-            test=CreateWindowEx(0x08000088,"STATIC",null,0x80000000u,x,y,width,height,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
-            if(test==IntPtr.Zero || !SetWindowPos(test,last,x,y,width,height,0x0050)) throw new Exception("Cannot place the test pattern.");
+            test=CreateWindowEx(0x08000088,"STATIC",null,0x80000000u,x,y-EditorArea,width,height+EditorArea,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+            if(test==IntPtr.Zero || !SetWindowPos(test,last,x,y-EditorArea,width,height+EditorArea,0x0050)) throw new Exception("Cannot place the test pattern.");
             UpdateWindow(test);
             int[][] samples=new int[4][];
             for(int p=0;p<4;p++) {
