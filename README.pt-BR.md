@@ -2,7 +2,7 @@
 
 Pressione Win para abrir o menu do WinRust no centro da tela. Digite o nome de um aplicativo para pesquisar ou clique com o botão direito para fixar ou desafixar. F5 atualiza a lista. O Dock e o menu usam um único tema claro de vidro fosco. Win+S abre a pesquisa do Windows.
 
-**Versão candidata 1.2.6**　Com a intensidade máxima de cor, o centro do Dock deixa passar cerca de 86% da cor de fundo com desfoque em tempo real e 88% no modo leve, que mantém os detalhes nítidos. Sugestões de digitação fora da área de desfoque já não provocam a recomposição do fundo. O modo automático usa a opção leve no Windows 10 e prioriza o desfoque no Windows 11. A transparência do Windows pode ficar desativada.
+**Versão candidata 1.2.7**　Com a intensidade máxima de cor, o centro do Dock deixa passar cerca de 86% da cor de fundo com desfoque em tempo real e 88% no modo leve, que mantém os detalhes nítidos. Sugestões de digitação fora da área de desfoque já não provocam a recomposição do fundo. O modo automático usa a opção leve no Windows 10 e prioriza o desfoque no Windows 11. A transparência do Windows pode ficar desativada.
 
 **Win+D**. Se nenhuma janela mudar, o Dock tenta mostrar a área de trabalho mais uma vez. A detecção de Win+D em segundo plano vem ativada no Windows 11 e pode ser ativada nas configurações do Windows 10. O Dock não registra o texto digitado.
 

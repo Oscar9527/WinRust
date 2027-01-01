@@ -134,18 +134,11 @@ impl Drop for PargbGuard {
 pub(crate) fn pargb_dc() -> bool {
     PARGB_OVERRIDE.get() || PAINTING_BAR.get()
 }
-fn light_ink() -> bool {
-    PAINTING_BAR.get() && dock() && !glass_high_contrast()
-}
 pub(crate) fn bar_ink() -> u32 {
-    if light_ink() { rgb(255, 255, 255) }
-    else if PAINTING_BAR.get() { rgb(18, 22, 30) }
-    else { pal().text }
+    if PAINTING_BAR.get() { rgb(18, 22, 30) } else { pal().text }
 }
 pub(crate) fn bar_dim() -> u32 {
-    if light_ink() { rgb(243, 247, 252) }
-    else if PAINTING_BAR.get() { rgb(42, 48, 60) }
-    else { mix(pal().dim, pal().text, 0.35) }
+    if PAINTING_BAR.get() { rgb(42, 48, 60) } else { mix(pal().dim, pal().text, 0.35) }
 }
 struct PaintBarGuard;
 impl Drop for PaintBarGuard {
@@ -2303,7 +2296,7 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
         glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
-        bar_readout::control(dc, rc, k, f_glyph, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" });
+        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" }, rc, bar_ink(), DT_CENTER);
     }
     SelectObject(dc, prev_f);
 }
@@ -2364,7 +2357,7 @@ unsafe fn paint_lead_shifted(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell
         }
         let rc = cell(at, len);
         glow(dc, k, hot == k, rc, pal().bg, pal().hover, sc(8));
-        bar_readout::control(dc, rc, k, f_glyph, glyph);
+        text(dc, glyph, rc, bar_ink(), DT_CENTER);
     }
     SelectObject(dc, prev_f);
 }
