@@ -42,11 +42,13 @@ pub(super) fn failure() -> Option<Failure> {
     FAILURE.get().map(|(reason, _)| reason)
 }
 
-fn prefers_dwm(build: u32, setting: u32, system_transparency: bool) -> bool {
-    match setting {
-        1 => true, // An explicit Dock preference is independent of Windows UI transparency.
+// Select the renderer from Dock settings only. Auto also accounts for the
+// cost of live acrylic on Windows 10. Shell personalization is unrelated.
+fn prefers_dwm(build: u32, mode: u32) -> bool {
+    match mode {
+        1 => true,
         2 => false,
-        _ => build >= 22000 && system_transparency,
+        _ => build >= 22000,
     }
 }
 
@@ -102,23 +104,6 @@ pub(super) unsafe fn hide() {
     }
 }
 
-// Used for automatic selection only. Never change the global preference.
-unsafe fn transparency_enabled() -> bool {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    let mut value = 1u32;
-    let mut bytes = size_of::<u32>() as u32;
-    let result = RegGetValueW(
-        HKEY_CURRENT_USER,
-        wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").as_ptr(),
-        wide("EnableTransparency").as_ptr(),
-        RRF_RT_REG_DWORD,
-        null_mut(),
-        (&mut value as *mut u32).cast(),
-        &mut bytes,
-    );
-    result != 0 || value != 0
-}
-
 unsafe extern "system" fn backdrop_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
@@ -128,40 +113,49 @@ unsafe extern "system" fn backdrop_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-unsafe fn high_contrast() -> bool {
+// These restrictions can change independently of Dock preferences. In
+// particular, system transparency and high contrast are separate settings.
+unsafe fn restriction() -> Option<Failure> {
+    if GetSystemMetrics(SM_REMOTESESSION) != 0 {
+        return Some(Failure::RemoteSession);
+    }
     let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
-    SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) != 0
-        && hc.dwFlags & HCF_HIGHCONTRASTON != 0
+    let enabled = SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) != 0
+        && hc.dwFlags & HCF_HIGHCONTRASTON != 0;
+    enabled.then_some(Failure::HighContrast)
 }
 
 unsafe fn fallback(reason: Failure) {
-    reset();
+    let changed = failure() != Some(reason);
+    if active() {
+        reset();
+    }
     FAILURE.set(Some((reason, std::time::Instant::now())));
-    settings::glass_status_changed();
-}
-
-pub(super) unsafe fn configure() {
-    let previous = failure();
-    configure_mode(if dock() { opt(Opt::BlurMode) } else { 2 });
-    if previous.is_some() && failure().is_none() {
+    if changed {
         settings::glass_status_changed();
     }
 }
 
-unsafe fn configure_mode(mode: u32) {
-    let automatic = !matches!(mode, 1 | 2);
-    if !prefers_dwm(windows_build(), mode, automatic && transparency_enabled()) {
-        reset();
+pub(super) unsafe fn configure() {
+    let previous = (active(), failure());
+    let mode = if dock() { opt(Opt::BlurMode) } else { 2 };
+    configure_mode(windows_build(), mode);
+    // Transitions into a fallback are reported by fallback() as they may
+    // also occur later, while positioning the end caps.
+    if failure().is_none() && previous != (active(), None) {
+        settings::glass_status_changed();
+    }
+}
+
+unsafe fn configure_mode(build: u32, mode: u32) {
+    if !prefers_dwm(build, mode) {
+        if active() || failure().is_some() {
+            reset();
+        }
         return;
     }
-    // On Windows 10/11 DwmIsCompositionEnabled may return FALSE solely
-    // because of the process manifest. Check accessibility directly, then
-    // use the actual composition call as the capability test.
-    if GetSystemMetrics(SM_REMOTESESSION) != 0 {
-        return fallback(Failure::RemoteSession);
-    }
-    if high_contrast() {
-        return fallback(Failure::HighContrast);
+    if let Some(reason) = restriction() {
+        return fallback(reason);
     }
     if !active() {
         let surface = create_surface();
@@ -173,14 +167,37 @@ unsafe fn configure_mode(mode: u32) {
     }
 }
 
+// Switching materials never changes the Dock's bounds, appbar registration
+// or monitor subscriptions. Redraw just the bar if the material changed.
+pub(super) unsafe fn refresh(bar: HWND) {
+    if bar.is_null() {
+        return;
+    }
+    let was_live = active();
+    configure();
+    if was_live != active() {
+        InvalidateRect(bar, null(), 0);
+    }
+}
+
+// Personalization changes can arrive in bursts. Only a change of session
+// or accessibility restrictions warrants rebuilding the material. An unrelated
+// message must never restart a failed compositor request or reset its backoff.
+pub(super) unsafe fn settings_changed(bar: HWND) {
+    if !active() && failure().is_none() {
+        return;
+    }
+    let previous = failure().filter(|f| *f != Failure::Compositor);
+    if previous != restriction() {
+        refresh(bar);
+    }
+}
+
 // Use the existing status tick only after a failure. A temporarily busy DWM,
 // remote disconnect or graphics reset must not require restarting the Dock.
 pub(super) unsafe fn retry_if_needed(bar: HWND) {
     if FAILURE.get().is_some_and(|(_, since)| since.elapsed().as_secs() >= 15) {
-        configure();
-        if active() {
-            InvalidateRect(bar, null(), 0);
-        }
+        refresh(bar);
     }
 }
 
@@ -382,14 +399,12 @@ mod tests {
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 
     #[test]
-    fn compositor_is_optional_and_unknown_builds_keep_the_lightweight_mask() {
-        for build in [0, 19045, 22000, 26100] {
-            for transparency in [true, false] {
-                assert_eq!(prefers_dwm(build, 0, transparency), build >= 22000 && transparency);
-                assert!(prefers_dwm(build, 1, transparency));
-                assert!(!prefers_dwm(build, 2, transparency));
-                assert_eq!(prefers_dwm(build, 999, transparency), prefers_dwm(build, 0, transparency));
-            }
+    fn blur_choice_is_independent_of_shell_personalization() {
+        for (build, auto) in [(0, false), (19045, false), (21999, false), (22000, true), (26100, true)] {
+            assert_eq!(prefers_dwm(build, 0), auto);
+            assert!(prefers_dwm(build, 1));
+            assert!(!prefers_dwm(build, 2));
+            assert_eq!(prefers_dwm(build, 999), auto);
         }
     }
 
@@ -524,17 +539,27 @@ mod tests {
         let r = RECT { left: 120, top: 150, right: 120 + width, bottom: 250 };
         assert!(commit_pargb_frame(bar, dc, r, width, 100));
         ShowWindow(bar, SW_SHOWNOACTIVATE);
-        let system = transparency_enabled();
-        configure_mode(0);
-        if !system || windows_build() < 22000 {
-            assert!(!active(), "automatic mode should use the lightweight mask");
-        }
-        configure_mode(1);
-        assert_eq!(transparency_enabled(), system);
+        let build = windows_build();
+        configure_mode(build, 0);
+        assert_eq!(active(), build >= 22000);
+        // Exercise both automatic policies against this desktop's actual
+        // compositor. These build inputs only affect the mode decision.
+        configure_mode(19045, 0);
+        assert!(!active());
+        configure_mode(22000, 0);
         assert_eq!(failure(), None);
-        eprintln!("Real-time mode, system transparency={system}, build={}", windows_build());
         assert!(active() && place_behind(bar, 120, 150 + pad, width, height));
-        assert_eq!(GetWindow(bar, GW_HWNDNEXT), SURFACE.get());
+        let main_surface = SURFACE.get();
+        let caps = CAPS.with_borrow(|v| v.clone());
+        for (os, mode) in [(build, 1), (26100, 0), (22000, 0), (build, 1)] {
+            configure_mode(os, mode);
+            settings_changed(bar);
+            assert!(place_behind(bar, 120, 150 + pad, width, height));
+            assert_eq!(SURFACE.get(), main_surface);
+            CAPS.with_borrow(|v| assert_eq!(v, &caps));
+            assert_eq!(GetWindow(bar, GW_HWNDNEXT), main_surface);
+        }
+        eprintln!("Live blur, build={build}, surfaces={}", caps.len() + 1);
         let draw = |left, right| {
             let dc = GetDC(bg);
             for (x, color) in [(0, left), (mid, right)] {
@@ -639,7 +664,7 @@ mod tests {
         if width >= 1200 && std::env::var_os("WINRUST_GLASS_TIMING").is_some() {
             let bg_dc = GetDC(bg);
             for blur in [true, false, false, true] {
-                configure_mode(if blur { 1 } else { 2 });
+                configure_mode(build, if blur { 1 } else { 2 });
                 if blur {
                     assert!(place_behind(bar, 120, 150 + pad, width, height));
                 }
@@ -708,8 +733,19 @@ mod tests {
         check_bounds((125, 163, 300, 70));
         check_bounds((120, 150 + pad, width, height));
         hide();
-        configure_mode(2);
+        configure_mode(build, 2);
         assert!(!active());
+        // Simulate a failed request and a burst of unrelated WM_SETTINGCHANGE.
+        fallback(Failure::Compositor);
+        let pending = FAILURE.get().unwrap();
+        for _ in 0..12 {
+            settings_changed(bar);
+            retry_if_needed(bar);
+        }
+        assert_eq!(FAILURE.get(), Some(pending));
+        assert!(!active());
+        configure_mode(build, 2);
+        assert_eq!(failure(), None);
         SelectObject(dc, old);
         DeleteObject(bmp as _);
         DeleteDC(dc);

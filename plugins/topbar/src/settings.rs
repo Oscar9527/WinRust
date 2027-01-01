@@ -150,6 +150,16 @@ pub(crate) unsafe fn glass_status_changed() {
     }
 }
 
+fn auto_glass_hint(mode: u32) -> &'static str {
+    if matches!(mode, 1 | 2) || native_glass::failure().is_some() {
+        ""
+    } else if native_glass::active() {
+        t!("Сейчас в реальном времени", "Using live blur", ja:"リアルタイムを使用中", pt:"Desfoque em tempo real", zh:"当前使用实时毛玻璃")
+    } else {
+        t!("Экономный режим", "Using lightweight mode", ja:"省負荷を使用中", pt:"Modo leve em uso", zh:"当前使用轻量透明")
+    }
+}
+
 fn glass_hint() -> &'static str {
     match native_glass::failure() {
         Some(native_glass::Failure::HighContrast) =>
@@ -201,6 +211,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
     let mut controls = match s {
         0 => {
             let sides: Vec<_> = [Side::Bottom, Side::Top, Side::Left, Side::Right].into_iter().map(|s| (s, side_name(s).to_string())).collect();
+            let blur_mode = crate::opt(Opt::BlurMode);
             let dock_aligns = [
                 (1u32, t!("Слева", "Left", ja: "左", pt: "Esquerda", zh: "靠左").to_string()),
                 (0u32, t!("По центру", "Center", ja: "中央", pt: "Centro", zh: "居中").to_string()),
@@ -255,14 +266,14 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     (0u32, t!("Авто","Auto",ja:"自動",pt:"Auto",zh:"自动").to_string()),
                     (1, t!("В реальном времени","Real time",ja:"リアルタイム",pt:"Tempo real",zh:"实时毛玻璃").to_string()),
                     (2, t!("Экономный","Lightweight",ja:"省負荷",pt:"Leve",zh:"轻量透明").to_string()),
-                ], match crate::opt(Opt::BlurMode) { value @ 1..=2=>value,_=>0 }, |mode| {
-                    crate::set_opt(Opt::BlurMode,mode);
-                    relook(false);
-                }).when(dock()),
+                ], match blur_mode { value @ 1..=2=>value,_=>0 }, |mode| {
+                    crate::set_opt(Opt::BlurMode, mode);
+                    native_glass::refresh(BAR.load(Relaxed) as HWND);
+                }).hint(auto_glass_hint(blur_mode)).when(dock()),
                 Row::new(t!("Повторить размытие","Retry live blur",ja:"ぼかしを再試行",pt:"Tentar desfoque novamente",zh:"重试实时毛玻璃"),Kind::Action,|_| {
-                    relook(false);
+                    native_glass::refresh(BAR.load(Relaxed) as HWND);
                 }).hint(glass_hint())
-                  .when(dock() && crate::opt(Opt::BlurMode)==1 && native_glass::failure().is_some()),
+                  .when(dock() && blur_mode != 2 && native_glass::failure().is_some()),
                 choice(t!("Непрозрачность дока", "Dock opacity", ja: "Dock の不透明度", pt: "Opacidade do Dock", zh: "背景不透明度"), &[100u8, 85, 70, 55, 40].map(|v| (v, pct(v))), st::bar_opacity(), |v| {
                     st::set_bar_opacity(v);
                     relook(false);
@@ -827,10 +838,16 @@ unsafe fn paint(h: HWND) {
         let hint = if r.confirm && ARMED.get() { t!("Нажмите ещё раз, чтобы подтвердить", "Click again to confirm", ja: "もう一度クリックして確定", pt: "Clique de novo para confirmar", zh: "再次点击以确认") } else { r.hint.as_str() };
         let mut hint_w = 0;
         if !hint.is_empty() {
-            SelectObject(dc, f_small);
-            hint_w = text_size(dc, f_small, hint).0.min((rx - lx) / 2);
-            text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
-            hint_w += sc(12);
+            // Keep the label and choices intact on narrow windows. text_size
+            // selects its font into the DC, so measure the hint last.
+            let choice = matches!(&r.kind, Kind::Choice(..));
+            let room = if choice { rx - lx - text_size(dc, f_body, &r.label).0 - sc(20) } else { (rx - lx) / 2 };
+            let width = text_size(dc, f_small, hint).0;
+            if !choice || width <= room {
+                hint_w = width.min(room);
+                text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
+                hint_w += sc(12);
+            }
         }
         SelectObject(dc, f_body);
         text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
@@ -992,6 +1009,15 @@ mod tests {
         assert_eq!(hit_in(&hits, 600, 140), Some(Hit::Chip(2, 1)));
         assert_eq!(hit_in(&hits, 300, 140), Some(Hit::Row(2)));
         assert_eq!(hit_in(&hits, 100, 140), None);
+    }
+
+    #[test]
+    fn auto_blur_explains_the_current_material_only_for_automatic_mode() {
+        assert!(!native_glass::active());
+        assert!(!auto_glass_hint(0).is_empty());
+        assert_eq!(auto_glass_hint(u32::MAX), auto_glass_hint(0));
+        assert!(auto_glass_hint(1).is_empty());
+        assert!(auto_glass_hint(2).is_empty());
     }
 
     #[test]

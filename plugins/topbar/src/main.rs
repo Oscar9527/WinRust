@@ -6729,11 +6729,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && (!LEGACY_TASKBAR || may_fix_drift()) { place(hwnd); }
         }
         WM_SETTINGCHANGE if dock() => {
-            let was_native = native_glass::active();
-            native_glass::configure();
-            if was_native != native_glass::active() {
-                InvalidateRect(hwnd, null(), 0);
-            }
+            native_glass::settings_changed(hwnd);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_DESTROY => {
