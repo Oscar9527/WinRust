@@ -2,11 +2,11 @@
 
 # WinRust Dock
 
-**Windows 10 / 11 · x64 · 正式版 v1.2.1**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
+**Windows 10 / 11 · x64 · 正式版 v1.2.8**　[简体中文](README.zh.md) · [English](#english) · [日本語](README.ja.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md)
 
-WinRust Dock 1.2.1 提供独立的开始菜单、应用搜索和窗口切换。菜单、Dock 和弹出面板统一使用浅色毛玻璃。桌面和文件管理器继续由 Windows 管理。
+WinRust Dock 1.2.8 提供独立的开始菜单、应用搜索和窗口切换。菜单、Dock 和弹出面板统一使用浅色毛玻璃。桌面和文件管理器继续由 Windows 管理。
 
-[**下载安装版**](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe)　·　[便携版](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe)　·　[SHA-256](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt)　·　[发布说明](CHANGELOG.md)　·　[1.2.1 实测记录](docs/REVIEW-1.2.1.zh.md)
+[**下载安装版**](https://github.com/Oscar9527/WinRust/releases/latest/download/WinRust-Dock-Setup.exe)　·　[便携版](https://github.com/Oscar9527/WinRust/releases/latest/download/topbar.exe)　·　[SHA-256](https://github.com/Oscar9527/WinRust/releases/latest/download/SHA256SUMS.txt)　·　[发布说明](CHANGELOG.md)　·　[1.2.8 实测记录](docs/REVIEW-1.2.8.zh.md)
 
 ## 安装和使用
 
@@ -17,10 +17,12 @@ WinRust Dock 1.2.1 提供独立的开始菜单、应用搜索和窗口切换。�
    - 首页按六列排列，有固定项时显示一行固定应用和三行其他应用。搜索结果每页最多 24 个，包含已固定的应用。较长名称分两行显示，悬停可在底部查看名称。
    - 「应用程序」包含当前用户和公共开始菜单中的应用快捷方式、Windows 应用文件夹中注册的应用和部分系统工具。不会扫描整块硬盘寻找便携程序。重新打开菜单时可复用一分钟内的应用列表，安装新软件后可按 F5 立即刷新。同名快捷方式仅在程序、参数、工作目录和启动方式等信息一致时合并，旧固定项仍可使用。
    - **Dock 设置 → 按钮与动效 → 显示开始按钮** 可隐藏图标。Win+R、Win+D、Win+S 等组合键仍交给 Windows。退出 Dock 后单按 Win 恢复系统开始菜单。
-5. 只提供浅色毛玻璃主题。旧皮肤选项不再生效。**Dock 设置 → 外观与布局 → 背景模糊** 可选择自动、实时毛玻璃或轻量透明。自动模式下，横向 Dock 在 Windows 10 使用轻量透明，在支持的 Windows 11 上使用实时模糊。在 1.2.1 中，关闭系统透明效果或合成器不可用时会回到轻量透明。菜单不会给整张桌面加暗色遮罩。
+5. Dock、开始菜单和弹出面板共用浅色毛玻璃主题。菜单不会给整张桌面加暗色遮罩。
 6. 只想试用时，先退出已有 Dock，再运行 `topbar.exe`。便携版不会清理旧安装或添加启动项。两种方式选一种即可。
 
-**1.2.8 候选版**　在 **Dock 设置 → 外观与布局 → 背景模糊** 中，「实时毛玻璃」柔化细节，「轻量透明」保留清晰纹理。着色强度为 100% 时，两种模式的底板中央分别透出约 86% 和 88% 的背景颜色。输入时在 Dock 区域外弹出的候选框不会触发玻璃背景重新合成。「自动」在 Windows 10 使用轻量透明，在 Windows 11 优先尝试实时毛玻璃。Windows 透明效果可保持关闭。若系统拒绝合成，设置页会显示回退提示和重试按钮。
+**背景模糊**　在 **Dock 设置 → 外观与布局 → 背景模糊** 中，「实时毛玻璃」会柔化背后的细节，「轻量透明」保留清晰纹理。自动模式在 Windows 10 上使用轻量透明，在 Windows 11 上优先尝试实时毛玻璃。Windows 透明效果可以保持关闭。若系统拒绝合成，可在设置页查看原因并重试。
+
+1.2.8 将桌面和 Dock 后的窗口分开合成，减少打字、弹出输入候选框和窗口刷新时底板忽明忽暗的情况。保留深色文字和系统图标，去掉了候选版中新增的描边。
 
 安装包与便携版均未签名。下载后可用 PowerShell 运行 `Get-FileHash .\WinRust-Dock-Setup.exe`，与发布页的校验值比对。
 
@@ -52,7 +54,7 @@ Windows 11 默认开启 **Dock 设置 → 窗口与通知 → Win+D 无响应时
 
 ## Windows 系统搜索兼容性
 
-1.2.1 的菜单在本机查找应用，无需调用 Windows 搜索，也不会移动原生开始菜单。要搜索文档或系统设置，可按 Win+S 打开 Windows 搜索。若系统不允许接管单按 Win，仍可通过 Dock 上的开始按钮打开菜单。关闭 Windows 搜索后，系统偶尔仍保留输入焦点。若显示「单击此处搜索应用」，请先点一下输入框。
+WinRust 菜单在本机查找应用，无需调用 Windows 搜索，也不会移动原生开始菜单。要搜索文档或系统设置，可按 Win+S 打开 Windows 搜索。若系统不允许接管单按 Win，仍可通过 Dock 上的开始按钮打开菜单。关闭 Windows 搜索后，系统偶尔仍保留输入焦点。若显示「单击此处搜索应用」，请先点一下输入框。
 
 如果按 Win+S 打不开 Windows 搜索，请使用 **1.0.18 或更高版本的安装包**。部分旧版 WinRust 安装过独立的 rust-search，它会拦截 Windows 搜索，退出 Dock 后仍可能生效。
 
@@ -89,9 +91,9 @@ WinRust Dock is a standalone Windows application launcher and window switcher. E
 
 With the Windows taskbar hidden, either auto-hide mode lets maximized apps use the space previously reserved for the taskbar. Revealing the Dock leaves the window size unchanged. Low-contrast notification icons get a contrasting background.
 
-WinRust Dock 1.2.1 uses one light glass appearance. Automatic mode uses low-overhead translucency on Windows 10 and live blur on supported Windows 11 PCs. Change the horizontal Dock’s blur mode under **Position and size**. When transparency is disabled or unavailable, the Dock uses lightweight translucency.
+WinRust Dock uses one light glass theme. Version 1.2.8 composites windows behind the Dock separately to reduce flicker during typing and window updates. Text and system icons keep their original dark appearance.
 
-**1.2.8 candidate**　Choose **Dock settings → Position and size → Dock blur**. Live blur softens fine detail. Lightweight mode keeps it sharp. At full tint strength, the center lets through about 86% and 88% of the background color, respectively. Typing popups outside the blur area no longer trigger a scene update. Auto selects lightweight on Windows 10 and tries live blur on Windows 11. Windows transparency can stay off. If the compositor rejects live blur, settings show a fallback notice and a retry action.
+Choose **Dock settings → Position and size → Dock blur**. Live blur softens fine detail. Lightweight mode keeps it sharp. Auto selects lightweight mode on Windows 10 and tries live blur on Windows 11. Windows transparency can stay off. If the compositor rejects live blur, settings show a fallback notice and a retry action.
 
 Press Win or click Start to open the centered WinRust launcher. Type an app name, press Enter to launch it, or right-click to pin or unpin it. The six-column grid shows pins and apps separately. Search includes both and shows up to 24 results per page. Browse registered Windows apps and Start menu shortcuts, or press F5 to refresh the list. The launcher does not scan the drive for loose executables. Press Win again or Esc to dismiss it. Win+S still opens Windows Search.
 
